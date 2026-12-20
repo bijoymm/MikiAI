@@ -1,0 +1,6 @@
+{
+  "name": "MIKI AI Command Center",
+  "description": "A futuristic dark-mode AI command center dashboard for monitoring agents, telemetry, memory, workflows, and voice interactions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

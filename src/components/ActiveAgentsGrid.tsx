@@ -1,0 +1,95 @@
+import { Bot } from 'lucide-react';
+import type { AgentInfo } from '../types/miki';
+
+interface ActiveAgentsGridProps {
+  agents: AgentInfo[];
+  onToggleAgent: (id: string) => void;
+  onViewAll: () => void;
+}
+
+const MINI_BARS = [0.4, 0.85, 0.55, 1, 0.65];
+
+export function ActiveAgentsGrid({
+  agents,
+  onToggleAgent,
+  onViewAll,
+}: ActiveAgentsGridProps) {
+  return (
+    <section className="miki-panel rounded-2xl p-4 flex flex-col h-full">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold tracking-wide text-slate-100">
+          Active Agents
+        </h2>
+        <button
+          type="button"
+          onClick={onViewAll}
+          className="text-xs font-medium text-sky-300 hover:text-sky-200 transition-colors whitespace-nowrap"
+        >
+          Manage all
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2 flex-1">
+        {agents.map((agent) => {
+          const isActive = agent.status === 'active';
+          return (
+            <button
+              key={agent.id}
+              type="button"
+              onClick={() => onToggleAgent(agent.id)}
+              aria-label={`${agent.name} — ${isActive ? 'Active' : 'Standby'}. Click to toggle.`}
+              className={`miki-panel-hover group flex flex-col justify-between rounded-xl border px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+                isActive
+                  ? 'border-sky-400/28 bg-[#0A1324]/85'
+                  : 'border-slate-700/60 bg-[#0A1324]/45 opacity-85 hover:opacity-100'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Bot
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      isActive ? 'text-sky-300' : 'text-slate-500'
+                    }`}
+                  />
+                  <span className="text-[11.5px] font-semibold text-slate-100 whitespace-nowrap">
+                    {agent.name}
+                  </span>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none ${
+                    isActive
+                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-600/60 bg-slate-800/70 text-slate-400'
+                  }`}
+                >
+                  {isActive ? 'Active' : 'Standby'}
+                </span>
+              </div>
+
+              <div className="flex items-end justify-between gap-2">
+                <span className="text-[10.5px] leading-tight text-slate-400">
+                  {agent.role}
+                </span>
+                {/* Mini waveform indicator */}
+                <div className="flex h-3.5 items-end gap-0.5 shrink-0" aria-hidden="true">
+                  {MINI_BARS.map((ratio, idx) => (
+                    <span
+                      key={idx}
+                      className={`w-0.5 rounded-full ${
+                        isActive ? 'bg-sky-400 animate-miki-wave' : 'bg-slate-600'
+                      }`}
+                      style={{
+                        height: `${Math.round(ratio * 100)}%`,
+                        animationDelay: `${((agent.waveSeed + idx) % 6) * 0.14}s`,
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
