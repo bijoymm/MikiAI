@@ -20,7 +20,7 @@ export function LiveIntelligenceFeed({ logs }: LiveIntelligenceFeedProps) {
   const visibleLogs = filterLogs(logs, severityFilter);
 
   return (
-    <section className="miki-panel rounded-2xl p-4 flex flex-col h-full max-h-[252px]">
+    <section className="miki-panel rounded-2xl p-3.5 flex flex-col h-[240px] shrink-0">
       <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100 whitespace-nowrap">
           Intelligence Feed

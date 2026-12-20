@@ -6,6 +6,7 @@ import { AiCoreOverview } from './components/AiCoreOverview';
 import { AiCoreVisualizer } from './components/AiCoreVisualizer';
 import { FloatingVoiceBar } from './components/FloatingVoiceBar';
 import { LiveIntelligenceFeed } from './components/LiveIntelligenceFeed';
+import { LivePreviewPanel, type PreviewItem } from './components/LivePreviewPanel';
 import { LlmStatusPanel } from './components/LlmStatusPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { MemoryInsights } from './components/MemoryInsights';
@@ -160,6 +161,7 @@ export default function App() {
   );
   const [localPcOnline, setLocalPcOnline] = useState(false);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
+  const [latestPreviewItem, setLatestPreviewItem] = useState<PreviewItem | null>(null);
   const prevPcOnlineRef = useRef<boolean | null>(null);
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
   const localPcOnlineRef = useRef(localPcOnline);
@@ -168,6 +170,8 @@ export default function App() {
   const tasksRef = useRef(tasks);
   const memoriesRef = useRef(memories);
   const agentIdleTimersRef = useRef<Record<string, number>>({});
+  const voiceGenderActionRef = useRef<((gender: MikiVoiceGender) => void) | null>(null);
+  const switchPcActionRef = useRef<((device: PcDeviceId) => void) | null>(null);
 
   useEffect(() => {
     localPcOnlineRef.current = localPcOnline;
@@ -616,6 +620,55 @@ export default function App() {
             },
             callCloudFallback: (prompt, options) =>
               callCloudFallback(prompt, undefined, undefined, options),
+            onAppControl: (action, prompt) => {
+              const p = `${action} ${prompt}`.toLowerCase();
+              if (/\b(male|purush|ছেলে|charon|পুরুষ)\b/.test(p)) {
+                voiceGenderActionRef.current?.('male');
+                return { ok: true, summary: 'Switched voice to Male (Charon).' };
+              }
+              if (/\b(female|mey|নারী|মেয়ে|aoede|মহিলা)\b/.test(p)) {
+                voiceGenderActionRef.current?.('female');
+                return { ok: true, summary: 'Switched voice to Female (Aoede).' };
+              }
+              if (/\b(focus)\b/.test(p)) {
+                const enable = !/\b(off|disable|bandho|বন্ধ)\b/.test(p);
+                setFocusMode((prev) => (/\b(toggle)\b/.test(p) ? !prev : enable));
+                return {
+                  ok: true,
+                  summary: `Focus Mode turned ${enable ? 'on' : 'off'}.`,
+                };
+              }
+              if (/\b(office\s*pc|office)\b/.test(p)) {
+                switchPcActionRef.current?.('office');
+                return { ok: true, summary: 'Switched target telemetry to Office PC.' };
+              }
+              if (/\b(home\s*pc|home)\b/.test(p)) {
+                switchPcActionRef.current?.('home');
+                return { ok: true, summary: 'Switched target telemetry to Home PC.' };
+              }
+
+              const navMap: Array<{ section: NavSection; label: string; keys: RegExp }> = [
+                { section: 'command-center', label: 'Command Center', keys: /command\s*center|dashboard|main|home\s*screen/ },
+                { section: 'ai-core', label: 'AI Core', keys: /ai\s*core|voice\s*settings|settings/ },
+                { section: 'agents', label: 'Agents', keys: /\bagents?\b|এজেন্ট/ },
+                { section: 'tasks', label: 'Tasks', keys: /\btasks?\b|todo|টাস্ক|কাজ/ },
+                { section: 'calendar', label: 'Calendar', keys: /calendar|schedule|ক্যালেন্ডার/ },
+                { section: 'memory', label: 'Memory', keys: /memory|memories|মেমোরি/ },
+                { section: 'conversations', label: 'Conversations', keys: /conversation|chat|history|কথা|চ্যাট/ },
+                { section: 'knowledge-base', label: 'Knowledge Base', keys: /knowledge|docs?|নলেজ/ },
+                { section: 'tools-skills', label: 'Tools & Skills', keys: /tools?|skills?|টুল/ },
+                { section: 'workflows', label: 'Workflows', keys: /workflow|pipeline|ওয়ার্কফ্লো/ },
+              ];
+              const match = navMap.find((item) => item.keys.test(p));
+              if (match) {
+                setActiveSection(match.section);
+                return { ok: true, summary: `Opened ${match.label}.` };
+              }
+              return {
+                ok: false,
+                summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows. I can also toggle Focus Mode, switch Male/Female voice, or switch Home/Office PC.`,
+              };
+            },
             sendPcCommand: bridgeHandleRef.current
               ? (args, timeoutMs) =>
                   bridgeHandleRef.current!.sendAgentCommand(args, timeoutMs)
@@ -643,6 +696,28 @@ export default function App() {
                 modelUsed: `${AGENT_DISPLAY_NAMES[result.agent]} · ${result.modelUsed}`,
               },
             ]);
+            if (
+              result.agent === 'coding' ||
+              result.agent === 'research' ||
+              result.summary.includes('```')
+            ) {
+              setLatestPreviewItem({
+                id: `prev-${Date.now()}`,
+                title:
+                  result.agent === 'coding'
+                    ? parsedArgs.prompt.slice(0, 42)
+                    : AGENT_DISPLAY_NAMES[result.agent],
+                modelUsed: result.modelUsed,
+                timestamp: stamp,
+                content: result.summary,
+                kind:
+                  result.agent === 'coding' || result.summary.includes('```')
+                    ? 'code'
+                    : result.agent === 'research'
+                      ? 'research'
+                      : 'agent',
+              });
+            }
           }
 
           const hasCodeBlock = result.summary.includes('```');
@@ -651,7 +726,7 @@ export default function App() {
             agent: result.agent,
             modelUsed: result.modelUsed,
             summary: hasCodeBlock
-              ? 'Code generated and saved in the Conversations tab with Copy, Download, and HTML Preview buttons.'
+              ? 'Code generated and shown in the Live Preview panel below Intelligence Feed (and saved in Conversations) with Preview, Copy, and Download buttons.'
               : result.summary,
           };
         },
@@ -739,14 +814,25 @@ export default function App() {
     );
   };
 
-  const handleSelectPc = (device: PcDeviceId) => {
-    if (device === activePc) return;
-    prevPcOnlineRef.current = null;
-    setLocalPcOnline(false);
-    setActivePc(device);
-    saveActivePcDevice(device);
-    pushLog('INFO', 'Local Bridge', `Switched telemetry target to ${PC_DEVICE_LABELS[device]}.`);
-  };
+  const handleSelectPc = useCallback(
+    (device: PcDeviceId) => {
+      if (device === activePc) return;
+      prevPcOnlineRef.current = null;
+      setLocalPcOnline(false);
+      setActivePc(device);
+      saveActivePcDevice(device);
+      pushLog('INFO', 'Local Bridge', `Switched telemetry target to ${PC_DEVICE_LABELS[device]}.`);
+    },
+    [activePc, pushLog]
+  );
+
+  useEffect(() => {
+    voiceGenderActionRef.current = handleSelectVoiceGender;
+  }, [handleSelectVoiceGender]);
+
+  useEffect(() => {
+    switchPcActionRef.current = handleSelectPc;
+  }, [handleSelectPc]);
 
   const handleSaveBridgeUrls = (next: Partial<PcBridgeUrls>) => {
     prevPcOnlineRef.current = null;
@@ -856,6 +942,16 @@ export default function App() {
           modelUsed: routed.providerUsed,
         },
       ]);
+      if (routed.reply.includes('```')) {
+        setLatestPreviewItem({
+          id: `prev-txt-${Date.now()}`,
+          title: text.slice(0, 42),
+          modelUsed: routed.providerUsed,
+          timestamp: stamp,
+          content: routed.reply,
+          kind: 'code',
+        });
+      }
       pushLog(
         routed.usedFallback ? 'WARN' : 'INFO',
         'AI Router',
@@ -956,80 +1052,96 @@ export default function App() {
               />
 
               {/* Desktop / 2K Widescreen Command Center Layout */}
-              <div className="hidden lg:flex flex-col gap-3.5">
-                {/* Row 1: AI Core Overview | Central Visualizer | Live Intelligence Feed */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-stretch">
-                  <div className="xl:col-span-3">
-                    <AiCoreOverview
-                      memoryCount={totalMemories}
-                      activeAgentsCount={activeAgentsCount}
-                      totalAgentsCount={agents.length}
-                      connectedLlmsCount={connectedLlmsCount}
-                      voiceState={voiceState}
-                      systemHealth={systemHealth}
-                      onNavigate={setActiveSection}
-                    />
+              <div className="hidden lg:grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                {/* Left Column: Compacted Core, Visualizer, Agents, Timeline, Commands, Telemetry */}
+                <div className="xl:col-span-8 flex flex-col gap-3 min-w-0">
+                  {/* Row 1: AI Core Overview | Central Talking Human Avatar */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                    <div className="xl:col-span-5">
+                      <AiCoreOverview
+                        memoryCount={totalMemories}
+                        activeAgentsCount={activeAgentsCount}
+                        totalAgentsCount={agents.length}
+                        connectedLlmsCount={connectedLlmsCount}
+                        voiceState={voiceState}
+                        systemHealth={systemHealth}
+                        onNavigate={setActiveSection}
+                      />
+                    </div>
+                    <div className="xl:col-span-7">
+                      <AiCoreVisualizer
+                        voiceState={voiceState}
+                        primaryModel={primaryProvider.name}
+                        onActivateVoice={handleToggleVoice}
+                        isMutedByVoice={isMutedByVoice}
+                        voiceGender={voiceGender}
+                      />
+                    </div>
                   </div>
-                  <div className="xl:col-span-5">
-                    <AiCoreVisualizer
-                      voiceState={voiceState}
-                      primaryModel={primaryProvider.name}
-                      onActivateVoice={handleToggleVoice}
-                      isMutedByVoice={isMutedByVoice}
-                    />
-                  </div>
-                  <div className="xl:col-span-4">
-                    <LiveIntelligenceFeed logs={logs} />
-                  </div>
-                </div>
 
-                {/* Row 2: Active Agents Grid | Mission Timeline | Quick Commands */}
-                <div className="grid grid-cols-1 xl:grid-cols-[1.65fr_1fr_0.9fr] gap-3.5 items-stretch">
+                  {/* Row 2: Active Agents Grid */}
                   <ActiveAgentsGrid
                     agents={agents}
                     onToggleAgent={handleToggleAgent}
                     onViewAll={() => setActiveSection('agents')}
                   />
-                  <MissionTimeline
-                    missions={missions}
-                    onToggleMission={handleToggleMission}
-                  />
-                  <QuickCommandsPanel
-                    onRunCommand={handleRunCommand}
-                    lastRunId={lastCommandId}
-                    localPcOnline={localPcOnline}
-                  />
+
+                  {/* Row 3: Mission Timeline | Quick Commands */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                    <div className="xl:col-span-7">
+                      <MissionTimeline
+                        missions={missions}
+                        onToggleMission={handleToggleMission}
+                      />
+                    </div>
+                    <div className="xl:col-span-5">
+                      <QuickCommandsPanel
+                        onRunCommand={handleRunCommand}
+                        lastRunId={lastCommandId}
+                        localPcOnline={localPcOnline}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Row 4: System Monitor | Memory Insights | LLM Status */}
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                    <div className="xl:col-span-4">
+                      <SystemMonitor
+                        telemetry={telemetry}
+                        localPcOnline={localPcOnline}
+                        onToggleLocalPc={handleRetryBridge}
+                        activePc={activePc}
+                        onSelectPc={handleSelectPc}
+                        bridgeUrls={bridgeUrls}
+                        onSaveBridgeUrls={handleSaveBridgeUrls}
+                        onResetBridgeUrls={handleResetBridgeUrls}
+                      />
+                    </div>
+                    <div className="xl:col-span-4">
+                      <MemoryInsights
+                        growth={memoryGrowth}
+                        totalMemories={totalMemories}
+                        sessionTurns={sessionTurns}
+                        openTasks={openTaskCount}
+                        onOpenMemory={() => setActiveSection('memory')}
+                      />
+                    </div>
+                    <div className="xl:col-span-4">
+                      <LlmStatusPanel
+                        providers={providers}
+                        onSelectPrimary={handleSelectPrimaryProvider}
+                      />
+                    </div>
+                  </div>
                 </div>
 
-                {/* Row 3: Bottom Telemetry Row */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-stretch">
-                  <div className="xl:col-span-4">
-                    <SystemMonitor
-                      telemetry={telemetry}
-                      localPcOnline={localPcOnline}
-                      onToggleLocalPc={handleRetryBridge}
-                      activePc={activePc}
-                      onSelectPc={handleSelectPc}
-                      bridgeUrls={bridgeUrls}
-                      onSaveBridgeUrls={handleSaveBridgeUrls}
-                      onResetBridgeUrls={handleResetBridgeUrls}
-                    />
-                  </div>
-                  <div className="xl:col-span-4">
-                    <MemoryInsights
-                      growth={memoryGrowth}
-                      totalMemories={totalMemories}
-                      sessionTurns={sessionTurns}
-                      openTasks={openTaskCount}
-                      onOpenMemory={() => setActiveSection('memory')}
-                    />
-                  </div>
-                  <div className="xl:col-span-4">
-                    <LlmStatusPanel
-                      providers={providers}
-                      onSelectPrimary={handleSelectPrimaryProvider}
-                    />
-                  </div>
+                {/* Right Column: Intelligence Feed (top) + Live Preview stretching to footer */}
+                <div className="xl:col-span-4 flex flex-col gap-3 min-w-0 min-h-0">
+                  <LiveIntelligenceFeed logs={logs} />
+                  <LivePreviewPanel
+                    item={latestPreviewItem}
+                    onOpenConversations={() => setActiveSection('conversations')}
+                  />
                 </div>
               </div>
             </>

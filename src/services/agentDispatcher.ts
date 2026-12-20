@@ -18,7 +18,8 @@ export type MikiAgentId =
   | 'browser'
   | 'task'
   | 'memory'
-  | 'system';
+  | 'system'
+  | 'app';
 
 export const AGENT_DISPLAY_NAMES: Record<MikiAgentId, string> = {
   coding: 'Coding Agent',
@@ -27,6 +28,7 @@ export const AGENT_DISPLAY_NAMES: Record<MikiAgentId, string> = {
   task: 'Task Agent',
   memory: 'Memory Agent',
   system: 'System Agent',
+  app: 'App Control',
 };
 
 export interface AgentToolCallArgs {
@@ -86,6 +88,16 @@ export function normalizeAgentId(raw: unknown): MikiAgentId | null {
   }
   if (cleaned === 'system' || cleaned === 'pc' || cleaned === 'os') {
     return 'system';
+  }
+  if (
+    cleaned === 'app' ||
+    cleaned === 'ui' ||
+    cleaned === 'navigate' ||
+    cleaned === 'control' ||
+    cleaned === 'dashboard' ||
+    cleaned === 'settings'
+  ) {
+    return 'app';
   }
   return null;
 }
@@ -188,6 +200,13 @@ export interface AgentDispatchDeps {
     prompt: string,
     options?: { useSearch?: boolean }
   ) => Promise<{ reply: string; providerUsed: string }>;
+  callAntigravity?: (
+    prompt: string
+  ) => Promise<{ reply: string; providerUsed: string }>;
+  onAppControl?: (
+    action: string,
+    prompt: string
+  ) => { ok: boolean; summary: string };
   sendPcCommand?: (
     args: AgentToolCallArgs,
     timeoutMs: number
@@ -415,8 +434,47 @@ export async function dispatchAgentCommand(
     }
   }
 
-  // 4. CODING AGENT (Prefer Home PC Ollama 14B via bridge; fallback to Cloud Worker if offline)
+  // 0. APP CONTROL (navigate views, focus mode, male/female voice, switch PC)
+  if (args.agent === 'app') {
+    if (!deps.onAppControl) {
+      return {
+        ok: false,
+        agent: 'app',
+        modelUsed: 'MIKI UI Controller',
+        summary: 'App control handler is not connected in this context.',
+      };
+    }
+    const controlled = deps.onAppControl(action, args.prompt);
+    deps.onAgentActivity?.('app', controlled.summary);
+    return {
+      ok: controlled.ok,
+      agent: 'app',
+      modelUsed: 'MIKI UI Controller',
+      summary: controlled.summary,
+    };
+  }
+
+  // 4. CODING AGENT (Optional Antigravity primary -> Home PC Ollama 14B -> Cloud Fallback)
   if (args.agent === 'coding') {
+    if (deps.callAntigravity) {
+      try {
+        const agRes = await deps.callAntigravity(args.prompt);
+        const model = agRes.providerUsed || 'Antigravity';
+        deps.onAgentActivity?.('coding', `${model}: ${args.prompt.slice(0, 60)}`);
+        return {
+          ok: true,
+          agent: 'coding',
+          modelUsed: model,
+          summary: agRes.reply,
+        };
+      } catch (err) {
+        deps.onAgentActivity?.(
+          'coding',
+          `Antigravity unavailable (${err instanceof Error ? err.message : 'fallback'}), switching to Ollama 14B / Cloud.`
+        );
+      }
+    }
+
     if (deps.localPcOnline && deps.sendPcCommand) {
       try {
         const res = await deps.sendPcCommand(args, PC_COMMAND_TIMEOUT_MS.coding);

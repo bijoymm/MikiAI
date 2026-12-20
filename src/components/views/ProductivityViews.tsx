@@ -7,6 +7,7 @@ import type {
   MemoryGrowthPoint,
   TaskItem,
 } from '../../types/miki';
+import { downloadCodeSnippet, parseMessageSegments } from '../../utils/codeBlocks';
 import { filterTasks } from '../../utils/mikiLogic';
 import { MemoryInsights } from '../MemoryInsights';
 
@@ -449,71 +450,6 @@ interface ConversationsViewProps {
   messages: ConversationMessage[];
   onSendMessage: (text: string) => void;
   primaryModel: string;
-}
-
-interface MessageSegment {
-  type: 'text' | 'code';
-  lang?: string;
-  content: string;
-}
-
-const CODE_EXT_BY_LANG: Record<string, string> = {
-  html: 'html',
-  htm: 'html',
-  css: 'css',
-  js: 'js',
-  javascript: 'js',
-  ts: 'ts',
-  typescript: 'ts',
-  tsx: 'tsx',
-  jsx: 'jsx',
-  py: 'py',
-  python: 'py',
-  json: 'json',
-  sql: 'sql',
-  sh: 'sh',
-  bash: 'sh',
-};
-
-function parseMessageSegments(text: string): MessageSegment[] {
-  const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  const segments: MessageSegment[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      const leading = text.slice(lastIndex, match.index).trim();
-      if (leading) segments.push({ type: 'text', content: leading });
-    }
-    segments.push({
-      type: 'code',
-      lang: (match[1] || 'txt').toLowerCase(),
-      content: match[2].trimEnd(),
-    });
-    lastIndex = regex.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    const trailing = text.slice(lastIndex).trim();
-    if (trailing) segments.push({ type: 'text', content: trailing });
-  }
-
-  return segments.length > 0 ? segments : [{ type: 'text', content: text }];
-}
-
-function downloadCodeSnippet(code: string, lang: string, index: number) {
-  const ext = CODE_EXT_BY_LANG[lang] ?? 'txt';
-  const fileName = `miki-generated-${index + 1}.${ext}`;
-  const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function ConversationsView({

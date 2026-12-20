@@ -103,6 +103,34 @@
   100% { transform: scale(1.28); opacity: 0; }
 }
 
+@keyframes miki-head-idle {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  50% { transform: translateY(-2.5px) rotate(0.4deg); }
+}
+
+@keyframes miki-head-talk {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  20% { transform: translateY(-2px) rotate(-1.6deg); }
+  45% { transform: translateY(1px) rotate(1.3deg); }
+  70% { transform: translateY(-1.5px) rotate(-0.9deg); }
+  88% { transform: translateY(0.5px) rotate(0.8deg); }
+}
+
+@keyframes miki-mouth-talk {
+  0%, 100% { transform: scaleY(0.28) scaleX(0.95); }
+  14% { transform: scaleY(1.15) scaleX(0.88); }
+  28% { transform: scaleY(0.45) scaleX(1.06); }
+  44% { transform: scaleY(1.35) scaleX(0.84); }
+  58% { transform: scaleY(0.25) scaleX(1.02); }
+  73% { transform: scaleY(0.98) scaleX(0.92); }
+  86% { transform: scaleY(0.52) scaleX(1.04); }
+}
+
+@keyframes miki-eye-blink {
+  0%, 44%, 48%, 94%, 98%, 100% { transform: scaleY(1); }
+  46%, 96% { transform: scaleY(0.12); }
+}
+
 .animate-miki-spin {
   animation: miki-spin-slow 24s linear infinite;
 }
@@ -132,6 +160,26 @@
   animation: miki-ring-pulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+.animate-miki-head-idle {
+  animation: miki-head-idle 4.2s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.animate-miki-head-talk {
+  animation: miki-head-talk 2.1s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.animate-miki-mouth-talk {
+  animation: miki-mouth-talk 0.62s ease-in-out infinite;
+  transform-origin: center center;
+}
+
+.animate-miki-blink {
+  animation: miki-eye-blink 4.8s ease-in-out infinite;
+  transform-origin: center center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-miki-spin,
   .animate-miki-spin-fast,
@@ -139,7 +187,11 @@
   .animate-miki-breathe,
   .animate-miki-listen,
   .animate-miki-wave,
-  .animate-miki-ping-soft {
+  .animate-miki-ping-soft,
+  .animate-miki-head-idle,
+  .animate-miki-head-talk,
+  .animate-miki-mouth-talk,
+  .animate-miki-blink {
     animation: none !important;
   }
 }

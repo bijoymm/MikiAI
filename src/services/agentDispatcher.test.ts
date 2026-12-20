@@ -277,3 +277,60 @@ test('supports task delete via voice and instant system telemetry monitoring rea
   assert.equal(delRes.ok, true);
   assert.equal(tasks.length, 0);
 });
+
+test('prefers Antigravity for coding when configured and falls back cleanly to Ollama 14B', async () => {
+  assert.equal(normalizeAgentId('app'), 'app');
+  assert.equal(normalizeAgentId('navigate'), 'app');
+
+  const agPrimary = makeDeps({
+    localPcOnline: true,
+    callAntigravity: async () => ({
+      reply: '```html\n<h1>Hello</h1>\n```',
+      providerUsed: 'Antigravity',
+    }),
+    sendPcCommand: async () => {
+      throw new Error('should not call PC when Antigravity succeeded');
+    },
+  });
+  const agRes = await dispatchAgentCommand(
+    { agent: 'coding', action: 'generate', prompt: 'Build a login page' },
+    agPrimary.deps
+  );
+  assert.equal(agRes.ok, true);
+  assert.equal(agRes.modelUsed, 'Antigravity');
+
+  const agFallback = makeDeps({
+    localPcOnline: true,
+    callAntigravity: async () => {
+      throw new Error('quota exceeded');
+    },
+    sendPcCommand: async (args) => ({
+      id: 'cmd-fb',
+      ok: true,
+      agent: args.agent,
+      modelUsed: 'Ollama 14B (Local)',
+      output: 'Served from Ollama 14B fallback.',
+    }),
+  });
+  const fbRes = await dispatchAgentCommand(
+    { agent: 'coding', action: 'generate', prompt: 'Build a login page' },
+    agFallback.deps
+  );
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.modelUsed, 'Ollama 14B (Local)');
+  assert.equal(fbRes.summary, 'Served from Ollama 14B fallback.');
+
+  const uiDeps = makeDeps({
+    onAppControl: (action, prompt) => ({
+      ok: true,
+      summary: `Executed ${action}: ${prompt}`,
+    }),
+  });
+  const appRes = await dispatchAgentCommand(
+    { agent: 'app', action: 'navigate', prompt: 'tasks' },
+    uiDeps.deps
+  );
+  assert.equal(appRes.ok, true);
+  assert.equal(appRes.summary, 'Executed navigate: tasks');
+});
+
