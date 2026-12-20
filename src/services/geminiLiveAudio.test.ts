@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   GEMINI_LIVE_WS_BASE,
   INPUT_SAMPLE_RATE,
+  MIC_SOFT_GAIN,
   VOICE_NAME_BY_GENDER,
+  applyGentleMicGain,
   base64ToBytes,
   buildGeminiLiveWsUrl,
   buildRealtimeAudioChunkMessage,
   bytesToBase64,
+  computeRms,
   detectVoiceMuteCommand,
   downsampleFloat32,
   float32ToInt16Pcm,
@@ -110,4 +113,34 @@ test('detectVoiceMuteCommand recognizes English, Banglish, and Bengali mute/unmu
   assert.equal(detectVoiceMuteCommand('my morning commute is fine'), null);
   assert.equal(detectVoiceMuteCommand('What is the weather?'), null);
   assert.equal(detectVoiceMuteCommand(''), null);
+});
+
+test('computes RMS safely, boosts quiet mic frames with clamping, and strips NaN values', () => {
+  const quiet = new Float32Array([0.02, -0.02, 0.02, -0.02]);
+  const rms = computeRms(quiet);
+  assert.ok(Math.abs(rms - 0.02) < 0.0001);
+
+  const boosted = applyGentleMicGain(quiet, rms);
+  assert.ok(Math.abs(boosted[0] - 0.02 * MIC_SOFT_GAIN) < 0.0001);
+
+  // Loud signal stays unboosted so it does not clip
+  const loud = new Float32Array([0.7, -0.7, 0.7, -0.7]);
+  const unboosted = applyGentleMicGain(loud, computeRms(loud));
+  assert.ok(Math.abs(unboosted[0] - 0.7) < 0.0001);
+
+  // NaN / Infinity safely become 0 in downsampleFloat32 and float32ToInt16Pcm
+  const dirty = new Float32Array([NaN, 0.1, Infinity, -0.1, -Infinity, 0.0]);
+  const cleanResampled = downsampleFloat32(dirty, 48000, 16000);
+  for (const s of cleanResampled) {
+    assert.equal(Number.isFinite(s), true);
+  }
+  const pcm = float32ToInt16Pcm(dirty);
+  assert.equal(pcm[0], 0);
+  assert.equal(pcm[2], 0);
+  assert.equal(pcm[4], 0);
+
+  // Invalid sample rates fall back cleanly without NaN
+  const invalidRate = downsampleFloat32(quiet, 0, 16000);
+  assert.equal(invalidRate.length, quiet.length);
+  assert.equal(Number.isFinite(invalidRate[0]), true);
 });

@@ -49,16 +49,78 @@ export function saveVoiceGender(gender: MikiVoiceGender): void {
   }
 }
 
+export const MIC_NEAR_ZERO_RMS_THRESHOLD = 0.0015;
+export const MIC_SPEECH_RMS_THRESHOLD = 0.012;
+export const MIC_SILENCE_WARN_MS = 3000;
+export const MIC_SOFT_GAIN = 1.8;
+export const MIC_GAIN_BOOST_CEILING = 0.25;
+export const SPEECH_LOG_THROTTLE_MS = 4000;
+
+/**
+ * Computes RMS amplitude of a Float32 PCM buffer, safely ignoring non-finite values.
+ */
+export function computeRms(input: Float32Array): number {
+  if (input.length === 0) return 0;
+  let sumSq = 0;
+  let validCount = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const sample = input[i];
+    if (!Number.isFinite(sample)) continue;
+    sumSq += sample * sample;
+    validCount += 1;
+  }
+  return validCount > 0 ? Math.sqrt(sumSq / validCount) : 0;
+}
+
+/**
+ * Applies a gentle software gain (default 1.8x, clamped to [-1, 1]) only when
+ * signal is quiet-to-moderate so normal speech reaches Gemini Live VAD cleanly
+ * without clipping loud audio. Also sanitizes any NaN/Infinity samples to 0.
+ */
+export function applyGentleMicGain(
+  input: Float32Array,
+  rms: number,
+  gain: number = MIC_SOFT_GAIN
+): Float32Array {
+  const shouldBoost =
+    Number.isFinite(rms) && rms > 0.0005 && rms < MIC_GAIN_BOOST_CEILING;
+  const multiplier = shouldBoost ? gain : 1;
+  const output = new Float32Array(input.length);
+  for (let i = 0; i < input.length; i += 1) {
+    const raw = input[i];
+    if (!Number.isFinite(raw)) {
+      output[i] = 0;
+      continue;
+    }
+    output[i] = Math.max(-1, Math.min(1, raw * multiplier));
+  }
+  return output;
+}
+
 /**
  * Downsamples Float32 PCM audio to the target sample rate using linear averaging.
+ * Guards against invalid sample rates and non-finite samples so NaN buffers never occur.
  */
 export function downsampleFloat32(
   input: Float32Array,
   inputSampleRate: number,
   outputSampleRate: number
 ): Float32Array {
-  if (inputSampleRate === outputSampleRate || input.length === 0) {
+  if (input.length === 0) {
     return input;
+  }
+  if (
+    !Number.isFinite(inputSampleRate) ||
+    inputSampleRate <= 0 ||
+    !Number.isFinite(outputSampleRate) ||
+    outputSampleRate <= 0 ||
+    inputSampleRate === outputSampleRate
+  ) {
+    const clean = new Float32Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      clean[i] = Number.isFinite(input[i]) ? input[i] : 0;
+    }
+    return clean;
   }
   const ratio = inputSampleRate / outputSampleRate;
   const newLength = Math.max(1, Math.round(input.length / ratio));
@@ -74,7 +136,9 @@ export function downsampleFloat32(
     let accum = 0;
     let count = 0;
     for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
-      accum += input[i];
+      const sample = input[i];
+      if (!Number.isFinite(sample)) continue;
+      accum += sample;
       count += 1;
     }
     result[offsetResult] = count > 0 ? accum / count : 0;
@@ -90,7 +154,8 @@ export function downsampleFloat32(
 export function float32ToInt16Pcm(input: Float32Array): Int16Array {
   const output = new Int16Array(input.length);
   for (let i = 0; i < input.length; i += 1) {
-    const s = Math.max(-1, Math.min(1, input[i]));
+    const raw = input[i];
+    const s = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
     output[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
   }
   return output;
@@ -330,6 +395,11 @@ export class GeminiLiveAudioClient {
   private stopped = false;
   private isMutedByVoice = false;
   private currentState: VoiceState = 'idle';
+  private nearZeroSinceMs: number | null = null;
+  private warnedNearZeroMic = false;
+  private lastSpeechLogMs = 0;
+  private lastTurnLogMs = 0;
+  private outgoingChunksSent = 0;
 
   constructor(callbacks: GeminiLiveSessionCallbacks) {
     this.callbacks = callbacks;
@@ -457,9 +527,10 @@ export class GeminiLiveAudioClient {
 
     ws.onopen = () => {
       if (this.stopped || this.ws !== ws) return;
+      const trackLabel = this.micStream?.getAudioTracks?.()[0]?.label || 'Default Mic';
       this.callbacks.onStatusLog?.(
         'OK',
-        `Gemini 4 Live connected (${voiceLabel} voice). Speak freely.`
+        `Gemini 4 Live connected (${voiceLabel} · ${trackLabel}). Speak freely.`
       );
       this.startMicStreaming(ws);
       this.setState('listening');
@@ -488,6 +559,12 @@ export class GeminiLiveAudioClient {
   private startMicStreaming(ws: WebSocket) {
     if (!this.inputCtx || !this.micStream) return;
 
+    if (this.inputCtx.state === 'suspended') {
+      void this.inputCtx.resume().catch(() => {
+        // Ignore resume failure
+      });
+    }
+
     this.micSource = this.inputCtx.createMediaStreamSource(this.micStream);
     this.processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
 
@@ -495,23 +572,70 @@ export class GeminiLiveAudioClient {
     this.silentGain = this.inputCtx.createGain();
     this.silentGain.gain.value = 0;
 
-    const sourceRate = this.inputCtx.sampleRate;
+    const sourceRate = this.inputCtx.sampleRate || INPUT_SAMPLE_RATE;
 
     this.processor.onaudioprocess = (event: AudioProcessingEvent) => {
+      // Never block outgoing audio on turnComplete or isMutedByVoice
       if (this.stopped || ws.readyState !== WebSocket.OPEN) return;
+
+      if (this.inputCtx && this.inputCtx.state === 'suspended') {
+        void this.inputCtx.resume().catch(() => {
+          // Ignore resume failure
+        });
+      }
+
       const channelData = event.inputBuffer.getChannelData(0);
       const resampled = downsampleFloat32(
         channelData,
         sourceRate,
         INPUT_SAMPLE_RATE
       );
-      const pcm16 = float32ToInt16Pcm(resampled);
+      const rawRms = computeRms(resampled);
+      const now = Date.now();
+
+      // Detect dead / muted hardware mic or wrong input device (>3s near zero)
+      if (rawRms < MIC_NEAR_ZERO_RMS_THRESHOLD) {
+        if (this.nearZeroSinceMs === null) {
+          this.nearZeroSinceMs = now;
+        } else if (
+          now - this.nearZeroSinceMs >= MIC_SILENCE_WARN_MS &&
+          !this.warnedNearZeroMic
+        ) {
+          this.warnedNearZeroMic = true;
+          console.warn('Mic signal near zero');
+          this.callbacks.onStatusLog?.(
+            'WARN',
+            'Mic signal near zero (>3s). Check active microphone device or input volume.'
+          );
+        }
+      } else {
+        this.nearZeroSinceMs = null;
+        this.warnedNearZeroMic = false;
+      }
+
+      const gained = applyGentleMicGain(resampled, rawRms);
+      const boostedRms = computeRms(gained);
+
+      const pcm16 = float32ToInt16Pcm(gained);
       const base64 = bytesToBase64(new Uint8Array(pcm16.buffer));
       const payload = buildRealtimeAudioChunkMessage(base64);
       try {
         ws.send(JSON.stringify(payload));
+        this.outgoingChunksSent += 1;
       } catch {
         // Ignore send errors during socket teardown
+        return;
+      }
+
+      if (
+        boostedRms >= MIC_SPEECH_RMS_THRESHOLD &&
+        now - this.lastSpeechLogMs >= SPEECH_LOG_THROTTLE_MS
+      ) {
+        this.lastSpeechLogMs = now;
+        this.callbacks.onStatusLog?.(
+          'INFO',
+          `Mic speech sent (RMS ${boostedRms.toFixed(3)}, chunk #${this.outgoingChunksSent}).`
+        );
       }
     };
 
@@ -571,16 +695,26 @@ export class GeminiLiveAudioClient {
     }
 
     // Audio Output Gate: silently drop incoming PCM chunks while muted by voice
-    if (this.isMutedByVoice) {
-      return;
+    // (outgoing mic streaming remains active so "Miki speak" / "কথা বলো" still works)
+    if (!this.isMutedByVoice) {
+      for (const base64Audio of parsed.audioChunksBase64) {
+        this.enqueuePcm24kAudio(base64Audio);
+      }
     }
 
-    for (const base64Audio of parsed.audioChunksBase64) {
-      this.enqueuePcm24kAudio(base64Audio);
-    }
-
-    if (parsed.turnComplete && this.activeSources.size === 0 && !this.stopped) {
-      this.setState('listening');
+    if (parsed.turnComplete && !this.stopped) {
+      const now = Date.now();
+      if (now - this.lastTurnLogMs >= 800) {
+        this.lastTurnLogMs = now;
+        this.callbacks.onStatusLog?.(
+          'INFO',
+          'Gemini turnComplete — mic remains open for next command.'
+        );
+      }
+      if (this.activeSources.size === 0) {
+        this.nextPlayTime = 0;
+        this.setState('listening');
+      }
     }
   }
 
@@ -622,7 +756,9 @@ export class GeminiLiveAudioClient {
     source.connect(this.outputCtx.destination);
 
     const now = this.outputCtx.currentTime;
-    const startAt = Math.max(now, this.nextPlayTime);
+    // Start cleanly from `now` at the beginning of each new turn
+    const startAt =
+      this.activeSources.size === 0 ? now : Math.max(now, this.nextPlayTime);
     this.nextPlayTime = startAt + buffer.duration;
 
     this.activeSources.add(source);
@@ -640,6 +776,9 @@ export class GeminiLiveAudioClient {
       source.start(startAt);
     } catch {
       this.activeSources.delete(source);
+      if (this.activeSources.size === 0) {
+        this.nextPlayTime = 0;
+      }
     }
   }
 
@@ -725,6 +864,11 @@ export class GeminiLiveAudioClient {
       }
     }
 
+    this.nearZeroSinceMs = null;
+    this.warnedNearZeroMic = false;
+    this.lastSpeechLogMs = 0;
+    this.lastTurnLogMs = 0;
+    this.outgoingChunksSent = 0;
     if (this.isMutedByVoice) {
       this.isMutedByVoice = false;
       this.callbacks.onMuteChange?.(false);
