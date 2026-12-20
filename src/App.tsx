@@ -45,12 +45,12 @@ import {
 import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
 import { routeGeneralCommand } from './services/aiRouter';
 import {
-  cancelSpeech,
-  isSpeechRecognitionSupported,
-  speakText,
-  startVoiceRecognition,
-  type VoiceRecognitionHandle,
-} from './services/speechService';
+  GeminiLiveAudioClient,
+  loadVoiceGender,
+  type MikiVoiceGender,
+  saveVoiceGender,
+  VOICE_NAME_BY_GENDER,
+} from './services/geminiLiveAudio';
 import {
   DEFAULT_BRIDGE_URLS,
   getEffectiveBridgeUrl,
@@ -98,10 +98,12 @@ export default function App() {
 
   // Voice & focus state
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
+  const [isMutedByVoice, setIsMutedByVoice] = useState(false);
+  const [voiceGender, setVoiceGender] = useState<MikiVoiceGender>(() => loadVoiceGender());
   const [focusMode, setFocusMode] = useState(false);
   const [lastTranscript, setLastTranscript] = useState('');
   const voiceTimersRef = useRef<number[]>([]);
-  const recognitionRef = useRef<VoiceRecognitionHandle | null>(null);
+  const liveClientRef = useRef<GeminiLiveAudioClient | null>(null);
   const voiceSessionIdRef = useRef(0);
 
   // Global search
@@ -250,23 +252,24 @@ export default function App() {
   const stopVoiceSession = useCallback(() => {
     voiceSessionIdRef.current += 1;
     clearVoiceTimers();
-    if (recognitionRef.current) {
-      recognitionRef.current.abort();
-      recognitionRef.current = null;
+    if (liveClientRef.current) {
+      liveClientRef.current.stop();
+      liveClientRef.current = null;
     }
-    cancelSpeech();
+    setIsMutedByVoice(false);
     setVoiceState('idle');
     setLastTranscript('');
   }, [clearVoiceTimers]);
 
-  // Cleanup active speech & recognition on unmount
+  // Cleanup active Gemini Live audio session on unmount
   useEffect(() => {
     return () => {
       voiceSessionIdRef.current += 1;
       voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
-      recognitionRef.current?.abort();
-      recognitionRef.current = null;
-      cancelSpeech();
+      if (liveClientRef.current) {
+        liveClientRef.current.stop();
+        liveClientRef.current = null;
+      }
     };
   }, []);
 
@@ -318,156 +321,113 @@ export default function App() {
     [searchQuery, agents, tasks, memories, logs, docs, messages]
   );
 
-  const speakReply = useCallback(
-    (text: string, label: string, sessionId: number) => {
-      if (sessionId !== voiceSessionIdRef.current) return;
-      setVoiceState('speaking');
-      setLastTranscript(`${text} (${label})`);
-      speakText(text, {
-        onError: (msg) => {
-          pushLog('WARN', 'Voice Core', msg);
-        },
-        onEnd: () => {
-          if (sessionId === voiceSessionIdRef.current) {
-            setVoiceState('idle');
-            setLastTranscript('');
-          }
-        },
-      });
-    },
-    [pushLog]
-  );
+  const startLiveAudioSession = useCallback(
+    (gender: MikiVoiceGender) => {
+      stopVoiceSession();
+      const sessionId = voiceSessionIdRef.current;
+      const voiceName = VOICE_NAME_BY_GENDER[gender];
+      setLastTranscript(`Connecting to Gemini 4 Live (${voiceName})...`);
+      pushLog(
+        'INFO',
+        'Voice Core',
+        `Opening Gemini 4 Live audio session (${voiceName} voice).`
+      );
 
-  const processVoiceCommand = useCallback(
-    (commandText: string, sessionId: number) => {
-      if (sessionId !== voiceSessionIdRef.current) return;
-      setVoiceState('thinking');
-      setLastTranscript(`"${commandText}"`);
-      pushLog('INFO', 'Voice Core', `Heard: "${commandText}"`);
-
-      void routeGeneralCommand(
-        commandText,
-        { activeAgents: activeAgentsCount, openTasks: openTaskCount },
-        { localPcOnline }
-      )
-        .then((routed) => {
+      const client = new GeminiLiveAudioClient({
+        voiceGender: gender,
+        onStateChange: (next) => {
           if (sessionId !== voiceSessionIdRef.current) return;
-          if (!routed.localPcOnline && localPcOnline) {
-            setLocalPcOnline(false);
-            setProviders((list) =>
-              list.map((p) =>
-                p.id === 'ollama-14b' ? { ...p, status: 'offline' } : p
-              )
+          setVoiceState(next);
+          if (next === 'listening') {
+            setLastTranscript(
+              client.getMutedByVoice()
+                ? "Audio muted — say 'Miki speak' to resume."
+                : `Live mic active (${voiceName}) — speak freely.`
             );
+          } else if (next === 'thinking') {
+            setLastTranscript(`Connecting Gemini 4 Live (${voiceName})...`);
           }
-          setSessionTurns((n) => n + 1);
+        },
+        onMuteChange: (muted) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          setIsMutedByVoice(muted);
+          setLastTranscript(
+            muted
+              ? "Audio muted — say 'Miki speak' to resume."
+              : `Live mic active (${voiceName}) — speak freely.`
+          );
+        },
+        onTranscript: (text, role) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          if (!client.getMutedByVoice()) {
+            setLastTranscript(role === 'operator' ? `"${text}"` : text);
+          }
           const stamp = formatLogTime(new Date());
+          setSessionTurns((n) => n + 1);
           setMessages((prev) => [
             ...prev,
             {
-              id: `msg-op-${Date.now()}`,
-              sender: 'operator',
-              text: commandText,
+              id: `msg-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              sender: role,
+              text,
               timestamp: stamp,
               mode: 'voice',
-            },
-            {
-              id: `msg-miki-${Date.now() + 1}`,
-              sender: 'miki',
-              text: routed.reply,
-              timestamp: stamp,
-              mode: 'voice',
-              modelUsed: routed.providerUsed,
+              modelUsed: role === 'miki' ? `Gemini 4 Live (${voiceName})` : undefined,
             },
           ]);
-          pushLog(
-            routed.usedFallback ? 'WARN' : 'OK',
-            'Voice Core',
-            `${routed.reply} (${routed.providerUsed})`
-          );
-          speakReply(routed.reply, routed.providerUsed, sessionId);
-        })
-        .catch(() => {
+          if (role === 'miki') {
+            pushLog('OK', 'Voice Core', `${text} (Gemini 4 Live · ${voiceName})`);
+          }
+        },
+        onStatusLog: (severity, message) => {
           if (sessionId !== voiceSessionIdRef.current) return;
-          const fallbackMsg = 'I encountered an issue reaching the AI service. Please try again.';
-          pushLog('WARN', 'Voice Core', fallbackMsg);
-          speakReply(fallbackMsg, 'Voice Core', sessionId);
-        });
-    },
-    [activeAgentsCount, localPcOnline, openTaskCount, pushLog, speakReply]
-  );
-
-  // Interactive real Voice Session: mic STT -> aiRouter -> real TTS output
-  const handleToggleVoice = useCallback(() => {
-    if (voiceState !== 'idle') {
-      stopVoiceSession();
-      pushLog('INFO', 'Voice Core', 'Voice session stopped by Operator.');
-      return;
-    }
-
-    stopVoiceSession();
-    const sessionId = voiceSessionIdRef.current;
-    setVoiceState('listening');
-    setLastTranscript('Listening to microphone...');
-
-    if (!isSpeechRecognitionSupported()) {
-      pushLog(
-        'WARN',
-        'Voice Core',
-        'Browser speech recognition unavailable — delivering spoken system briefing.'
-      );
-      processVoiceCommand('Give me a quick system and mission summary.', sessionId);
-      return;
-    }
-
-    pushLog('INFO', 'Voice Core', 'Microphone listening via Web Speech Recognition.');
-    let gotFinal = false;
-    let hadError = false;
-
-    const handle = startVoiceRecognition({
-      onInterim: (interim) => {
-        if (sessionId !== voiceSessionIdRef.current) return;
-        setLastTranscript(`"${interim}"`);
-      },
-      onFinal: (transcript) => {
-        if (sessionId !== voiceSessionIdRef.current) return;
-        gotFinal = true;
-        recognitionRef.current?.stop();
-        recognitionRef.current = null;
-        processVoiceCommand(transcript, sessionId);
-      },
-      onError: (message, code) => {
-        if (sessionId !== voiceSessionIdRef.current) return;
-        recognitionRef.current = null;
-        if (code === 'aborted') {
+          pushLog(severity, 'Voice Core', message);
+        },
+        onError: (message) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          pushLog('WARN', 'Voice Core', message);
+          setLastTranscript(message);
+        },
+        onClose: () => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          liveClientRef.current = null;
+          setIsMutedByVoice(false);
           setVoiceState('idle');
           setLastTranscript('');
-          return;
-        }
-        hadError = true;
-        pushLog('WARN', 'Voice Core', message);
-        setLastTranscript(message);
-        const timer = window.setTimeout(() => {
-          if (sessionId === voiceSessionIdRef.current) {
-            setVoiceState('idle');
-            setLastTranscript('');
-          }
-        }, 2800);
-        voiceTimersRef.current = [timer];
-      },
-      onEnd: () => {
-        if (sessionId !== voiceSessionIdRef.current) return;
-        recognitionRef.current = null;
-        if (!gotFinal && !hadError) {
-          setVoiceState((cur) => (cur === 'listening' ? 'idle' : cur));
-        }
-      },
-    });
+        },
+      });
 
-    if (handle) {
-      recognitionRef.current = handle;
+      liveClientRef.current = client;
+      void client.start();
+    },
+    [pushLog, stopVoiceSession]
+  );
+
+  const handleToggleVoice = useCallback(() => {
+    if (liveClientRef.current || voiceState !== 'idle') {
+      stopVoiceSession();
+      pushLog('INFO', 'Voice Core', 'Gemini 4 Live session stopped by Operator.');
+      return;
     }
-  }, [processVoiceCommand, pushLog, stopVoiceSession, voiceState]);
+    startLiveAudioSession(voiceGender);
+  }, [pushLog, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
+
+  const handleSelectVoiceGender = useCallback(
+    (gender: MikiVoiceGender) => {
+      if (gender === voiceGender) return;
+      setVoiceGender(gender);
+      saveVoiceGender(gender);
+      pushLog(
+        'INFO',
+        'Voice Core',
+        `Voice persona set to ${gender === 'male' ? 'Male' : 'Female'} (${VOICE_NAME_BY_GENDER[gender]}).`
+      );
+      if (liveClientRef.current) {
+        startLiveAudioSession(gender);
+      }
+    },
+    [pushLog, startLiveAudioSession, voiceGender]
+  );
 
   const handleToggleAgent = (id: string) => {
     setAgents((prev) =>
@@ -561,8 +521,6 @@ export default function App() {
     } else {
       const summaryText = `Daily summary: ${activeAgentsCount} agents running, ${openTaskCount} open tasks, and system health at ${systemHealth} percent.`;
       pushLog('OK', 'Daily Summary', summaryText);
-      stopVoiceSession();
-      speakReply(summaryText, 'Daily Summary', voiceSessionIdRef.current);
     }
     window.setTimeout(() => {
       setLastCommandId((cur) => (cur === cmd.id ? null : cur));
@@ -631,8 +589,6 @@ export default function App() {
         'AI Router',
         `Response served by ${routed.providerUsed}.`
       );
-      stopVoiceSession();
-      speakReply(routed.reply, routed.providerUsed, voiceSessionIdRef.current);
     });
   };
 
@@ -683,6 +639,7 @@ export default function App() {
         openTaskCount={openTaskCount}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        isMutedByVoice={isMutedByVoice}
       />
 
       {/* Right Main Area */}
@@ -746,6 +703,7 @@ export default function App() {
                       voiceState={voiceState}
                       primaryModel={primaryProvider.name}
                       onActivateVoice={handleToggleVoice}
+                      isMutedByVoice={isMutedByVoice}
                     />
                   </div>
                   <div className="xl:col-span-4">
@@ -809,20 +767,9 @@ export default function App() {
             <AiCoreView
               voiceState={voiceState}
               onSetVoiceState={(next) => {
-                if (next === 'speaking') {
+                if (next === 'idle') {
                   stopVoiceSession();
-                  speakReply(
-                    `MIKI voice output online. ${activeAgentsCount} agents active and ${openTaskCount} open tasks.`,
-                    primaryProvider.name,
-                    voiceSessionIdRef.current
-                  );
                 } else {
-                  clearVoiceTimers();
-                  if (recognitionRef.current) {
-                    recognitionRef.current.abort();
-                    recognitionRef.current = null;
-                  }
-                  cancelSpeech();
                   setVoiceState(next);
                 }
               }}
@@ -833,6 +780,9 @@ export default function App() {
               localPcOnline={localPcOnline}
               activePc={activePc}
               activeBridgeUrl={activeBridgeUrl}
+              voiceGender={voiceGender}
+              onSelectVoiceGender={handleSelectVoiceGender}
+              isMutedByVoice={isMutedByVoice}
             />
           ) : null}
 
@@ -964,6 +914,9 @@ export default function App() {
           voiceState={voiceState}
           lastTranscript={lastTranscript}
           onToggleVoice={handleToggleVoice}
+          voiceGender={voiceGender}
+          onSelectVoiceGender={handleSelectVoiceGender}
+          isMutedByVoice={isMutedByVoice}
         />
       </div>
 

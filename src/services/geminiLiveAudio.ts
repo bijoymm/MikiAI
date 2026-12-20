@@ -1,0 +1,739 @@
+/**
+ * Gemini 4 Live Native Audio WebSocket Client
+ * -------------------------------------------
+ * Streams live 16kHz PCM mono microphone audio as `realtimeInput.mediaChunks`
+ * over wss://miki-cloud-fallback.mavxon.workers.dev/live?voice=Aoede|Charon
+ * and plays back incoming 24kHz PCM audio seamlessly using the Web Audio API.
+ */
+
+import type { VoiceState } from '../types/miki';
+
+export type MikiVoiceGender = 'female' | 'male';
+export type GeminiLiveVoiceName = 'Aoede' | 'Charon';
+
+export const VOICE_NAME_BY_GENDER: Record<MikiVoiceGender, GeminiLiveVoiceName> = {
+  female: 'Aoede',
+  male: 'Charon',
+};
+
+export const GEMINI_LIVE_WS_BASE =
+  'wss://miki-cloud-fallback.mavxon.workers.dev/live';
+export const STORAGE_KEY_VOICE_GENDER = 'miki.voiceGender';
+
+export const INPUT_SAMPLE_RATE = 16000;
+export const OUTPUT_SAMPLE_RATE = 24000;
+
+export function buildGeminiLiveWsUrl(
+  gender: MikiVoiceGender,
+  baseUrl: string = GEMINI_LIVE_WS_BASE
+): string {
+  const voice = VOICE_NAME_BY_GENDER[gender];
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${sep}voice=${encodeURIComponent(voice)}`;
+}
+
+export function loadVoiceGender(): MikiVoiceGender {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEY_VOICE_GENDER);
+    return saved === 'male' ? 'male' : 'female';
+  } catch {
+    return 'female';
+  }
+}
+
+export function saveVoiceGender(gender: MikiVoiceGender): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY_VOICE_GENDER, gender);
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+/**
+ * Downsamples Float32 PCM audio to the target sample rate using linear averaging.
+ */
+export function downsampleFloat32(
+  input: Float32Array,
+  inputSampleRate: number,
+  outputSampleRate: number
+): Float32Array {
+  if (inputSampleRate === outputSampleRate || input.length === 0) {
+    return input;
+  }
+  const ratio = inputSampleRate / outputSampleRate;
+  const newLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.min(
+      input.length,
+      Math.round((offsetResult + 1) * ratio)
+    );
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
+      accum += input[i];
+      count += 1;
+    }
+    result[offsetResult] = count > 0 ? accum / count : 0;
+    offsetResult += 1;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
+/**
+ * Converts normalized Float32 samples (-1..1) into 16-bit signed linear PCM.
+ */
+export function float32ToInt16Pcm(input: Float32Array): Int16Array {
+  const output = new Int16Array(input.length);
+  for (let i = 0; i < input.length; i += 1) {
+    const s = Math.max(-1, Math.min(1, input[i]));
+    output[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  }
+  return output;
+}
+
+/**
+ * Converts 16-bit signed linear PCM samples back into Float32 (-1..1).
+ */
+export function int16PcmToFloat32(input: Int16Array): Float32Array {
+  const output = new Float32Array(input.length);
+  for (let i = 0; i < input.length; i += 1) {
+    output[i] = input[i] / 0x8000;
+  }
+  return output;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, i + chunkSize);
+      binary += String.fromCharCode(...slice);
+    }
+    return btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
+export function base64ToBytes(base64: string): Uint8Array {
+  if (typeof atob === 'function') {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+  return new Uint8Array(Buffer.from(base64, 'base64'));
+}
+
+export function buildRealtimeAudioChunkMessage(base64Pcm: string) {
+  return {
+    realtimeInput: {
+      mediaChunks: [
+        {
+          mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}`,
+          data: base64Pcm,
+        },
+      ],
+    },
+  };
+}
+
+export interface ParsedLiveServerMessage {
+  audioChunksBase64: string[];
+  transcriptText: string | null;
+  inputTranscript: string | null;
+  outputTranscript: string | null;
+  interrupted: boolean;
+  turnComplete: boolean;
+  setupComplete: boolean;
+  errorMessage: string | null;
+}
+
+interface RawLivePart {
+  text?: unknown;
+  inlineData?: {
+    mimeType?: unknown;
+    data?: unknown;
+  };
+}
+
+interface RawLiveMessage {
+  setupComplete?: unknown;
+  error?: { message?: unknown } | unknown;
+  serverContent?: {
+    interrupted?: unknown;
+    turnComplete?: unknown;
+    inputTranscription?: { text?: unknown };
+    outputTranscription?: { text?: unknown };
+    modelTurn?: {
+      parts?: unknown;
+    };
+  };
+}
+
+/**
+ * Extracts 24kHz PCM audio chunks, transcripts, and lifecycle flags from a
+ * Gemini Live WebSocket server JSON payload.
+ */
+export function parseLiveServerMessage(
+  raw: unknown
+): ParsedLiveServerMessage | null {
+  let payload: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object') {
+    return null;
+  }
+
+  const msg = payload as RawLiveMessage;
+  const audioChunksBase64: string[] = [];
+  const textParts: string[] = [];
+
+  const parts = msg.serverContent?.modelTurn?.parts;
+  if (Array.isArray(parts)) {
+    for (const part of parts as RawLivePart[]) {
+      const inline = part?.inlineData;
+      if (inline && typeof inline.data === 'string' && inline.data.length > 0) {
+        const mime =
+          typeof inline.mimeType === 'string' ? inline.mimeType.toLowerCase() : '';
+        if (!mime || mime.startsWith('audio/pcm')) {
+          audioChunksBase64.push(inline.data);
+        }
+      }
+      if (typeof part?.text === 'string' && part.text.trim()) {
+        textParts.push(part.text.trim());
+      }
+    }
+  }
+
+  const inputTranscript =
+    typeof msg.serverContent?.inputTranscription?.text === 'string'
+      ? msg.serverContent.inputTranscription.text.trim() || null
+      : null;
+
+  const outputTranscript =
+    typeof msg.serverContent?.outputTranscription?.text === 'string'
+      ? msg.serverContent.outputTranscription.text.trim() || null
+      : null;
+
+  const errorObj = msg.error as { message?: unknown } | undefined;
+  const errorMessage =
+    typeof errorObj?.message === 'string'
+      ? errorObj.message
+      : typeof msg.error === 'string'
+        ? msg.error
+        : null;
+
+  return {
+    audioChunksBase64,
+    transcriptText: textParts.length > 0 ? textParts.join(' ') : null,
+    inputTranscript,
+    outputTranscript,
+    interrupted: Boolean(msg.serverContent?.interrupted),
+    turnComplete: Boolean(msg.serverContent?.turnComplete),
+    setupComplete: Boolean(msg.setupComplete),
+    errorMessage,
+  };
+}
+
+export type VoiceMuteCommand = 'mute' | 'unmute';
+
+const UNMUTE_PHRASES_BN = ['মিকি কথা বলো', 'কথা বলো'] as const;
+const MUTE_PHRASES_BN = ['চুপ করো', 'মিউট হও'] as const;
+
+const UNMUTE_PATTERNS_EN = [
+  /\bmiki\s+speak\b/,
+  /\bunmute\b/,
+  /\bkotha\s+bolo\b/,
+];
+
+const MUTE_PATTERNS_EN = [
+  /\bmiki\s+mute\b/,
+  /\bmute\b/,
+  /\bchup\s+koro\b/,
+];
+
+/**
+ * Detects hands-free mute/unmute voice commands in English, Banglish, or Bengali.
+ * Checks unmute phrases first so "unmute" never falsely matches "mute".
+ */
+export function detectVoiceMuteCommand(
+  transcript: string
+): VoiceMuteCommand | null {
+  const normalized = transcript
+    .toLowerCase()
+    .replace(/[.,!?;:"'`()[\]{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normalized) return null;
+
+  for (const phrase of UNMUTE_PHRASES_BN) {
+    if (normalized.includes(phrase)) return 'unmute';
+  }
+  for (const pattern of UNMUTE_PATTERNS_EN) {
+    if (pattern.test(normalized)) return 'unmute';
+  }
+
+  for (const phrase of MUTE_PHRASES_BN) {
+    if (normalized.includes(phrase)) return 'mute';
+  }
+  for (const pattern of MUTE_PATTERNS_EN) {
+    if (pattern.test(normalized)) return 'mute';
+  }
+
+  return null;
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as Window & { webkitAudioContext?: typeof AudioContext };
+  return window.AudioContext ?? w.webkitAudioContext ?? null;
+}
+
+export interface GeminiLiveSessionCallbacks {
+  voiceGender: MikiVoiceGender;
+  onStateChange: (state: VoiceState) => void;
+  onMuteChange?: (muted: boolean) => void;
+  onTranscript?: (text: string, role: 'operator' | 'miki') => void;
+  onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
+  onError?: (message: string) => void;
+  onClose?: () => void;
+}
+
+/**
+ * Manages a continuous hands-free Gemini 4 Live native audio WebSocket session.
+ */
+export class GeminiLiveAudioClient {
+  private readonly callbacks: GeminiLiveSessionCallbacks;
+  private ws: WebSocket | null = null;
+  private micStream: MediaStream | null = null;
+  private inputCtx: AudioContext | null = null;
+  private outputCtx: AudioContext | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
+  private processor: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
+  private activeSources = new Set<AudioBufferSourceNode>();
+  private nextPlayTime = 0;
+  private stopped = false;
+  private isMutedByVoice = false;
+  private currentState: VoiceState = 'idle';
+
+  constructor(callbacks: GeminiLiveSessionCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  public getMutedByVoice(): boolean {
+    return this.isMutedByVoice;
+  }
+
+  private setMutedByVoice(muted: boolean) {
+    if (this.isMutedByVoice === muted) return;
+    this.isMutedByVoice = muted;
+    if (muted) {
+      // Immediately clear/stop any playing audio output while keeping mic & WS open
+      this.stopQueuedPlayback();
+      this.setState('listening');
+      this.callbacks.onStatusLog?.(
+        'INFO',
+        "MUTED (Say 'Miki speak') — microphone stays open for wake commands."
+      );
+    } else {
+      this.setState('listening');
+      this.callbacks.onStatusLog?.(
+        'OK',
+        'LISTENING — voice unmuted, Gemini Live audio output resumed.'
+      );
+    }
+    this.callbacks.onMuteChange?.(muted);
+  }
+
+  private setState(next: VoiceState) {
+    if (this.currentState === next) return;
+    this.currentState = next;
+    this.callbacks.onStateChange(next);
+  }
+
+  async start(): Promise<void> {
+    if (this.stopped) return;
+
+    const AudioCtx = getAudioContextCtor();
+    if (!AudioCtx) {
+      const msg = 'Web Audio API is not supported in this browser.';
+      this.callbacks.onError?.(msg);
+      this.stop();
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      const msg = 'Microphone access is unavailable in this browser context.';
+      this.callbacks.onError?.(msg);
+      this.stop();
+      return;
+    }
+
+    this.setState('thinking');
+
+    // 1. Request live microphone permission
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    } catch {
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch {
+        const msg =
+          'Microphone permission denied. Allow mic access in your browser settings to talk to MIKI.';
+        this.callbacks.onError?.(msg);
+        this.stop();
+        return;
+      }
+    }
+
+    if (this.stopped) {
+      this.stop();
+      return;
+    }
+
+    // 2. Prepare input & output AudioContexts inside the user-gesture flow
+    try {
+      this.outputCtx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
+    } catch {
+      this.outputCtx = new AudioCtx();
+    }
+    if (this.outputCtx.state === 'suspended') {
+      void this.outputCtx.resume().catch(() => {
+        // Ignore resume rejection if restricted
+      });
+    }
+
+    try {
+      this.inputCtx = new AudioCtx({ sampleRate: INPUT_SAMPLE_RATE });
+    } catch {
+      this.inputCtx = new AudioCtx();
+    }
+    if (this.inputCtx.state === 'suspended') {
+      void this.inputCtx.resume().catch(() => {
+        // Ignore resume rejection if restricted
+      });
+    }
+
+    // 3. Connect WebSocket to Gemini Live proxy
+    const wsUrl = buildGeminiLiveWsUrl(this.callbacks.voiceGender);
+    const voiceLabel = VOICE_NAME_BY_GENDER[this.callbacks.voiceGender];
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      this.callbacks.onError?.('Unable to open Gemini Live Audio WebSocket.');
+      this.stop();
+      return;
+    }
+
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.stopped || this.ws !== ws) return;
+      this.callbacks.onStatusLog?.(
+        'OK',
+        `Gemini 4 Live connected (${voiceLabel} voice). Speak freely.`
+      );
+      this.startMicStreaming(ws);
+      this.setState('listening');
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      if (this.stopped || this.ws !== ws) return;
+      void this.handleIncomingFrame(event.data);
+    };
+
+    ws.onerror = () => {
+      if (this.stopped || this.ws !== ws) return;
+      this.callbacks.onError?.(
+        'Gemini Live Audio connection error. Please check network and try again.'
+      );
+    };
+
+    ws.onclose = () => {
+      if (this.stopped) return;
+      this.callbacks.onStatusLog?.('INFO', 'Gemini Live Audio session closed.');
+      this.cleanup();
+      this.callbacks.onClose?.();
+    };
+  }
+
+  private startMicStreaming(ws: WebSocket) {
+    if (!this.inputCtx || !this.micStream) return;
+
+    this.micSource = this.inputCtx.createMediaStreamSource(this.micStream);
+    this.processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
+
+    // Mute processor output to avoid local mic feedback through speakers
+    this.silentGain = this.inputCtx.createGain();
+    this.silentGain.gain.value = 0;
+
+    const sourceRate = this.inputCtx.sampleRate;
+
+    this.processor.onaudioprocess = (event: AudioProcessingEvent) => {
+      if (this.stopped || ws.readyState !== WebSocket.OPEN) return;
+      const channelData = event.inputBuffer.getChannelData(0);
+      const resampled = downsampleFloat32(
+        channelData,
+        sourceRate,
+        INPUT_SAMPLE_RATE
+      );
+      const pcm16 = float32ToInt16Pcm(resampled);
+      const base64 = bytesToBase64(new Uint8Array(pcm16.buffer));
+      const payload = buildRealtimeAudioChunkMessage(base64);
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // Ignore send errors during socket teardown
+      }
+    };
+
+    this.micSource.connect(this.processor);
+    this.processor.connect(this.silentGain);
+    this.silentGain.connect(this.inputCtx.destination);
+  }
+
+  private async handleIncomingFrame(raw: unknown) {
+    let textPayload: unknown = raw;
+    if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+      try {
+        textPayload = await raw.text();
+      } catch {
+        return;
+      }
+    } else if (raw instanceof ArrayBuffer) {
+      textPayload = new TextDecoder().decode(new Uint8Array(raw));
+    }
+
+    const parsed = parseLiveServerMessage(textPayload);
+    if (!parsed) return;
+
+    if (parsed.errorMessage) {
+      this.callbacks.onError?.(parsed.errorMessage);
+    }
+
+    if (parsed.inputTranscript) {
+      this.callbacks.onTranscript?.(parsed.inputTranscript, 'operator');
+      const command = detectVoiceMuteCommand(parsed.inputTranscript);
+      if (command === 'mute') {
+        this.setMutedByVoice(true);
+        return;
+      }
+      if (command === 'unmute') {
+        this.setMutedByVoice(false);
+      } else if (!this.isMutedByVoice && this.activeSources.size === 0) {
+        this.setState('thinking');
+      }
+    }
+
+    if (parsed.interrupted) {
+      this.stopQueuedPlayback();
+      if (!this.stopped) {
+        this.setState('listening');
+      }
+    }
+
+    if (parsed.outputTranscript) {
+      if (!this.isMutedByVoice) {
+        this.callbacks.onTranscript?.(parsed.outputTranscript, 'miki');
+      }
+    } else if (parsed.transcriptText) {
+      if (!this.isMutedByVoice) {
+        this.callbacks.onTranscript?.(parsed.transcriptText, 'miki');
+      }
+    }
+
+    // Audio Output Gate: silently drop incoming PCM chunks while muted by voice
+    if (this.isMutedByVoice) {
+      return;
+    }
+
+    for (const base64Audio of parsed.audioChunksBase64) {
+      this.enqueuePcm24kAudio(base64Audio);
+    }
+
+    if (parsed.turnComplete && this.activeSources.size === 0 && !this.stopped) {
+      this.setState('listening');
+    }
+  }
+
+  private enqueuePcm24kAudio(base64Pcm: string) {
+    if (!this.outputCtx || this.stopped || this.isMutedByVoice) return;
+
+    if (this.outputCtx.state === 'suspended') {
+      void this.outputCtx.resume().catch(() => {
+        // Ignore resume failure
+      });
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = base64ToBytes(base64Pcm);
+    } catch {
+      return;
+    }
+
+    const sampleCount = Math.floor(bytes.byteLength / 2);
+    if (sampleCount <= 0) return;
+
+    const pcm16 = new Int16Array(
+      bytes.buffer,
+      bytes.byteOffset,
+      sampleCount
+    );
+    const float32 = int16PcmToFloat32(pcm16);
+
+    const buffer = this.outputCtx.createBuffer(
+      1,
+      float32.length,
+      OUTPUT_SAMPLE_RATE
+    );
+    buffer.getChannelData(0).set(float32);
+
+    const source = this.outputCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.outputCtx.destination);
+
+    const now = this.outputCtx.currentTime;
+    const startAt = Math.max(now, this.nextPlayTime);
+    this.nextPlayTime = startAt + buffer.duration;
+
+    this.activeSources.add(source);
+    this.setState('speaking');
+
+    source.onended = () => {
+      this.activeSources.delete(source);
+      if (this.activeSources.size === 0 && !this.stopped) {
+        this.nextPlayTime = 0;
+        this.setState('listening');
+      }
+    };
+
+    try {
+      source.start(startAt);
+    } catch {
+      this.activeSources.delete(source);
+    }
+  }
+
+  private stopQueuedPlayback() {
+    for (const src of this.activeSources) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+    }
+    this.activeSources.clear();
+    this.nextPlayTime = 0;
+  }
+
+  private cleanup() {
+    this.stopped = true;
+    this.stopQueuedPlayback();
+
+    if (this.processor) {
+      this.processor.onaudioprocess = null;
+      try {
+        this.processor.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.processor = null;
+    }
+
+    if (this.micSource) {
+      try {
+        this.micSource.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.micSource = null;
+    }
+
+    if (this.silentGain) {
+      try {
+        this.silentGain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.silentGain = null;
+    }
+
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      }
+      this.micStream = null;
+    }
+
+    if (this.inputCtx) {
+      const ctx = this.inputCtx;
+      this.inputCtx = null;
+      void ctx.close().catch(() => {});
+    }
+
+    if (this.outputCtx) {
+      const ctx = this.outputCtx;
+      this.outputCtx = null;
+      void ctx.close().catch(() => {});
+    }
+
+    if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try {
+        socket.close(1000, 'Operator stopped session');
+      } catch {
+        // Ignore close errors
+      }
+    }
+
+    if (this.isMutedByVoice) {
+      this.isMutedByVoice = false;
+      this.callbacks.onMuteChange?.(false);
+    }
+    this.setState('idle');
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.cleanup();
+  }
+}

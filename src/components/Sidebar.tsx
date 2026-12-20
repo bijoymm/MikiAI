@@ -27,6 +27,7 @@ interface SidebarProps {
   openTaskCount: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
+  isMutedByVoice?: boolean;
 }
 
 const SECTION_ICONS: Record<NavSection, typeof LayoutDashboard> = {
@@ -54,6 +55,7 @@ export function Sidebar({
   openTaskCount,
   mobileOpen = false,
   onCloseMobile,
+  isMutedByVoice = false,
 }: SidebarProps) {
   const isVoiceActive = voiceState !== 'idle';
 
@@ -152,8 +154,14 @@ export function Sidebar({
             </button>
 
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-semibold text-slate-100 truncate">
-                {getVoiceStatusText(voiceState, focusMode)}
+              <div
+                className={`text-xs font-semibold truncate ${
+                  isVoiceActive && isMutedByVoice ? 'text-amber-200' : 'text-slate-100'
+                }`}
+              >
+                {isVoiceActive && isMutedByVoice
+                  ? "MUTED (Say 'Miki speak')"
+                  : getVoiceStatusText(voiceState, focusMode)}
               </div>
               {/* Live Audio Waveform Visualizer */}
               <div
@@ -164,7 +172,9 @@ export function Sidebar({
                   <span
                     key={idx}
                     className={`w-1 rounded-full transition-colors ${
-                      voiceState === 'speaking'
+                      isVoiceActive && isMutedByVoice
+                        ? 'bg-amber-400/55'
+                        : voiceState === 'speaking'
                         ? 'bg-emerald-400 animate-miki-wave'
                         : isVoiceActive
                         ? 'bg-sky-400 animate-miki-wave'

@@ -4,6 +4,7 @@ interface AiCoreVisualizerProps {
   voiceState: VoiceState;
   primaryModel: string;
   onActivateVoice: () => void;
+  isMutedByVoice?: boolean;
 }
 
 const STATE_META: Record<
@@ -44,25 +45,39 @@ export function AiCoreVisualizer({
   voiceState,
   primaryModel,
   onActivateVoice,
+  isMutedByVoice = false,
 }: AiCoreVisualizerProps) {
   const meta = STATE_META[voiceState];
-  const isFast = voiceState !== 'idle';
+  const isMutedActive = voiceState !== 'idle' && isMutedByVoice;
+  const isFast = voiceState !== 'idle' && !isMutedActive;
+  const badgeText = isMutedActive
+    ? "MUTED (Say 'Miki speak')"
+    : voiceState === 'listening'
+    ? 'LISTENING'
+    : meta.badge;
+  const hintText = isMutedActive
+    ? "Audio output muted — microphone stays open. Say 'Miki speak' to resume."
+    : meta.hint;
 
   return (
     <section
       data-testid="ai-core-visualizer"
-      data-voice-state={voiceState}
+      data-voice-state={isMutedActive ? 'muted' : voiceState}
       className="miki-panel relative flex flex-col items-center justify-between overflow-hidden rounded-2xl p-4 h-full min-h-[244px]"
     >
       {/* Top Quiet Context Row */}
-      <div className="relative z-10 flex w-full items-center justify-between text-xs">
-        <span className="font-medium text-slate-300">{primaryModel}</span>
+      <div className="relative z-10 flex w-full items-center justify-between gap-2 text-xs">
+        <span className="font-medium text-slate-300 truncate">{primaryModel}</span>
         <span
-          className={`font-mono text-[11px] font-semibold tracking-wider uppercase ${
-            voiceState === 'speaking' ? 'text-emerald-300' : 'text-sky-300'
+          className={`font-mono text-[11px] font-semibold tracking-wider whitespace-nowrap ${
+            isMutedActive
+              ? 'text-amber-300'
+              : voiceState === 'speaking'
+              ? 'text-emerald-300 uppercase'
+              : 'text-sky-300 uppercase'
           }`}
         >
-          {meta.badge}
+          {badgeText}
         </span>
       </div>
 
@@ -161,7 +176,7 @@ export function AiCoreVisualizer({
 
       {/* Bottom hint line */}
       <p className="relative z-10 text-center text-xs text-slate-400">
-        {meta.hint}
+        {hintText}
       </p>
     </section>
   );

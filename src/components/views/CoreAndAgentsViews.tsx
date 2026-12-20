@@ -4,6 +4,10 @@ import {
   PC_DEVICE_LABELS,
   type PcDeviceId,
 } from '../../services/mikiBridge';
+import {
+  type MikiVoiceGender,
+  VOICE_NAME_BY_GENDER,
+} from '../../services/geminiLiveAudio';
 import type { AgentInfo, LlmProvider, VoiceState } from '../../types/miki';
 import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
@@ -17,6 +21,9 @@ interface AiCoreViewProps {
   localPcOnline?: boolean;
   activePc?: PcDeviceId;
   activeBridgeUrl?: string;
+  voiceGender?: MikiVoiceGender;
+  onSelectVoiceGender?: (gender: MikiVoiceGender) => void;
+  isMutedByVoice?: boolean;
 }
 
 const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking'];
@@ -31,6 +38,9 @@ export function AiCoreView({
   localPcOnline = false,
   activePc = 'home',
   activeBridgeUrl,
+  voiceGender = 'female',
+  onSelectVoiceGender,
+  isMutedByVoice = false,
 }: AiCoreViewProps) {
   const primary = providers.find((p) => p.isPrimary) ?? providers[0];
 
@@ -41,6 +51,7 @@ export function AiCoreView({
           <AiCoreVisualizer
             voiceState={voiceState}
             primaryModel={primary.name}
+            isMutedByVoice={isMutedByVoice}
             onActivateVoice={() => {
               const idx = VOICE_STATES.indexOf(voiceState);
               onSetVoiceState(VOICE_STATES[(idx + 1) % VOICE_STATES.length]);
@@ -79,6 +90,38 @@ export function AiCoreView({
               ))}
             </div>
           </div>
+
+          {onSelectVoiceGender ? (
+            <div>
+              <div className="mb-2 text-xs font-medium text-slate-300">
+                Gemini 4 Live Voice Persona
+              </div>
+              <div
+                role="group"
+                aria-label="Select Gemini 4 Live voice persona"
+                className="inline-flex items-center rounded-full border border-sky-400/25 bg-[#0A1324]/85 p-1"
+              >
+                {(['male', 'female'] as MikiVoiceGender[]).map((gender) => {
+                  const selected = voiceGender === gender;
+                  return (
+                    <button
+                      key={gender}
+                      type="button"
+                      onClick={() => onSelectVoiceGender(gender)}
+                      aria-pressed={selected}
+                      className={`rounded-full px-3.5 py-1.5 font-mono text-[11px] font-semibold leading-none capitalize transition-all whitespace-nowrap ${
+                        selected
+                          ? 'border border-sky-400/50 bg-sky-400/20 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
+                          : 'border border-transparent text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {gender} ({VOICE_NAME_BY_GENDER[gender]})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
 
           <div>
             <div className="mb-2 text-xs font-medium text-slate-300">

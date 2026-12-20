@@ -1,34 +1,45 @@
 import { Mic, Square } from 'lucide-react';
+import {
+  type MikiVoiceGender,
+  VOICE_NAME_BY_GENDER,
+} from '../services/geminiLiveAudio';
 import type { VoiceState } from '../types/miki';
 
 interface FloatingVoiceBarProps {
   voiceState: VoiceState;
   lastTranscript: string;
   onToggleVoice: () => void;
+  voiceGender: MikiVoiceGender;
+  onSelectVoiceGender: (gender: MikiVoiceGender) => void;
+  isMutedByVoice?: boolean;
 }
 
 export function FloatingVoiceBar({
   voiceState,
   lastTranscript,
   onToggleVoice,
+  voiceGender,
+  onSelectVoiceGender,
+  isMutedByVoice = false,
 }: FloatingVoiceBarProps) {
   const isActive = voiceState !== 'idle';
 
-  const statusText =
-    voiceState === 'idle'
-      ? 'Ready for voice command'
-      : voiceState === 'listening'
-      ? 'Listening to Operator...'
-      : voiceState === 'thinking'
-      ? 'Synthesizing response...'
-      : 'Speaking live answer...';
+  const statusText = !isActive
+    ? 'Ready for live voice'
+    : isMutedByVoice
+    ? "MUTED (Say 'Miki speak')"
+    : voiceState === 'listening'
+    ? 'LISTENING'
+    : voiceState === 'thinking'
+    ? 'Connecting Gemini 4 Live...'
+    : `Speaking (${VOICE_NAME_BY_GENDER[voiceGender]})...`;
 
   return (
     <footer
       aria-label="Voice command dock"
       className="hidden lg:flex shrink-0 items-center justify-center border-t border-sky-400/20 bg-[#0A1324]/92 px-6 py-2 backdrop-blur-xl"
     >
-      <div className="flex items-center gap-4 rounded-full border border-sky-400/35 bg-[#060D1A]/85 py-1.5 pl-1.5 pr-5 shadow-[0_8px_24px_-8px_rgba(2,6,23,0.85),0_0_18px_rgba(56,189,248,0.14)]">
+      <div className="flex items-center gap-4 rounded-full border border-sky-400/35 bg-[#060D1A]/85 py-1.5 pl-1.5 pr-4 shadow-[0_8px_24px_-8px_rgba(2,6,23,0.85),0_0_18px_rgba(56,189,248,0.14)]">
         <button
           type="button"
           onClick={onToggleVoice}
@@ -47,18 +58,28 @@ export function FloatingVoiceBar({
           {isActive ? 'STOP SESSION' : 'TALK TO MIKI'}
         </button>
 
-        <div className="min-w-[180px] max-w-[420px]">
+        <div className="min-w-[180px] max-w-[380px]">
           <div className="flex items-center gap-2">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                voiceState === 'speaking'
+                isActive && isMutedByVoice
+                  ? 'bg-amber-400'
+                  : voiceState === 'speaking'
                   ? 'bg-emerald-400'
                   : isActive
                   ? 'bg-sky-300'
                   : 'bg-slate-500'
               }`}
             />
-            <span className="text-xs font-semibold text-slate-100 whitespace-nowrap">
+            <span
+              className={`text-xs font-semibold whitespace-nowrap ${
+                isActive && isMutedByVoice
+                  ? 'text-amber-200'
+                  : voiceState === 'listening' && isActive
+                  ? 'text-sky-200'
+                  : 'text-slate-100'
+              }`}
+            >
               {statusText}
             </span>
           </div>
@@ -67,6 +88,33 @@ export function FloatingVoiceBar({
               {lastTranscript}
             </p>
           ) : null}
+        </div>
+
+        {/* Compact Male | Female Gemini Live voice selector */}
+        <div
+          role="group"
+          aria-label="Select MIKI voice"
+          className="inline-flex items-center rounded-full border border-sky-400/25 bg-[#0A1324]/90 p-0.5 shrink-0"
+        >
+          {(['female', 'male'] as MikiVoiceGender[]).map((gender) => {
+            const selected = voiceGender === gender;
+            return (
+              <button
+                key={gender}
+                type="button"
+                onClick={() => onSelectVoiceGender(gender)}
+                aria-pressed={selected}
+                title={`Voice: ${VOICE_NAME_BY_GENDER[gender]}`}
+                className={`rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold leading-none capitalize transition-all whitespace-nowrap ${
+                  selected
+                    ? 'border border-sky-400/45 bg-sky-400/20 text-sky-200 shadow-[0_0_10px_rgba(56,189,248,0.18)]'
+                    : 'border border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {gender}
+              </button>
+            );
+          })}
         </div>
       </div>
     </footer>

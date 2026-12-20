@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  GEMINI_LIVE_WS_BASE,
+  INPUT_SAMPLE_RATE,
+  VOICE_NAME_BY_GENDER,
+  base64ToBytes,
+  buildGeminiLiveWsUrl,
+  buildRealtimeAudioChunkMessage,
+  bytesToBase64,
+  detectVoiceMuteCommand,
+  downsampleFloat32,
+  float32ToInt16Pcm,
+  int16PcmToFloat32,
+  parseLiveServerMessage,
+} from './geminiLiveAudio';
+
+test('maps Female to Aoede and Male to Charon in Live WebSocket URL', () => {
+  assert.equal(VOICE_NAME_BY_GENDER.female, 'Aoede');
+  assert.equal(VOICE_NAME_BY_GENDER.male, 'Charon');
+  assert.equal(
+    buildGeminiLiveWsUrl('female'),
+    `${GEMINI_LIVE_WS_BASE}?voice=Aoede`
+  );
+  assert.equal(
+    buildGeminiLiveWsUrl('male'),
+    `${GEMINI_LIVE_WS_BASE}?voice=Charon`
+  );
+});
+
+test('downsamples Float32 audio and round-trips Int16 PCM + base64 cleanly', () => {
+  const input48k = new Float32Array(480);
+  for (let i = 0; i < input48k.length; i += 1) {
+    input48k[i] = Math.sin((i / 480) * Math.PI * 2) * 0.5;
+  }
+  const down16k = downsampleFloat32(input48k, 48000, INPUT_SAMPLE_RATE);
+  assert.equal(down16k.length, 160);
+
+  const pcm16 = float32ToInt16Pcm(down16k);
+  assert.equal(pcm16.length, 160);
+  const b64 = bytesToBase64(new Uint8Array(pcm16.buffer));
+  const decodedBytes = base64ToBytes(b64);
+  const decodedPcm16 = new Int16Array(
+    decodedBytes.buffer,
+    decodedBytes.byteOffset,
+    decodedBytes.byteLength / 2
+  );
+  const roundTripFloat = int16PcmToFloat32(decodedPcm16);
+  assert.equal(roundTripFloat.length, 160);
+  assert.ok(Math.abs(roundTripFloat[40] - down16k[40]) < 0.002);
+
+  const chunkMsg = buildRealtimeAudioChunkMessage(b64);
+  assert.equal(chunkMsg.realtimeInput.mediaChunks[0].mimeType, 'audio/pcm;rate=16000');
+  assert.equal(chunkMsg.realtimeInput.mediaChunks[0].data, b64);
+});
+
+test('parseLiveServerMessage extracts 24kHz PCM chunks, transcripts, and lifecycle flags', () => {
+  const raw = JSON.stringify({
+    serverContent: {
+      interrupted: false,
+      turnComplete: true,
+      inputTranscription: { text: 'Hello Miki' },
+      outputTranscription: { text: 'Good morning, Operator.' },
+      modelTurn: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: 'audio/pcm;rate=24000',
+              data: 'AAAAAQID',
+            },
+          },
+          { text: 'Good morning, Operator.' },
+        ],
+      },
+    },
+  });
+
+  const parsed = parseLiveServerMessage(raw);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.audioChunksBase64, ['AAAAAQID']);
+  assert.equal(parsed.inputTranscript, 'Hello Miki');
+  assert.equal(parsed.outputTranscript, 'Good morning, Operator.');
+  assert.equal(parsed.transcriptText, 'Good morning, Operator.');
+  assert.equal(parsed.interrupted, false);
+  assert.equal(parsed.turnComplete, true);
+  assert.equal(parsed.errorMessage, null);
+
+  assert.equal(parseLiveServerMessage('{bad'), null);
+  assert.equal(parseLiveServerMessage(null), null);
+});
+
+test('detectVoiceMuteCommand recognizes English, Banglish, and Bengali mute/unmute phrases', () => {
+  // Mute commands
+  assert.equal(detectVoiceMuteCommand('Miki mute'), 'mute');
+  assert.equal(detectVoiceMuteCommand('mute!'), 'mute');
+  assert.equal(detectVoiceMuteCommand('chup koro'), 'mute');
+  assert.equal(detectVoiceMuteCommand('চুপ করো'), 'mute');
+  assert.equal(detectVoiceMuteCommand('মিউট হও'), 'mute');
+  assert.equal(detectVoiceMuteCommand('Hey Miki, please chup koro now.'), 'mute');
+
+  // Unmute commands
+  assert.equal(detectVoiceMuteCommand('Miki speak'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('unmute'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('kotha bolo'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('মিকি কথা বলো'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('কথা বলো'), 'unmute');
+
+  // Precedence & non-commands
+  assert.equal(detectVoiceMuteCommand('please unmute now'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('my morning commute is fine'), null);
+  assert.equal(detectVoiceMuteCommand('What is the weather?'), null);
+  assert.equal(detectVoiceMuteCommand(''), null);
+});
