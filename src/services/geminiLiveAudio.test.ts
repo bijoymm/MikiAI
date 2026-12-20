@@ -7,6 +7,7 @@ import {
   VOICE_NAME_BY_GENDER,
   applyGentleMicGain,
   base64ToBytes,
+  buildClientTextTurnMessage,
   buildGeminiLiveWsUrl,
   buildRealtimeAudioChunkMessage,
   bytesToBase64,
@@ -14,6 +15,7 @@ import {
   detectVoiceMuteCommand,
   downsampleFloat32,
   float32ToInt16Pcm,
+  formatMicLevelLabel,
   int16PcmToFloat32,
   parseLiveServerMessage,
 } from './geminiLiveAudio';
@@ -143,4 +145,39 @@ test('computes RMS safely, boosts quiet mic frames with clamping, and strips NaN
   const invalidRate = downsampleFloat32(quiet, 0, 16000);
   assert.equal(invalidRate.length, quiet.length);
   assert.equal(Number.isFinite(invalidRate[0]), true);
+});
+
+test('formats live mic RMS label, builds clientContent text turn, and extracts non-audio events', () => {
+  assert.equal(formatMicLevelLabel(0.004), 'Mic RMS: 0.00 (SILENT)');
+  assert.equal(formatMicLevelLabel(0.042), 'Mic RMS: 0.04 (ACTIVE)');
+
+  const textMsg = buildClientTextTurnMessage('hello');
+  assert.deepEqual(textMsg, {
+    clientContent: {
+      turns: [{ role: 'user', parts: [{ text: 'hello' }] }],
+      turnComplete: true,
+    },
+  });
+
+  const setup = parseLiveServerMessage({ setupComplete: true });
+  assert.ok(setup?.nonAudioEvents.includes('setupComplete'));
+
+  const workerClose = parseLiveServerMessage({
+    type: 'workerClose',
+    code: 1011,
+    reason: 'upstream ended',
+  });
+  assert.equal(workerClose?.workerClose?.code, 1011);
+  assert.equal(workerClose?.workerClose?.reason, 'upstream ended');
+  assert.ok(workerClose?.nonAudioEvents.some((e) => e.includes('workerClose')));
+
+  // Windows 48kHz -> 16kHz non-zero Int16 PCM verification
+  const mic48k = new Float32Array(4800);
+  for (let i = 0; i < mic48k.length; i += 1) {
+    mic48k[i] = Math.sin((i / 4800) * Math.PI * 10) * 0.08;
+  }
+  const down = downsampleFloat32(mic48k, 48000, 16000);
+  const pcm16 = float32ToInt16Pcm(down);
+  const hasNonZero = pcm16.some((sample) => sample !== 0);
+  assert.equal(hasNonZero, true);
 });

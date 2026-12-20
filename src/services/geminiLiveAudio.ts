@@ -52,9 +52,22 @@ export function saveVoiceGender(gender: MikiVoiceGender): void {
 export const MIC_NEAR_ZERO_RMS_THRESHOLD = 0.0015;
 export const MIC_SPEECH_RMS_THRESHOLD = 0.012;
 export const MIC_SILENCE_WARN_MS = 3000;
+export const MIC_RMS_REPORT_INTERVAL_MS = 1000;
 export const MIC_SOFT_GAIN = 1.8;
 export const MIC_GAIN_BOOST_CEILING = 0.25;
 export const SPEECH_LOG_THROTTLE_MS = 4000;
+
+/**
+ * Formats a compact live mic-level readout string for the voice status bar / feed.
+ */
+export function formatMicLevelLabel(
+  rms: number,
+  threshold: number = MIC_SPEECH_RMS_THRESHOLD
+): string {
+  const safeRms = Number.isFinite(rms) && rms >= 0 ? rms : 0;
+  const status = safeRms >= threshold ? 'ACTIVE' : 'SILENT';
+  return `Mic RMS: ${safeRms.toFixed(2)} (${status})`;
+}
 
 /**
  * Computes RMS amplitude of a Float32 PCM buffer, safely ignoring non-finite values.
@@ -210,6 +223,20 @@ export function buildRealtimeAudioChunkMessage(base64Pcm: string) {
   };
 }
 
+export function buildClientTextTurnMessage(text: string) {
+  return {
+    clientContent: {
+      turns: [
+        {
+          role: 'user',
+          parts: [{ text }],
+        },
+      ],
+      turnComplete: true,
+    },
+  };
+}
+
 export interface ParsedLiveServerMessage {
   audioChunksBase64: string[];
   transcriptText: string | null;
@@ -218,6 +245,9 @@ export interface ParsedLiveServerMessage {
   interrupted: boolean;
   turnComplete: boolean;
   setupComplete: boolean;
+  workerClose: { code?: number; reason?: string } | null;
+  closeEvent: boolean;
+  nonAudioEvents: string[];
   errorMessage: string | null;
 }
 
@@ -230,11 +260,16 @@ interface RawLivePart {
 }
 
 interface RawLiveMessage {
+  type?: unknown;
+  code?: unknown;
+  reason?: unknown;
   setupComplete?: unknown;
+  workerClose?: unknown;
   error?: { message?: unknown } | unknown;
   serverContent?: {
     interrupted?: unknown;
     turnComplete?: unknown;
+    generationComplete?: unknown;
     inputTranscription?: { text?: unknown };
     outputTranscription?: { text?: unknown };
     modelTurn?: {
@@ -301,6 +336,54 @@ export function parseLiveServerMessage(
         ? msg.error
         : null;
 
+  const isWorkerClose = msg.type === 'workerClose' || Boolean(msg.workerClose);
+  const workerCloseObj =
+    msg.workerClose && typeof msg.workerClose === 'object'
+      ? (msg.workerClose as { code?: unknown; reason?: unknown })
+      : null;
+  const workerClose = isWorkerClose
+    ? {
+        code:
+          typeof workerCloseObj?.code === 'number'
+            ? workerCloseObj.code
+            : typeof msg.code === 'number'
+              ? msg.code
+              : undefined,
+        reason:
+          typeof workerCloseObj?.reason === 'string'
+            ? workerCloseObj.reason
+            : typeof msg.reason === 'string'
+              ? msg.reason
+              : undefined,
+      }
+    : null;
+
+  const closeEvent = msg.type === 'close';
+  const nonAudioEvents: string[] = [];
+  if (msg.setupComplete) nonAudioEvents.push('setupComplete');
+  if (msg.serverContent?.turnComplete) nonAudioEvents.push('serverContent.turnComplete');
+  if (msg.serverContent?.generationComplete) nonAudioEvents.push('serverContent.generationComplete');
+  if (msg.serverContent?.interrupted) nonAudioEvents.push('serverContent.interrupted');
+  if (inputTranscript) nonAudioEvents.push(`inputTranscription("${inputTranscript}")`);
+  if (outputTranscript) nonAudioEvents.push(`outputTranscription("${outputTranscript}")`);
+  if (errorMessage) nonAudioEvents.push(`error(${errorMessage})`);
+  if (workerClose) {
+    nonAudioEvents.push(
+      `workerClose(code=${workerClose.code ?? 'n/a'}, reason=${workerClose.reason ?? 'n/a'})`
+    );
+  }
+  if (closeEvent) {
+    nonAudioEvents.push(
+      `close(code=${typeof msg.code === 'number' ? msg.code : 'n/a'}, reason=${typeof msg.reason === 'string' ? msg.reason : 'n/a'})`
+    );
+  }
+  if (nonAudioEvents.length === 0 && audioChunksBase64.length === 0) {
+    const keys = Object.keys(payload as Record<string, unknown>);
+    if (keys.length > 0) {
+      nonAudioEvents.push(`event(${keys.join(',')})`);
+    }
+  }
+
   return {
     audioChunksBase64,
     transcriptText: textParts.length > 0 ? textParts.join(' ') : null,
@@ -309,6 +392,9 @@ export function parseLiveServerMessage(
     interrupted: Boolean(msg.serverContent?.interrupted),
     turnComplete: Boolean(msg.serverContent?.turnComplete),
     setupComplete: Boolean(msg.setupComplete),
+    workerClose,
+    closeEvent,
+    nonAudioEvents,
     errorMessage,
   };
 }
@@ -368,10 +454,15 @@ function getAudioContextCtor(): typeof AudioContext | null {
   return window.AudioContext ?? w.webkitAudioContext ?? null;
 }
 
+interface MikiDebugWindow extends Window {
+  __mikiSendText?: (text: string) => boolean;
+}
+
 export interface GeminiLiveSessionCallbacks {
   voiceGender: MikiVoiceGender;
   onStateChange: (state: VoiceState) => void;
   onMuteChange?: (muted: boolean) => void;
+  onMicLevel?: (label: string, rms: number, active: boolean) => void;
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
   onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
   onError?: (message: string) => void;
@@ -398,11 +489,34 @@ export class GeminiLiveAudioClient {
   private nearZeroSinceMs: number | null = null;
   private warnedNearZeroMic = false;
   private lastSpeechLogMs = 0;
-  private lastTurnLogMs = 0;
+  private lastRmsReportMs = 0;
+  private peakRmsWindow = 0;
   private outgoingChunksSent = 0;
+  private debugSenderFn: ((text: string) => boolean) | null = null;
 
   constructor(callbacks: GeminiLiveSessionCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  /**
+   * Sends a user text turn over the open live WebSocket (useful for testing
+   * multi-turn Gemini replies via window.__mikiSendText("hello")).
+   */
+  public sendTextTurn(text: string): boolean {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed || this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      console.warn('[MIKI Live] Cannot send text turn — socket not open or empty text.');
+      return false;
+    }
+    const payload = buildClientTextTurnMessage(trimmed);
+    try {
+      this.ws.send(JSON.stringify(payload));
+      console.info('[MIKI Live] Sent text turn:', trimmed);
+      this.callbacks.onStatusLog?.('INFO', `Test text turn sent: "${trimmed}"`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public getMutedByVoice(): boolean {
@@ -528,10 +642,19 @@ export class GeminiLiveAudioClient {
     ws.onopen = () => {
       if (this.stopped || this.ws !== ws) return;
       const trackLabel = this.micStream?.getAudioTracks?.()[0]?.label || 'Default Mic';
+      const actualRate = this.inputCtx?.sampleRate ?? INPUT_SAMPLE_RATE;
+      console.info(
+        `[MIKI Live] Connected (${voiceLabel}), mic="${trackLabel}", inputCtx.sampleRate=${actualRate}Hz`
+      );
       this.callbacks.onStatusLog?.(
         'OK',
-        `Gemini 4 Live connected (${voiceLabel} · ${trackLabel}). Speak freely.`
+        `Live connected (${voiceLabel} · ${trackLabel} · ${actualRate}Hz→16kHz).`
       );
+      if (typeof window !== 'undefined') {
+        const sender = (text: string) => this.sendTextTurn(text);
+        this.debugSenderFn = sender;
+        (window as MikiDebugWindow).__mikiSendText = sender;
+      }
       this.startMicStreaming(ws);
       this.setState('listening');
     };
@@ -543,14 +666,17 @@ export class GeminiLiveAudioClient {
 
     ws.onerror = () => {
       if (this.stopped || this.ws !== ws) return;
+      console.error('[MIKI Live] WebSocket error');
       this.callbacks.onError?.(
         'Gemini Live Audio connection error. Please check network and try again.'
       );
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event: CloseEvent) => {
       if (this.stopped) return;
-      this.callbacks.onStatusLog?.('INFO', 'Gemini Live Audio session closed.');
+      const summary = `close (code=${event.code}, reason=${event.reason || 'none'}, wasClean=${event.wasClean})`;
+      console.warn(`[MIKI Live] ${summary}`);
+      this.callbacks.onStatusLog?.('WARN', `Live socket ${summary}`);
       this.cleanup();
       this.callbacks.onClose?.();
     };
@@ -572,8 +698,6 @@ export class GeminiLiveAudioClient {
     this.silentGain = this.inputCtx.createGain();
     this.silentGain.gain.value = 0;
 
-    const sourceRate = this.inputCtx.sampleRate || INPUT_SAMPLE_RATE;
-
     this.processor.onaudioprocess = (event: AudioProcessingEvent) => {
       // Never block outgoing audio on turnComplete or isMutedByVoice
       if (this.stopped || ws.readyState !== WebSocket.OPEN) return;
@@ -584,7 +708,9 @@ export class GeminiLiveAudioClient {
         });
       }
 
-      const channelData = event.inputBuffer.getChannelData(0);
+      const inputBuf = event.inputBuffer;
+      const sourceRate = inputBuf.sampleRate || this.inputCtx?.sampleRate || INPUT_SAMPLE_RATE;
+      const channelData = inputBuf.getChannelData(0);
       const resampled = downsampleFloat32(
         channelData,
         sourceRate,
@@ -615,9 +741,13 @@ export class GeminiLiveAudioClient {
 
       const gained = applyGentleMicGain(resampled, rawRms);
       const boostedRms = computeRms(gained);
+      if (boostedRms > this.peakRmsWindow) {
+        this.peakRmsWindow = boostedRms;
+      }
 
       const pcm16 = float32ToInt16Pcm(gained);
-      const base64 = bytesToBase64(new Uint8Array(pcm16.buffer));
+      const pcmBytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+      const base64 = bytesToBase64(pcmBytes);
       const payload = buildRealtimeAudioChunkMessage(base64);
       try {
         ws.send(JSON.stringify(payload));
@@ -627,15 +757,22 @@ export class GeminiLiveAudioClient {
         return;
       }
 
-      if (
-        boostedRms >= MIC_SPEECH_RMS_THRESHOLD &&
-        now - this.lastSpeechLogMs >= SPEECH_LOG_THROTTLE_MS
-      ) {
-        this.lastSpeechLogMs = now;
-        this.callbacks.onStatusLog?.(
-          'INFO',
-          `Mic speech sent (RMS ${boostedRms.toFixed(3)}, chunk #${this.outgoingChunksSent}).`
-        );
+      // Report live RMS level roughly every 1s to voice status bar (without flooding cards)
+      if (now - this.lastRmsReportMs >= MIC_RMS_REPORT_INTERVAL_MS) {
+        const reportedRms = this.peakRmsWindow;
+        const active = reportedRms >= MIC_SPEECH_RMS_THRESHOLD;
+        const label = formatMicLevelLabel(reportedRms);
+        this.lastRmsReportMs = now;
+        this.peakRmsWindow = 0;
+        this.callbacks.onMicLevel?.(label, reportedRms, active);
+        if (active && now - this.lastSpeechLogMs >= SPEECH_LOG_THROTTLE_MS) {
+          this.lastSpeechLogMs = now;
+          console.info(`[MIKI Live] ${label} · chunk #${this.outgoingChunksSent} (${sourceRate}Hz→16kHz)`);
+          this.callbacks.onStatusLog?.(
+            'INFO',
+            `${label} — chunk #${this.outgoingChunksSent} sent (${sourceRate}Hz→16kHz).`
+          );
+        }
       }
     };
 
@@ -658,6 +795,23 @@ export class GeminiLiveAudioClient {
 
     const parsed = parseLiveServerMessage(textPayload);
     if (!parsed) return;
+
+    // Log EVERY non-audio server event to Console AND Intelligence Feed
+    if (parsed.nonAudioEvents.length > 0) {
+      const eventLine = parsed.nonAudioEvents.join(', ');
+      const severity: 'INFO' | 'OK' | 'WARN' =
+        parsed.errorMessage || parsed.workerClose || parsed.closeEvent
+          ? 'WARN'
+          : parsed.setupComplete
+            ? 'OK'
+            : 'INFO';
+      if (severity === 'WARN') {
+        console.warn(`[MIKI Live] Server event: ${eventLine}`);
+      } else {
+        console.info(`[MIKI Live] Server event: ${eventLine}`);
+      }
+      this.callbacks.onStatusLog?.(severity, `Live event: ${eventLine}`);
+    }
 
     if (parsed.errorMessage) {
       this.callbacks.onError?.(parsed.errorMessage);
@@ -703,14 +857,6 @@ export class GeminiLiveAudioClient {
     }
 
     if (parsed.turnComplete && !this.stopped) {
-      const now = Date.now();
-      if (now - this.lastTurnLogMs >= 800) {
-        this.lastTurnLogMs = now;
-        this.callbacks.onStatusLog?.(
-          'INFO',
-          'Gemini turnComplete — mic remains open for next command.'
-        );
-      }
       if (this.activeSources.size === 0) {
         this.nextPlayTime = 0;
         this.setState('listening');
@@ -864,10 +1010,19 @@ export class GeminiLiveAudioClient {
       }
     }
 
+    if (typeof window !== 'undefined' && this.debugSenderFn) {
+      const w = window as MikiDebugWindow;
+      if (w.__mikiSendText === this.debugSenderFn) {
+        delete w.__mikiSendText;
+      }
+      this.debugSenderFn = null;
+    }
+
     this.nearZeroSinceMs = null;
     this.warnedNearZeroMic = false;
     this.lastSpeechLogMs = 0;
-    this.lastTurnLogMs = 0;
+    this.lastRmsReportMs = 0;
+    this.peakRmsWindow = 0;
     this.outgoingChunksSent = 0;
     if (this.isMutedByVoice) {
       this.isMutedByVoice = false;

@@ -357,6 +357,16 @@ export default function App() {
               : `Live mic active (${voiceName}) — speak freely.`
           );
         },
+        onMicLevel: (label) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          if (!client.getMutedByVoice()) {
+            setLastTranscript((cur) =>
+              cur.startsWith('Live mic active') || cur.startsWith('Mic RMS:')
+                ? label
+                : cur
+            );
+          }
+        },
         onTranscript: (text, role) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           if (!client.getMutedByVoice()) {
