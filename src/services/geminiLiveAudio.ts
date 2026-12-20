@@ -1,7 +1,7 @@
 /**
  * Gemini 4 Live Native Audio WebSocket Client
  * -------------------------------------------
- * Streams live 16kHz PCM mono microphone audio as `realtimeInput.mediaChunks`
+ * Streams live 16kHz PCM mono microphone audio as `realtimeInput.audio`
  * over wss://miki-cloud-fallback.mavxon.workers.dev/live?voice=Aoede|Charon
  * and plays back incoming 24kHz PCM audio seamlessly using the Web Audio API.
  */
@@ -213,12 +213,10 @@ export function base64ToBytes(base64: string): Uint8Array {
 export function buildRealtimeAudioChunkMessage(base64Pcm: string) {
   return {
     realtimeInput: {
-      mediaChunks: [
-        {
-          mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}`,
-          data: base64Pcm,
-        },
-      ],
+      audio: {
+        mimeType: `audio/pcm;rate=${INPUT_SAMPLE_RATE}`,
+        data: base64Pcm,
+      },
     },
   };
 }
@@ -265,6 +263,8 @@ interface RawLiveMessage {
   reason?: unknown;
   setupComplete?: unknown;
   workerClose?: unknown;
+  workerStatus?: unknown;
+  workerError?: unknown;
   error?: { message?: unknown } | unknown;
   serverContent?: {
     interrupted?: unknown;
@@ -329,12 +329,21 @@ export function parseLiveServerMessage(
       : null;
 
   const errorObj = msg.error as { message?: unknown } | undefined;
+  const workerErrorMessage =
+    typeof msg.workerError === 'string' && msg.workerError.trim()
+      ? msg.workerError.trim()
+      : null;
   const errorMessage =
     typeof errorObj?.message === 'string'
       ? errorObj.message
       : typeof msg.error === 'string'
         ? msg.error
-        : null;
+        : workerErrorMessage;
+
+  const workerStatus =
+    typeof msg.workerStatus === 'string' && msg.workerStatus.trim()
+      ? msg.workerStatus.trim()
+      : null;
 
   const isWorkerClose = msg.type === 'workerClose' || Boolean(msg.workerClose);
   const workerCloseObj =
@@ -360,6 +369,7 @@ export function parseLiveServerMessage(
 
   const closeEvent = msg.type === 'close';
   const nonAudioEvents: string[] = [];
+  if (workerStatus) nonAudioEvents.push(`workerStatus(${workerStatus})`);
   if (msg.setupComplete) nonAudioEvents.push('setupComplete');
   if (msg.serverContent?.turnComplete) nonAudioEvents.push('serverContent.turnComplete');
   if (msg.serverContent?.generationComplete) nonAudioEvents.push('serverContent.generationComplete');
@@ -401,24 +411,29 @@ export function parseLiveServerMessage(
 
 export type VoiceMuteCommand = 'mute' | 'unmute';
 
-const UNMUTE_PHRASES_BN = ['মিকি কথা বলো', 'কথা বলো'] as const;
-const MUTE_PHRASES_BN = ['চুপ করো', 'মিউট হও'] as const;
+const UNMUTE_PHRASES_BN = ['মিকি কথা বলো', 'কথা বলো', 'মিকি'] as const;
+const MUTE_PHRASES_BN = ['চুপ করো', 'মিউট হও', 'মিউট'] as const;
 
 const UNMUTE_PATTERNS_EN = [
   /\bmiki\s+speak\b/,
   /\bunmute\b/,
   /\bkotha\s+bolo\b/,
+  /\bmiki\b/,
 ];
 
 const MUTE_PATTERNS_EN = [
   /\bmiki\s+mute\b/,
+  /\bmute\s+hou\b/,
+  /\bbe\s+quiet\b/,
+  /\bstop\s+talking\b/,
   /\bmute\b/,
   /\bchup\s+koro\b/,
 ];
 
 /**
  * Detects hands-free mute/unmute voice commands in English, Banglish, or Bengali.
- * Checks unmute phrases first so "unmute" never falsely matches "mute".
+ * Checks mute phrases first so "Miki mute" always mutes while "Miki ..." wakes MIKI up.
+ * Word boundaries ensure "unmute" never falsely matches "mute".
  */
 export function detectVoiceMuteCommand(
   transcript: string
@@ -431,18 +446,18 @@ export function detectVoiceMuteCommand(
 
   if (!normalized) return null;
 
-  for (const phrase of UNMUTE_PHRASES_BN) {
-    if (normalized.includes(phrase)) return 'unmute';
-  }
-  for (const pattern of UNMUTE_PATTERNS_EN) {
-    if (pattern.test(normalized)) return 'unmute';
-  }
-
   for (const phrase of MUTE_PHRASES_BN) {
     if (normalized.includes(phrase)) return 'mute';
   }
   for (const pattern of MUTE_PATTERNS_EN) {
     if (pattern.test(normalized)) return 'mute';
+  }
+
+  for (const phrase of UNMUTE_PHRASES_BN) {
+    if (normalized.includes(phrase)) return 'unmute';
+  }
+  for (const pattern of UNMUTE_PATTERNS_EN) {
+    if (pattern.test(normalized)) return 'unmute';
   }
 
   return null;

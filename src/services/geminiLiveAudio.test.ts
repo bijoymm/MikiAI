@@ -55,8 +55,8 @@ test('downsamples Float32 audio and round-trips Int16 PCM + base64 cleanly', () 
   assert.ok(Math.abs(roundTripFloat[40] - down16k[40]) < 0.002);
 
   const chunkMsg = buildRealtimeAudioChunkMessage(b64);
-  assert.equal(chunkMsg.realtimeInput.mediaChunks[0].mimeType, 'audio/pcm;rate=16000');
-  assert.equal(chunkMsg.realtimeInput.mediaChunks[0].data, b64);
+  assert.equal(chunkMsg.realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
+  assert.equal(chunkMsg.realtimeInput.audio.data, b64);
 });
 
 test('parseLiveServerMessage extracts 24kHz PCM chunks, transcripts, and lifecycle flags', () => {
@@ -95,16 +95,21 @@ test('parseLiveServerMessage extracts 24kHz PCM chunks, transcripts, and lifecyc
 });
 
 test('detectVoiceMuteCommand recognizes English, Banglish, and Bengali mute/unmute phrases', () => {
-  // Mute commands
+  // Mute commands (higher precedence than wake word "miki")
   assert.equal(detectVoiceMuteCommand('Miki mute'), 'mute');
   assert.equal(detectVoiceMuteCommand('mute!'), 'mute');
+  assert.equal(detectVoiceMuteCommand('be quiet'), 'mute');
+  assert.equal(detectVoiceMuteCommand('stop talking'), 'mute');
+  assert.equal(detectVoiceMuteCommand('mute hou'), 'mute');
   assert.equal(detectVoiceMuteCommand('chup koro'), 'mute');
   assert.equal(detectVoiceMuteCommand('চুপ করো'), 'mute');
   assert.equal(detectVoiceMuteCommand('মিউট হও'), 'mute');
   assert.equal(detectVoiceMuteCommand('Hey Miki, please chup koro now.'), 'mute');
 
-  // Unmute commands
+  // Unmute / wake commands
   assert.equal(detectVoiceMuteCommand('Miki speak'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('Miki, what time is it?'), 'unmute');
+  assert.equal(detectVoiceMuteCommand('মিকি আজকে খবর বলো'), 'unmute');
   assert.equal(detectVoiceMuteCommand('unmute'), 'unmute');
   assert.equal(detectVoiceMuteCommand('kotha bolo'), 'unmute');
   assert.equal(detectVoiceMuteCommand('মিকি কথা বলো'), 'unmute');
@@ -170,6 +175,19 @@ test('formats live mic RMS label, builds clientContent text turn, and extracts n
   assert.equal(workerClose?.workerClose?.code, 1011);
   assert.equal(workerClose?.workerClose?.reason, 'upstream ended');
   assert.ok(workerClose?.nonAudioEvents.some((e) => e.includes('workerClose')));
+
+  const workerStatus = parseLiveServerMessage({
+    workerStatus: 'gemini_ws_open_setup_sent',
+  });
+  assert.ok(
+    workerStatus?.nonAudioEvents.includes('workerStatus(gemini_ws_open_setup_sent)')
+  );
+
+  const workerErr = parseLiveServerMessage({
+    workerError: 'Gemini WebSocket error',
+  });
+  assert.equal(workerErr?.errorMessage, 'Gemini WebSocket error');
+  assert.ok(workerErr?.nonAudioEvents.some((e) => e.includes('Gemini WebSocket error')));
 
   // Windows 48kHz -> 16kHz non-zero Int16 PCM verification
   const mic48k = new Float32Array(4800);
