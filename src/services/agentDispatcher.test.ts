@@ -214,10 +214,66 @@ test('returns clear message for system/browser when PC offline and executes when
   assert.equal(sysOn.ok, true);
   assert.equal(sysOn.summary, 'Launched VS Code.');
 
+  let capturedPrompt = '';
+  let capturedUseSearch = false;
+  const researchDeps = makeDeps({
+    localPcOnline: false,
+    callCloudFallback: async (prompt, options) => {
+      capturedPrompt = prompt;
+      capturedUseSearch = Boolean(options?.useSearch);
+      return {
+        reply: 'Top live news headlines for today.',
+        providerUsed: 'gemini-3.1-flash-lite (Google Search)',
+      };
+    },
+  });
   const research = await dispatchAgentCommand(
-    { agent: 'research', action: 'search', prompt: 'Latest React 19 features' },
-    offline.deps
+    { agent: 'research', action: 'search', prompt: 'Today news headlines' },
+    researchDeps.deps
   );
   assert.equal(research.ok, true);
-  assert.equal(research.modelUsed, 'gemma-4-26b');
+  assert.equal(capturedUseSearch, true);
+  assert.ok(capturedPrompt.includes(new Date().toISOString().slice(0, 10)));
+  assert.equal(research.modelUsed, 'gemini-3.1-flash-lite (Google Search)');
+});
+
+test('supports task delete via voice and instant system telemetry monitoring readout', async () => {
+  const { tasks, deps } = makeDeps({
+    localPcOnline: true,
+    getTelemetry: () => ({
+      cpuPercent: 34,
+      ramPercent: 58,
+      ramUsedGb: 18.6,
+      ramTotalGb: 32,
+      diskPercent: 61,
+      diskUsedGb: 610,
+      diskTotalGb: 1000,
+      gpuName: 'RTX 4060',
+      gpuTempC: 52,
+      gpuUtilPercent: 27,
+      networkMbps: 120,
+    }),
+    deleteTask: (query: string) => {
+      const idx = tasks.findIndex((t) =>
+        t.title.toLowerCase().includes(query.toLowerCase())
+      );
+      if (idx === -1) return null;
+      return tasks.splice(idx, 1)[0];
+    },
+  });
+
+  const statsRes = await dispatchAgentCommand(
+    { agent: 'system', action: 'run', prompt: 'Give me PC monitoring CPU and GPU temp' },
+    deps
+  );
+  assert.equal(statsRes.ok, true);
+  assert.ok(statsRes.summary.includes('34%'));
+  assert.ok(statsRes.summary.includes('52°C'));
+
+  const delRes = await dispatchAgentCommand(
+    { agent: 'task', action: 'delete', prompt: 'API logs' },
+    deps
+  );
+  assert.equal(delRes.ok, true);
+  assert.equal(tasks.length, 0);
 });

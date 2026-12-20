@@ -1,4 +1,4 @@
-import { CheckCircle2, Circle, Plus, Send, Trash2 } from 'lucide-react';
+import { Check, CheckCircle2, Circle, Copy, Download, Eye, Plus, Send, Trash2, X } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import type {
   CalendarEvent,
@@ -451,12 +451,79 @@ interface ConversationsViewProps {
   primaryModel: string;
 }
 
+interface MessageSegment {
+  type: 'text' | 'code';
+  lang?: string;
+  content: string;
+}
+
+const CODE_EXT_BY_LANG: Record<string, string> = {
+  html: 'html',
+  htm: 'html',
+  css: 'css',
+  js: 'js',
+  javascript: 'js',
+  ts: 'ts',
+  typescript: 'ts',
+  tsx: 'tsx',
+  jsx: 'jsx',
+  py: 'py',
+  python: 'py',
+  json: 'json',
+  sql: 'sql',
+  sh: 'sh',
+  bash: 'sh',
+};
+
+function parseMessageSegments(text: string): MessageSegment[] {
+  const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  const segments: MessageSegment[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      const leading = text.slice(lastIndex, match.index).trim();
+      if (leading) segments.push({ type: 'text', content: leading });
+    }
+    segments.push({
+      type: 'code',
+      lang: (match[1] || 'txt').toLowerCase(),
+      content: match[2].trimEnd(),
+    });
+    lastIndex = regex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    const trailing = text.slice(lastIndex).trim();
+    if (trailing) segments.push({ type: 'text', content: trailing });
+  }
+
+  return segments.length > 0 ? segments : [{ type: 'text', content: text }];
+}
+
+function downloadCodeSnippet(code: string, lang: string, index: number) {
+  const ext = CODE_EXT_BY_LANG[lang] ?? 'txt';
+  const fileName = `miki-generated-${index + 1}.${ext}`;
+  const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function ConversationsView({
   messages,
   onSendMessage,
   primaryModel,
 }: ConversationsViewProps) {
   const [draft, setDraft] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -465,13 +532,21 @@ export function ConversationsView({
     setDraft('');
   };
 
+  const handleCopy = (key: string, code: string) => {
+    void navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((cur) => (cur === key ? null : cur));
+    }, 1500);
+  };
+
   return (
-    <section className="miki-panel rounded-2xl flex flex-col h-[calc(100vh-12rem)] min-h-[460px] overflow-hidden">
+    <section className="miki-panel rounded-2xl flex flex-col h-[calc(100vh-12rem)] min-h-[460px] overflow-hidden relative">
       <div className="flex items-center justify-between border-b border-sky-400/18 px-5 py-3.5">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Conversations with MIKI</h2>
           <p className="text-xs text-slate-400">
-            Mock dialogue log — ready to attach to Ollama 14B or Gemini Live.
+            Voice, text, research results & generated code with Preview / Download.
           </p>
         </div>
         <span className="font-mono text-xs text-emerald-300">{primaryModel}</span>
@@ -480,10 +555,15 @@ export function ConversationsView({
       <div className="flex-1 overflow-y-auto p-5 space-y-3.5">
         {messages.map((msg) => {
           const isMiki = msg.sender === 'miki';
+          const segments = parseMessageSegments(msg.text);
+          const hasCode = segments.some((s) => s.type === 'code');
+
           return (
             <div
               key={msg.id}
-              className={`flex flex-col max-w-2xl ${isMiki ? 'mr-auto items-start' : 'ml-auto items-end'}`}
+              className={`flex flex-col ${hasCode ? 'max-w-4xl w-full' : 'max-w-2xl'} ${
+                isMiki ? 'mr-auto items-start' : 'ml-auto items-end'
+              }`}
             >
               <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                 <span className="font-semibold text-slate-300">
@@ -494,7 +574,7 @@ export function ConversationsView({
                 {isMiki && msg.modelUsed ? (
                   <span
                     className={`font-mono text-[10.5px] ${
-                      msg.modelUsed.includes('Fallback')
+                      msg.modelUsed.includes('Fallback') || msg.modelUsed.includes('Offline')
                         ? 'text-amber-300'
                         : 'text-sky-300'
                     }`}
@@ -504,13 +584,78 @@ export function ConversationsView({
                 ) : null}
               </div>
               <div
-                className={`rounded-2xl border px-4 py-3 text-sm leading-relaxed ${
+                className={`rounded-2xl border px-4 py-3 text-sm leading-relaxed space-y-2.5 ${
+                  hasCode ? 'w-full' : ''
+                } ${
                   isMiki
                     ? 'border-sky-400/28 bg-[#0A1324] text-slate-100'
                     : 'border-emerald-400/30 bg-emerald-500/14 text-emerald-50'
                 }`}
               >
-                {msg.text}
+                {segments.map((seg, idx) => {
+                  if (seg.type === 'text') {
+                    return (
+                      <p key={idx} className="whitespace-pre-wrap">
+                        {seg.content}
+                      </p>
+                    );
+                  }
+                  const lang = seg.lang || 'txt';
+                  const copyKey = `${msg.id}-${idx}`;
+                  const isHtml = lang === 'html' || lang === 'htm';
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded-xl border border-sky-400/25 bg-[#060D1A] overflow-hidden"
+                    >
+                      <div className="flex items-center justify-between gap-2 border-b border-sky-400/15 bg-[#0B1528] px-3 py-1.5">
+                        <span className="font-mono text-[10.5px] uppercase tracking-wider text-sky-300">
+                          {lang}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {isHtml ? (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewHtml(seg.content)}
+                              className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+                            >
+                              <Eye className="h-3 w-3" />
+                              Preview
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(copyKey, seg.content)}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 transition-colors"
+                          >
+                            {copiedKey === copyKey ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-300" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => downloadCodeSnippet(seg.content, lang, idx)}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 transition-colors"
+                          >
+                            <Download className="h-3 w-3" />
+                            Download
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="p-3 overflow-x-auto max-h-72 text-xs font-mono text-slate-200 leading-relaxed">
+                        <code>{seg.content}</code>
+                      </pre>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           );
@@ -540,6 +685,42 @@ export function ConversationsView({
           Send
         </button>
       </form>
+
+      {previewHtml !== null ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-4xl h-[80vh] rounded-2xl border border-sky-400/35 bg-[#0A1324] flex flex-col overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between border-b border-sky-400/20 px-4 py-2.5">
+              <span className="font-mono text-xs uppercase tracking-wider text-sky-300">
+                Live HTML Preview (Sandboxed)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => downloadCodeSnippet(previewHtml, 'html', 0)}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download HTML
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewHtml(null)}
+                  aria-label="Close preview"
+                  className="rounded-md border border-slate-600/50 p-1 text-slate-300 hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <iframe
+              title="MIKI Generated HTML Preview"
+              srcDoc={previewHtml}
+              sandbox="allow-forms allow-scripts"
+              className="flex-1 w-full bg-white"
+            />
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

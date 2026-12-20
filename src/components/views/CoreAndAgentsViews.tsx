@@ -278,7 +278,7 @@ export function AgentsView({
                         : 'border-slate-600 bg-slate-800 text-slate-400'
                     }`}
                   >
-                    {active ? 'Active' : 'Standby'}
+                    {active ? 'Working' : 'Inactive'}
                   </span>
                 </div>
 
@@ -312,7 +312,7 @@ export function AgentsView({
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-sky-400/25 bg-[#0A1324]/80 py-2 text-xs font-medium text-slate-100 hover:border-sky-400/50 transition-colors"
                 >
                   <Power className="h-3.5 w-3.5 text-sky-300" />
-                  {active ? 'Set Standby' : 'Activate'}
+                  {active ? 'Set Inactive' : 'Activate'}
                 </button>
                 <button
                   type="button"

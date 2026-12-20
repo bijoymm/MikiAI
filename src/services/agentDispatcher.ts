@@ -10,7 +10,7 @@
  *   - system   -> Home PC Bridge (Python safe allowlisted OS commands)
  */
 
-import type { MemoryEntry, TaskItem } from '../types/miki';
+import type { MemoryEntry, SystemTelemetry, TaskItem } from '../types/miki';
 
 export type MikiAgentId =
   | 'coding'
@@ -177,13 +177,16 @@ export function parseAgentResultMessage(
 export interface AgentDispatchDeps {
   localPcOnline: boolean;
   pcLabel: string;
+  getTelemetry?: () => SystemTelemetry;
   getTasks: () => TaskItem[];
   addTask: (title: string) => TaskItem;
   completeTask: (query: string) => TaskItem | null;
+  deleteTask?: (query: string) => TaskItem | null;
   getMemories: () => MemoryEntry[];
   addMemory: (content: string) => MemoryEntry;
   callCloudFallback: (
-    prompt: string
+    prompt: string,
+    options?: { useSearch?: boolean }
   ) => Promise<{ reply: string; providerUsed: string }>;
   sendPcCommand?: (
     args: AgentToolCallArgs,
@@ -212,6 +215,54 @@ function searchMemories(entries: MemoryEntry[], query: string): MemoryEntry[] {
     .map((item) => item.entry);
 }
 
+function detectTaskAction(action: string, prompt: string): 'add' | 'delete' | 'complete' | 'list' {
+  const a = action.toLowerCase();
+  const p = prompt.toLowerCase();
+  if (a === 'delete' || a === 'remove' || a === 'cancel' || a === 'clear' || a === 'drop') {
+    return 'delete';
+  }
+  if (a === 'complete' || a === 'done' || a === 'finish' || a === 'check') {
+    return 'complete';
+  }
+  if (a === 'add' || a === 'create' || a === 'new' || a === 'remind') {
+    return 'add';
+  }
+  if (a === 'list' || a === 'show' || a === 'read' || a === 'summary') {
+    return 'list';
+  }
+  if (/\b(delete|remove|cancel|drop|clear|bad dao|dilit|মুছে|ডিলিট|বাদ দাও)\b/.test(p)) {
+    return 'delete';
+  }
+  if (/\b(complete|done|finish|mark done|শেষ|কমপ্লিট)\b/.test(p)) {
+    return 'complete';
+  }
+  if (/\b(list|show|what are|remaining|open tasks|বাকি|তালিকা|কী কী)\b/.test(p)) {
+    return 'list';
+  }
+  if (/\b(add|create|new|remind|যোগ|অ্যাড|লিখে রাখো)\b/.test(p)) {
+    return 'add';
+  }
+  return 'list';
+}
+
+function isMonitoringQuery(action: string, prompt: string): boolean {
+  const a = action.toLowerCase();
+  const p = prompt.toLowerCase();
+  if (
+    a === 'stats' ||
+    a === 'status' ||
+    a === 'monitor' ||
+    a === 'monitoring' ||
+    a === 'telemetry' ||
+    a === 'health'
+  ) {
+    return true;
+  }
+  return /\b(monitor|monitoring|stats|status|telemetry|cpu|ram|memory|disk|storage|gpu|temp|temperature|rtx|health|মনিটর|টেম্প|র‍্যাম|সিপিইউ|জিপিইউ)\b/.test(
+    p
+  );
+}
+
 /**
  * Executes a validated `run_agent` command and returns a concise, spoken-friendly
  * summary along with the exact model/provider used.
@@ -224,13 +275,12 @@ export async function dispatchAgentCommand(
 
   // 1. TASK AGENT (works everywhere — no PC required)
   if (args.agent === 'task') {
-    if (
-      action === 'add' ||
-      action === 'create' ||
-      action === 'new' ||
-      action === 'remind'
-    ) {
-      const created = deps.addTask(args.prompt);
+    const taskIntent = detectTaskAction(action, args.prompt);
+    if (taskIntent === 'add') {
+      const cleanedTitle = args.prompt
+        .replace(/^(add|create|new|remind(?:\s+me)?(?:\s+to)?)\s+(?:a\s+)?(?:task\s+)?/i, '')
+        .trim();
+      const created = deps.addTask(cleanedTitle || args.prompt);
       deps.onAgentActivity?.('task', `Added task: ${created.title}`);
       return {
         ok: true,
@@ -239,7 +289,25 @@ export async function dispatchAgentCommand(
         summary: `Added task: "${created.title}".`,
       };
     }
-    if (action === 'complete' || action === 'done' || action === 'finish') {
+    if (taskIntent === 'delete') {
+      const deleted = deps.deleteTask?.(args.prompt) ?? null;
+      if (deleted) {
+        deps.onAgentActivity?.('task', `Deleted task: ${deleted.title}`);
+        return {
+          ok: true,
+          agent: 'task',
+          modelUsed: 'Gemini 4 Live + Task Store',
+          summary: `Deleted task "${deleted.title}".`,
+        };
+      }
+      return {
+        ok: false,
+        agent: 'task',
+        modelUsed: 'Gemini 4 Live + Task Store',
+        summary: `No matching task found to delete for "${args.prompt}".`,
+      };
+    }
+    if (taskIntent === 'complete') {
       const updated = deps.completeTask(args.prompt);
       if (updated) {
         deps.onAgentActivity?.('task', `Completed task: ${updated.title}`);
@@ -322,13 +390,15 @@ export async function dispatchAgentCommand(
     };
   }
 
-  // 3. RESEARCH AGENT (Cloud Fallback Worker: Gemma 4 26B -> Gemini 3.1/3.5 Flash Lite)
+  // 3. RESEARCH AGENT (Cloud Worker with live Google Search grounding + today's date)
   if (args.agent === 'research') {
+    const todayIso = new Date().toISOString().slice(0, 10);
     try {
       const cloud = await deps.callCloudFallback(
-        `You are MIKI's Research Agent. Answer concisely in 2-3 clear sentences so it sounds natural when read aloud:\n\n${args.prompt}`
+        `Today's date is ${todayIso}. You are MIKI's Research Agent. Use live web search results to answer with up-to-date facts from today (never cite old training-cutoff headlines as today's news). Summarize concisely in 3-4 sentences so it sounds natural when read aloud:\n\n${args.prompt}`,
+        { useSearch: true }
       );
-      deps.onAgentActivity?.('research', `Research via ${cloud.providerUsed}`);
+      deps.onAgentActivity?.('research', `Live research via ${cloud.providerUsed}`);
       return {
         ok: true,
         agent: 'research',
@@ -368,7 +438,7 @@ export async function dispatchAgentCommand(
 
     try {
       const cloud = await deps.callCloudFallback(
-        `You are MIKI's Coding Agent (local PC Ollama 14B is offline). Give a concise, practical answer:\n\n${args.prompt}`
+        `You are MIKI's Coding Agent (local PC Ollama 14B is offline). Return complete, working code inside a fenced markdown code block (for single-page UI/login pages, prefer a single self-contained \`\`\`html block with CSS/JS included so it can be previewed and downloaded directly):\n\n${args.prompt}`
       );
       deps.onAgentActivity?.('coding', `Cloud fallback (${cloud.providerUsed})`);
       return {
@@ -387,13 +457,31 @@ export async function dispatchAgentCommand(
     }
   }
 
-  // 5. BROWSER & SYSTEM AGENTS (Require active PC Python WebSocket Bridge)
+  // 5. SYSTEM MONITORING QUERY (answers instantly from live dashboard telemetry)
+  if (args.agent === 'system' && deps.getTelemetry && isMonitoringQuery(action, args.prompt)) {
+    const t = deps.getTelemetry();
+    const statusLabel = deps.localPcOnline ? 'Online (Live)' : 'Offline (Last cached / fallback)';
+    deps.onAgentActivity?.(
+      'system',
+      `Telemetry: CPU ${t.cpuPercent}%, RAM ${t.ramPercent}%, GPU ${t.gpuTempC}°C`
+    );
+    return {
+      ok: deps.localPcOnline,
+      agent: 'system',
+      modelUsed: `${deps.pcLabel} Telemetry (${statusLabel})`,
+      summary: deps.localPcOnline
+        ? `${deps.pcLabel} is live: CPU ${t.cpuPercent}%, RAM ${t.ramPercent}% (${t.ramUsedGb}/${t.ramTotalGb} GB), Disk ${t.diskPercent}% (${t.diskUsedGb}/${t.diskTotalGb} GB), GPU ${t.gpuUtilPercent}% at ${t.gpuTempC}°C.`
+        : `${deps.pcLabel} bridge on port 8765 is currently offline, so live monitoring is unavailable. Last displayed snapshot: CPU ${t.cpuPercent}%, RAM ${t.ramPercent}%, Disk ${t.diskPercent}%, GPU ${t.gpuTempC}°C. Please start miki_bridge.py on port 8765.`,
+    };
+  }
+
+  // 6. BROWSER & SYSTEM AGENTS (Require active PC Python WebSocket Bridge)
   if (!deps.localPcOnline || !deps.sendPcCommand) {
     return {
       ok: false,
       agent: args.agent,
       modelUsed: `${deps.pcLabel} (Offline)`,
-      summary: `${AGENT_DISPLAY_NAMES[args.agent]} needs ${deps.pcLabel} online, and the WebSocket bridge is currently disconnected.`,
+      summary: `${AGENT_DISPLAY_NAMES[args.agent]} needs ${deps.pcLabel} online, and the WebSocket bridge on port 8765 is currently disconnected.`,
     };
   }
 

@@ -37,18 +37,18 @@ export function ActiveAgentsGrid({
               key={agent.id}
               type="button"
               onClick={() => onToggleAgent(agent.id)}
-              aria-label={`${agent.name} — ${isActive ? 'Active' : 'Standby'}. Click to toggle.`}
+              aria-label={`${agent.name} — ${isActive ? 'Working' : 'Inactive'}. Click to toggle.`}
               className={`miki-panel-hover group flex flex-col justify-between rounded-xl border px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
                 isActive
-                  ? 'border-sky-400/28 bg-[#0A1324]/85'
-                  : 'border-slate-700/60 bg-[#0A1324]/45 opacity-85 hover:opacity-100'
+                  ? 'border-emerald-400/50 bg-[#0D1E35] shadow-[0_0_16px_rgba(52,211,153,0.12)]'
+                  : 'border-slate-700/55 bg-[#0A1324]/35 opacity-60 hover:opacity-90'
               }`}
             >
               <div className="flex items-center justify-between gap-1.5 mb-1.5">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <Bot
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      isActive ? 'text-sky-300' : 'text-slate-500'
+                      isActive ? 'text-emerald-300' : 'text-slate-500'
                     }`}
                   />
                   <span className="text-[11.5px] font-semibold text-slate-100 whitespace-nowrap">
@@ -58,17 +58,17 @@ export function ActiveAgentsGrid({
                 <span
                   className={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none ${
                     isActive
-                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
-                      : 'border-slate-600/60 bg-slate-800/70 text-slate-400'
+                      ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-300'
+                      : 'border-slate-600/60 bg-slate-800/70 text-slate-500'
                   }`}
                 >
-                  {isActive ? 'Active' : 'Standby'}
+                  {isActive ? 'Working' : 'Inactive'}
                 </span>
               </div>
 
               <div className="flex items-end justify-between gap-2">
-                <span className="text-[10.5px] leading-tight text-slate-400">
-                  {agent.role}
+                <span className="text-[10.5px] leading-tight text-slate-400 truncate">
+                  {isActive ? agent.currentTask : agent.role}
                 </span>
                 {/* Mini waveform indicator */}
                 <div className="flex h-3.5 items-end gap-0.5 shrink-0" aria-hidden="true">

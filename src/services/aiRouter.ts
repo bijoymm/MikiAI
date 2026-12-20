@@ -103,24 +103,33 @@ export interface CloudFallbackResponse {
   providerUsed: string;
 }
 
+export interface CloudFallbackOptions {
+  useSearch?: boolean;
+}
+
 /**
  * Calls the cloud fallback Worker endpoint with POST { prompt: userCommand }
+ * (plus optional useSearch: true for live Google Search grounding)
  * and reads { reply, providerUsed } from the JSON response.
  */
 export async function callCloudFallback(
   userCommand: string,
   timeoutMs: number = CLOUD_FALLBACK_TIMEOUT_MS,
-  endpoint: string = CLOUD_FALLBACK_ENDPOINT
+  endpoint: string = CLOUD_FALLBACK_ENDPOINT,
+  options?: CloudFallbackOptions
 ): Promise<CloudFallbackResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const bodyPayload = options?.useSearch
+    ? { prompt: userCommand, useSearch: true }
+    : { prompt: userCommand };
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ prompt: userCommand }),
+      body: JSON.stringify(bodyPayload),
       signal: controller.signal,
     });
     if (!res.ok) {

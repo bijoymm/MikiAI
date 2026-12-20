@@ -122,9 +122,31 @@ export default function App() {
   const [logs, setLogs] = useState<IntelligenceLog[]>(INITIAL_LOGS);
   const [missions, setMissions] = useState<MissionItem[]>(INITIAL_MISSIONS);
   const [providers, setProviders] = useState<LlmProvider[]>(INITIAL_LLM_PROVIDERS);
-  const [tasks, setTasks] = useState<TaskItem[]>(INITIAL_TASKS);
+  const [tasks, setTasks] = useState<TaskItem[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('miki.tasks.v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as TaskItem[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Fallback to initial seed tasks
+    }
+    return INITIAL_TASKS;
+  });
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>(INITIAL_CALENDAR_EVENTS);
-  const [memories, setMemories] = useState<MemoryEntry[]>(INITIAL_MEMORIES);
+  const [memories, setMemories] = useState<MemoryEntry[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('miki.memories.v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as MemoryEntry[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Fallback to initial seed memories
+    }
+    return INITIAL_MEMORIES;
+  });
   const [memoryBaseOffset, setMemoryBaseOffset] = useState(1423);
   const [messages, setMessages] = useState<ConversationMessage[]>(INITIAL_CONVERSATIONS);
   const [docs, setDocs] = useState<KnowledgeDoc[]>(INITIAL_DOCS);
@@ -142,8 +164,10 @@ export default function App() {
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
   const localPcOnlineRef = useRef(localPcOnline);
   const activePcRef = useRef(activePc);
+  const telemetryRef = useRef(telemetry);
   const tasksRef = useRef(tasks);
   const memoriesRef = useRef(memories);
+  const agentIdleTimersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     localPcOnlineRef.current = localPcOnline;
@@ -152,10 +176,23 @@ export default function App() {
     activePcRef.current = activePc;
   }, [activePc]);
   useEffect(() => {
+    telemetryRef.current = telemetry;
+  }, [telemetry]);
+  useEffect(() => {
     tasksRef.current = tasks;
+    try {
+      window.localStorage.setItem('miki.tasks.v1', JSON.stringify(tasks));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [tasks]);
   useEffect(() => {
     memoriesRef.current = memories;
+    try {
+      window.localStorage.setItem('miki.memories.v1', JSON.stringify(memories));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [memories]);
 
   const bridgeUrls = useMemo<PcBridgeUrls>(
@@ -436,20 +473,97 @@ export default function App() {
             `Voice command (${parsedArgs.action}): ${parsedArgs.prompt}`
           );
 
-          const bumpAgentCount = (agentId: MikiAgentId) => {
+          const markAgentWorking = (agentId: MikiAgentId, taskText: string) => {
+            const existingTimer = agentIdleTimersRef.current[agentId];
+            if (existingTimer) {
+              window.clearTimeout(existingTimer);
+              delete agentIdleTimersRef.current[agentId];
+            }
             const name = AGENT_DISPLAY_NAMES[agentId];
             setAgents((prev) =>
               prev.map((a) =>
                 a.name === name
-                  ? { ...a, status: 'active', tasksCompleted: a.tasksCompleted + 1 }
+                  ? {
+                      ...a,
+                      status: 'active',
+                      currentTask: taskText.slice(0, 64),
+                      latencyMs: Math.max(a.latencyMs, 64),
+                    }
                   : a
               )
             );
           };
 
+          const finishAgentWorking = (agentId: MikiAgentId, detail?: string) => {
+            const name = AGENT_DISPLAY_NAMES[agentId];
+            setAgents((prev) =>
+              prev.map((a) =>
+                a.name === name
+                  ? {
+                      ...a,
+                      status: 'active',
+                      currentTask: (detail || a.currentTask).slice(0, 64),
+                      tasksCompleted: a.tasksCompleted + 1,
+                    }
+                  : a
+              )
+            );
+            const existingTimer = agentIdleTimersRef.current[agentId];
+            if (existingTimer) window.clearTimeout(existingTimer);
+            agentIdleTimersRef.current[agentId] = window.setTimeout(() => {
+              delete agentIdleTimersRef.current[agentId];
+              setAgents((prev) =>
+                prev.map((a) =>
+                  a.name === name
+                    ? {
+                        ...a,
+                        status: 'standby',
+                        latencyMs: 0,
+                        currentTask: 'Idle — awaiting command',
+                      }
+                    : a
+                )
+              );
+            }, 4000);
+          };
+
+          const findTaskMatch = (query: string, openOnly: boolean): TaskItem | null => {
+            const list = openOnly
+              ? tasksRef.current.filter((t) => !t.completed)
+              : tasksRef.current;
+            const numMatch = query.match(/\b(\d+)\b/);
+            if (numMatch) {
+              const idx = Number(numMatch[1]) - 1;
+              if (idx >= 0 && idx < list.length) return list[idx];
+            }
+            const needle = query
+              .toLowerCase()
+              .replace(/^(delete|remove|cancel|complete|done|finish|mark|task)\s+/gi, '')
+              .trim();
+            if (needle) {
+              const direct = list.find((t) => t.title.toLowerCase().includes(needle));
+              if (direct) return direct;
+              const words = needle.split(/\s+/).filter((w) => w.length >= 2);
+              if (words.length > 0) {
+                const scored = list
+                  .map((t) => ({
+                    task: t,
+                    score: words.filter((w) => t.title.toLowerCase().includes(w)).length,
+                  }))
+                  .filter((x) => x.score > 0)
+                  .sort((a, b) => b.score - a.score);
+                if (scored.length > 0) return scored[0].task;
+              }
+            }
+            return null;
+          };
+
+          markAgentWorking(parsedArgs.agent, `${parsedArgs.action}: ${parsedArgs.prompt}`);
+
           const result = await dispatchAgentCommand(parsedArgs, {
             localPcOnline: localPcOnlineRef.current,
             pcLabel: PC_DEVICE_LABELS[activePcRef.current],
+            getTelemetry: () => telemetryRef.current,
             getTasks: () => tasksRef.current,
             addTask: (title) => {
               const created: TaskItem = {
@@ -461,24 +575,29 @@ export default function App() {
                 dueTime: 'Today',
                 assignedAgent: 'Task Agent',
               };
-              setTasks((prev) => [created, ...prev]);
-              tasksRef.current = [created, ...tasksRef.current];
+              const next = [created, ...tasksRef.current];
+              tasksRef.current = next;
+              setTasks(next);
               return created;
             },
             completeTask: (query) => {
-              const needle = query.toLowerCase();
-              const match = tasksRef.current.find(
-                (t) => !t.completed && t.title.toLowerCase().includes(needle)
-              );
+              const match = findTaskMatch(query, true);
               if (!match) return null;
               const updated = { ...match, completed: true };
-              setTasks((prev) =>
-                prev.map((t) => (t.id === match.id ? updated : t))
-              );
-              tasksRef.current = tasksRef.current.map((t) =>
+              const next = tasksRef.current.map((t) =>
                 t.id === match.id ? updated : t
               );
+              tasksRef.current = next;
+              setTasks(next);
               return updated;
+            },
+            deleteTask: (query) => {
+              const match = findTaskMatch(query, false);
+              if (!match) return null;
+              const next = tasksRef.current.filter((t) => t.id !== match.id);
+              tasksRef.current = next;
+              setTasks(next);
+              return match;
             },
             getMemories: () => memoriesRef.current,
             addMemory: (content) => {
@@ -490,26 +609,50 @@ export default function App() {
                 updatedAt: 'Just now',
                 relevance: 98,
               };
-              setMemories((prev) => [created, ...prev]);
-              memoriesRef.current = [created, ...memoriesRef.current];
+              const next = [created, ...memoriesRef.current];
+              memoriesRef.current = next;
+              setMemories(next);
               return created;
             },
-            callCloudFallback: (prompt) => callCloudFallback(prompt),
+            callCloudFallback: (prompt, options) =>
+              callCloudFallback(prompt, undefined, undefined, options),
             sendPcCommand: bridgeHandleRef.current
               ? (args, timeoutMs) =>
                   bridgeHandleRef.current!.sendAgentCommand(args, timeoutMs)
               : undefined,
             onAgentActivity: (agentId, detail) => {
-              bumpAgentCount(agentId);
+              finishAgentWorking(agentId, detail);
               pushLog('OK', AGENT_DISPLAY_NAMES[agentId], detail);
             },
           });
 
+          if (!result.ok) {
+            finishAgentWorking(parsedArgs.agent, result.summary);
+          }
+
+          if (result.summary) {
+            const stamp = formatLogTime(new Date());
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `msg-agent-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                sender: 'miki',
+                text: result.summary,
+                timestamp: stamp,
+                mode: 'voice',
+                modelUsed: `${AGENT_DISPLAY_NAMES[result.agent]} · ${result.modelUsed}`,
+              },
+            ]);
+          }
+
+          const hasCodeBlock = result.summary.includes('```');
           return {
             ok: result.ok,
             agent: result.agent,
             modelUsed: result.modelUsed,
-            summary: result.summary,
+            summary: hasCodeBlock
+              ? 'Code generated and saved in the Conversations tab with Copy, Download, and HTML Preview buttons.'
+              : result.summary,
           };
         },
         onError: (message) => {
