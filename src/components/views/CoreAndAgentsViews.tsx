@@ -1,5 +1,9 @@
 import { Bot, Plug, Power, Sparkles } from 'lucide-react';
-import { BRIDGE_CONNECTIONS } from '../../services/mikiBridge';
+import {
+  BRIDGE_CONNECTIONS,
+  PC_DEVICE_LABELS,
+  type PcDeviceId,
+} from '../../services/mikiBridge';
 import type { AgentInfo, LlmProvider, VoiceState } from '../../types/miki';
 import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
@@ -10,6 +14,9 @@ interface AiCoreViewProps {
   onSelectPrimary: (id: string) => void;
   focusMode: boolean;
   onToggleFocusMode: () => void;
+  localPcOnline?: boolean;
+  activePc?: PcDeviceId;
+  activeBridgeUrl?: string;
 }
 
 const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking'];
@@ -21,6 +28,9 @@ export function AiCoreView({
   onSelectPrimary,
   focusMode,
   onToggleFocusMode,
+  localPcOnline = false,
+  activePc = 'home',
+  activeBridgeUrl,
 }: AiCoreViewProps) {
   const primary = providers.find((p) => p.isPrimary) ?? providers[0];
 
@@ -126,23 +136,42 @@ export function AiCoreView({
           </h3>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {BRIDGE_CONNECTIONS.map((conn) => (
-            <div
-              key={conn.id}
-              className="rounded-xl border border-sky-400/18 bg-[#0A1324]/75 p-4"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-100">{conn.name}</span>
-                <span className="font-mono text-[10px] text-sky-300 shrink-0">
-                  {conn.status}
-                </span>
+          {BRIDGE_CONNECTIONS.map((conn) => {
+            const isWs = conn.id === 'python-ws';
+            const badgeText = isWs
+              ? localPcOnline
+                ? 'PC Online (Live)'
+                : 'PC Offline — Cloud Mode Active'
+              : conn.status;
+            const badgeClass = isWs
+              ? localPcOnline
+                ? 'text-emerald-300'
+                : 'text-amber-300'
+              : 'text-sky-300';
+            const displayName = isWs
+              ? `${conn.name} (${PC_DEVICE_LABELS[activePc]})`
+              : conn.name;
+            const displayEndpoint = isWs
+              ? activeBridgeUrl || 'Not configured — add URL in System Monitor settings'
+              : conn.endpoint;
+            return (
+              <div
+                key={conn.id}
+                className="rounded-xl border border-sky-400/18 bg-[#0A1324]/75 p-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100">{displayName}</span>
+                  <span className={`font-mono text-[10px] shrink-0 ${badgeClass}`}>
+                    {badgeText}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-emerald-300/90 break-all">
+                  {displayEndpoint}
+                </div>
+                <p className="mt-1.5 text-xs text-slate-400">{conn.purpose}</p>
               </div>
-              <div className="mt-1 font-mono text-[11px] text-emerald-300/90 break-all">
-                {conn.endpoint}
-              </div>
-              <p className="mt-1.5 text-xs text-slate-400">{conn.purpose}</p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
     </div>

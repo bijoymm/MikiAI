@@ -44,7 +44,18 @@ import {
 } from './data/seedData';
 import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
 import { routeGeneralCommand, routeVoiceCommand } from './services/aiRouter';
-import { subscribeSystemTelemetry } from './services/mikiBridge';
+import {
+  DEFAULT_BRIDGE_URLS,
+  getEffectiveBridgeUrl,
+  loadActivePcDevice,
+  loadBridgeUrlOverrides,
+  PC_DEVICE_LABELS,
+  type PcBridgeUrls,
+  type PcDeviceId,
+  saveActivePcDevice,
+  saveBridgeUrlOverrides,
+  subscribeSystemTelemetry,
+} from './services/mikiBridge';
 import type {
   AgentInfo,
   CalendarEvent,
@@ -103,7 +114,22 @@ export default function App() {
   const [workflows, setWorkflows] = useState<WorkflowPipeline[]>(INITIAL_WORKFLOWS);
   const [lastCommandId, setLastCommandId] = useState<string | null>(null);
   const [sessionTurns, setSessionTurns] = useState(28);
-  const [localPcOnline, setLocalPcOnline] = useState(true);
+  const [activePc, setActivePc] = useState<PcDeviceId>(() => loadActivePcDevice());
+  const [bridgeUrlOverrides, setBridgeUrlOverrides] = useState<Partial<PcBridgeUrls>>(() =>
+    loadBridgeUrlOverrides()
+  );
+  const [localPcOnline, setLocalPcOnline] = useState(false);
+  const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
+  const prevPcOnlineRef = useRef<boolean | null>(null);
+
+  const bridgeUrls = useMemo<PcBridgeUrls>(
+    () => ({
+      home: getEffectiveBridgeUrl('home', bridgeUrlOverrides, DEFAULT_BRIDGE_URLS),
+      office: getEffectiveBridgeUrl('office', bridgeUrlOverrides, DEFAULT_BRIDGE_URLS),
+    }),
+    [bridgeUrlOverrides]
+  );
+  const activeBridgeUrl = bridgeUrls[activePc];
 
   // Initialize Supabase Auth session and listen for auth changes
   useEffect(() => {
@@ -139,13 +165,73 @@ export default function App() {
     };
   }, []);
 
-  // Subscribe to mock Python WebSocket telemetry stream only when authenticated and PC bridge is online
+  const pushLog = useCallback(
+    (severity: IntelligenceLog['severity'], source: string, message: string) => {
+      const entry: IntelligenceLog = {
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: formatLogTime(new Date()),
+        severity,
+        source,
+        message,
+        read: false,
+      };
+      setLogs((prev) => [entry, ...prev].slice(0, 30));
+    },
+    []
+  );
+
+  // Subscribe to the selected PC's WebSocket telemetry bridge (auto-reconnects every 5s)
   useEffect(() => {
-    if (!session || !localPcOnline) return;
-    return subscribeSystemTelemetry(INITIAL_TELEMETRY, (next) => {
-      setTelemetry(next);
-    });
-  }, [session, localPcOnline]);
+    if (!session) return;
+
+    const deviceLabel = PC_DEVICE_LABELS[activePc];
+
+    const applyBridgeStatus = (online: boolean) => {
+      setLocalPcOnline(online);
+      setProviders((list) =>
+        list.map((p) => {
+          if (p.id === 'ollama-14b') {
+            return { ...p, status: online ? 'connected' : 'offline' };
+          }
+          if (p.id === 'gemma-4-26b') {
+            return { ...p, status: 'connected' };
+          }
+          return p;
+        })
+      );
+      if (prevPcOnlineRef.current !== online) {
+        prevPcOnlineRef.current = online;
+        pushLog(
+          online ? 'OK' : 'WARN',
+          deviceLabel,
+          online
+            ? `${deviceLabel} Online (Live) — receiving real-time WebSocket telemetry.`
+            : activeBridgeUrl
+              ? `PC Offline — Cloud Mode Active (${deviceLabel}). Retrying every 5s.`
+              : `PC Offline — Cloud Mode Active (${deviceLabel} URL not configured yet).`
+        );
+      }
+    };
+
+    if (!activeBridgeUrl) {
+      applyBridgeStatus(false);
+      return;
+    }
+
+    return subscribeSystemTelemetry(
+      INITIAL_TELEMETRY,
+      {
+        onUpdate: (next, pcOnline) => {
+          setTelemetry(next);
+          applyBridgeStatus(pcOnline);
+        },
+        onStatusChange: (online) => {
+          applyBridgeStatus(online);
+        },
+      },
+      activeBridgeUrl
+    );
+  }, [session, activePc, activeBridgeUrl, bridgeReconnectNonce, pushLog]);
 
   // Cleanup voice simulation timers on unmount
   useEffect(() => {
@@ -172,21 +258,6 @@ export default function App() {
     }
     setSession(null);
   }, [clearVoiceTimers]);
-
-  const pushLog = useCallback(
-    (severity: IntelligenceLog['severity'], source: string, message: string) => {
-      const entry: IntelligenceLog = {
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: formatLogTime(new Date()),
-        severity,
-        source,
-        message,
-        read: false,
-      };
-      setLogs((prev) => [entry, ...prev].slice(0, 30));
-    },
-    []
-  );
 
   const primaryProvider = useMemo(
     () => providers.find((p) => p.isPrimary) ?? providers[0],
@@ -328,29 +399,42 @@ export default function App() {
     );
   };
 
-  const handleToggleLocalPc = () => {
-    setLocalPcOnline((prev) => {
-      const next = !prev;
-      setProviders((list) =>
-        list.map((p) => {
-          if (p.id === 'ollama-14b') {
-            return { ...p, status: next ? 'connected' : 'offline' };
-          }
-          if (p.id === 'gemma-4-26b') {
-            return { ...p, status: 'connected' };
-          }
-          return p;
-        })
-      );
+  const handleSelectPc = (device: PcDeviceId) => {
+    if (device === activePc) return;
+    prevPcOnlineRef.current = null;
+    setLocalPcOnline(false);
+    setActivePc(device);
+    saveActivePcDevice(device);
+    pushLog('INFO', 'Local Bridge', `Switched telemetry target to ${PC_DEVICE_LABELS[device]}.`);
+  };
+
+  const handleSaveBridgeUrls = (next: Partial<PcBridgeUrls>) => {
+    prevPcOnlineRef.current = null;
+    setLocalPcOnline(false);
+    setBridgeUrlOverrides(next);
+    saveBridgeUrlOverrides(next);
+    setBridgeReconnectNonce((n) => n + 1);
+    pushLog('INFO', 'Local Bridge', 'Updated PC WebSocket bridge URLs and reconnecting...');
+  };
+
+  const handleResetBridgeUrls = () => {
+    prevPcOnlineRef.current = null;
+    setLocalPcOnline(false);
+    setBridgeUrlOverrides({});
+    saveBridgeUrlOverrides({});
+    setBridgeReconnectNonce((n) => n + 1);
+    pushLog('INFO', 'Local Bridge', 'Reset PC WebSocket bridge URLs to defaults.');
+  };
+
+  const handleRetryBridge = () => {
+    if (!localPcOnline && activeBridgeUrl) {
       pushLog(
-        next ? 'OK' : 'WARN',
-        'Local Bridge',
-        next
-          ? 'Local PC bridge reconnected. Ollama 14B (Local) active for general commands.'
-          : 'PC Offline — Cloud Mode Active. Falling back to Gemma 4 26B / Gemini 3.1 Flash Lite.'
+        'INFO',
+        PC_DEVICE_LABELS[activePc],
+        `Retrying ${PC_DEVICE_LABELS[activePc]} WebSocket bridge connection...`
       );
-      return next;
-    });
+      setBridgeReconnectNonce((n) => n + 1);
+    }
   };
 
   const handleRunCommand = (cmd: MikiQuickCommand) => {
@@ -584,7 +668,12 @@ export default function App() {
                     <SystemMonitor
                       telemetry={telemetry}
                       localPcOnline={localPcOnline}
-                      onToggleLocalPc={handleToggleLocalPc}
+                      onToggleLocalPc={handleRetryBridge}
+                      activePc={activePc}
+                      onSelectPc={handleSelectPc}
+                      bridgeUrls={bridgeUrls}
+                      onSaveBridgeUrls={handleSaveBridgeUrls}
+                      onResetBridgeUrls={handleResetBridgeUrls}
                     />
                   </div>
                   <div className="xl:col-span-4">
@@ -618,6 +707,9 @@ export default function App() {
               onSelectPrimary={handleSelectPrimaryProvider}
               focusMode={focusMode}
               onToggleFocusMode={() => setFocusMode((v) => !v)}
+              localPcOnline={localPcOnline}
+              activePc={activePc}
+              activeBridgeUrl={activeBridgeUrl}
             />
           ) : null}
 

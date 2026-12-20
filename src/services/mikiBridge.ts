@@ -1,28 +1,160 @@
 /**
- * MIKI Integration Bridge Layer (Mock / Ready for Real Backends)
- * --------------------------------------------------------------
- * Swap each method's mock implementation with your real endpoints when ready:
- *
- * 1. Local Python WebSocket Bridge (CPU/RAM/Disk/GPU & local app control):
- *    const ws = new WebSocket(MIKI_ENDPOINTS.pythonBridgeWs);
- *    ws.onmessage = (event) => onTelemetry(JSON.parse(event.data));
- *
- * 2. Ollama 14B (Local LLM inference):
- *    fetch(`${MIKI_ENDPOINTS.ollamaBaseUrl}/api/chat`, { method: 'POST', ... });
- *
- * 3. Gemini Live API / Gemini 2.5 Flash Audio:
- *    Stream microphone PCM frames via a server-side proxy route (/api/live)
- *    or authenticated WebSocket relay so API keys stay server-side.
- *
- * 4. Supabase (Persistent memories, tasks, workflows, conversation logs):
- *    supabase.from('memories').select('*').order('updated_at', { ascending: false });
+ * MIKI Integration Bridge Layer
+ * -----------------------------
+ * Connects to the real Local Python WebSocket Bridge (Home PC | Office PC) for
+ * live CPU, RAM, Disk, and RTX 4060 GPU telemetry, with graceful offline fallback,
+ * localStorage persistence, and 5-second auto-reconnect.
  */
 
 import type { SystemTelemetry } from '../types/miki';
-import { stepMockTelemetry } from '../utils/mikiLogic';
+
+export type PcDeviceId = 'home' | 'office';
+
+export interface PcBridgeUrls {
+  home: string;
+  office: string;
+}
+
+export const PC_DEVICE_LABELS: Record<PcDeviceId, string> = {
+  home: 'Home PC',
+  office: 'Office PC',
+};
+
+export const DEFAULT_MIKI_BRIDGE_URL =
+  'wss://kurt-mrna-automobile-potato.trycloudflare.com';
+export const DEFAULT_OFFICE_BRIDGE_URL = '';
+export const RECONNECT_INTERVAL_MS = 5000;
+
+export const STORAGE_KEY_ACTIVE_PC = 'miki.activePcDevice';
+export const STORAGE_KEY_BRIDGE_URLS = 'miki.bridgeUrlOverrides';
+
+/**
+ * Checks whether a string is a syntactically valid ws:// or wss:// URL.
+ */
+export function isValidWsUrl(rawUrl?: string): boolean {
+  const candidate = rawUrl?.trim();
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'wss:' || parsed.protocol === 'ws:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns a trimmed ws:// or wss:// URL, or empty string if unset/invalid.
+ */
+export function normalizeWsUrl(rawUrl?: string): string {
+  const candidate = rawUrl?.trim();
+  if (!candidate || candidate === 'MY_MIKI_BRIDGE_URL') {
+    return '';
+  }
+  return isValidWsUrl(candidate) ? candidate : '';
+}
+
+/**
+ * Validates and resolves the Home PC WebSocket bridge URL with default fallback.
+ */
+export function resolveBridgeUrl(rawUrl?: string): string {
+  return normalizeWsUrl(rawUrl) || DEFAULT_MIKI_BRIDGE_URL;
+}
+
+export function getDefaultBridgeUrls(env?: {
+  VITE_MIKI_HOME_BRIDGE_URL?: string;
+  VITE_MIKI_OFFICE_BRIDGE_URL?: string;
+  VITE_MIKI_BRIDGE_URL?: string;
+}): PcBridgeUrls {
+  const homeCandidate =
+    env?.VITE_MIKI_HOME_BRIDGE_URL ?? env?.VITE_MIKI_BRIDGE_URL;
+  return {
+    home: resolveBridgeUrl(homeCandidate),
+    office: normalizeWsUrl(env?.VITE_MIKI_OFFICE_BRIDGE_URL),
+  };
+}
+
+/**
+ * Returns the effective WebSocket URL for the given PC, preferring a saved
+ * localStorage override over the environment default.
+ */
+export function getEffectiveBridgeUrl(
+  device: PcDeviceId,
+  overrides: Partial<PcBridgeUrls>,
+  defaults: PcBridgeUrls
+): string {
+  if (typeof overrides[device] === 'string') {
+    return normalizeWsUrl(overrides[device]);
+  }
+  return defaults[device];
+}
+
+export function loadActivePcDevice(): PcDeviceId {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEY_ACTIVE_PC);
+    return saved === 'office' ? 'office' : 'home';
+  } catch {
+    return 'home';
+  }
+}
+
+export function saveActivePcDevice(device: PcDeviceId): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY_ACTIVE_PC, device);
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+export function loadBridgeUrlOverrides(): Partial<PcBridgeUrls> {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_BRIDGE_URLS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<Record<PcDeviceId, unknown>> | null;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const next: Partial<PcBridgeUrls> = {};
+    if (typeof parsed.home === 'string') {
+      next.home = parsed.home.trim() === '' ? '' : normalizeWsUrl(parsed.home);
+    }
+    if (typeof parsed.office === 'string') {
+      next.office = parsed.office.trim() === '' ? '' : normalizeWsUrl(parsed.office);
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+export function saveBridgeUrlOverrides(overrides: Partial<PcBridgeUrls>): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY_BRIDGE_URLS, JSON.stringify(overrides));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+const viteEnv =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? {
+        VITE_MIKI_HOME_BRIDGE_URL:
+          typeof import.meta.env.VITE_MIKI_HOME_BRIDGE_URL === 'string'
+            ? import.meta.env.VITE_MIKI_HOME_BRIDGE_URL
+            : undefined,
+        VITE_MIKI_OFFICE_BRIDGE_URL:
+          typeof import.meta.env.VITE_MIKI_OFFICE_BRIDGE_URL === 'string'
+            ? import.meta.env.VITE_MIKI_OFFICE_BRIDGE_URL
+            : undefined,
+        VITE_MIKI_BRIDGE_URL:
+          typeof import.meta.env.VITE_MIKI_BRIDGE_URL === 'string'
+            ? import.meta.env.VITE_MIKI_BRIDGE_URL
+            : undefined,
+      }
+    : undefined;
+
+export const DEFAULT_BRIDGE_URLS: PcBridgeUrls = getDefaultBridgeUrls(viteEnv);
 
 export const MIKI_ENDPOINTS = {
-  pythonBridgeWs: 'ws://localhost:8765/telemetry',
+  pythonBridgeWs: DEFAULT_BRIDGE_URLS.home,
+  pythonOfficeBridgeWs: DEFAULT_BRIDGE_URLS.office,
   pythonControlHttp: 'http://localhost:8765/control',
   ollamaBaseUrl: 'http://localhost:11434',
   geminiLiveRelay: '/api/miki/voice-live',
@@ -33,7 +165,7 @@ export interface BridgeConnectionSpec {
   id: 'supabase' | 'python-ws' | 'ollama' | 'gemini-live';
   name: string;
   endpoint: string;
-  status: 'Mock Mode' | 'Ready to Bind';
+  status: 'PC Online (Live)' | 'PC Offline' | 'Mock Mode' | 'Ready to Bind';
   purpose: string;
 }
 
@@ -42,7 +174,7 @@ export const BRIDGE_CONNECTIONS: BridgeConnectionSpec[] = [
     id: 'python-ws',
     name: 'Local Python WebSocket Bridge',
     endpoint: MIKI_ENDPOINTS.pythonBridgeWs,
-    status: 'Mock Mode',
+    status: 'PC Offline',
     purpose: 'Live CPU, RAM, Disk, RTX 4060 thermals & local folder/app control.',
   },
   {
@@ -63,33 +195,200 @@ export const BRIDGE_CONNECTIONS: BridgeConnectionSpec[] = [
     id: 'supabase',
     name: 'Supabase Persistence Layer',
     endpoint: MIKI_ENDPOINTS.supabaseSchema,
-    status: 'Mock Mode',
+    status: 'Ready to Bind',
     purpose: 'Cloud sync for memories, tasks, logs, and conversation history.',
   },
 ];
 
+export interface RawTelemetryMessage {
+  type?: unknown;
+  pcOnline?: unknown;
+  cpu?: unknown;
+  ramPercent?: unknown;
+  ramUsedGB?: unknown;
+  ramTotalGB?: unknown;
+  diskPercent?: unknown;
+  diskUsedGB?: unknown;
+  diskTotalGB?: unknown;
+  gpuUtil?: unknown;
+  gpuTemp?: unknown;
+  networkMbps?: unknown;
+}
+
+export interface ParsedTelemetryUpdate {
+  pcOnline: boolean;
+  telemetry: SystemTelemetry;
+}
+
+function finiteNumber(value: unknown, fallback: number, min: number, max?: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  const clampedLow = Math.max(min, num);
+  return max !== undefined ? Math.min(max, clampedLow) : clampedLow;
+}
+
 /**
- * Subscribes to system telemetry updates.
- * Currently emits smooth mock telemetry every 3 seconds; replace the interval
- * with a WebSocket connection to MIKI_ENDPOINTS.pythonBridgeWs later.
+ * Safely parses and validates an incoming JSON telemetry frame from the Python bridge.
+ * Returns null if the message is not a valid `{ type: "telemetry", ... }` payload.
+ */
+export function parseTelemetryPayload(
+  raw: unknown,
+  previous: SystemTelemetry
+): ParsedTelemetryUpdate | null {
+  let payload: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  if (!payload || typeof payload !== 'object') {
+    return null;
+  }
+
+  const msg = payload as RawTelemetryMessage;
+  if (msg.type !== 'telemetry') {
+    return null;
+  }
+
+  const pcOnline = typeof msg.pcOnline === 'boolean' ? msg.pcOnline : true;
+
+  const telemetry: SystemTelemetry = {
+    ...previous,
+    cpuPercent: Math.round(finiteNumber(msg.cpu, previous.cpuPercent, 0, 100)),
+    ramPercent: Math.round(finiteNumber(msg.ramPercent, previous.ramPercent, 0, 100)),
+    ramUsedGb: Math.round(finiteNumber(msg.ramUsedGB, previous.ramUsedGb, 0) * 10) / 10,
+    ramTotalGb: Math.round(finiteNumber(msg.ramTotalGB, previous.ramTotalGb, 0) * 10) / 10,
+    diskPercent: Math.round(finiteNumber(msg.diskPercent, previous.diskPercent, 0, 100)),
+    diskUsedGb: Math.round(finiteNumber(msg.diskUsedGB, previous.diskUsedGb, 0) * 10) / 10,
+    diskTotalGb: Math.round(finiteNumber(msg.diskTotalGB, previous.diskTotalGb, 0) * 10) / 10,
+    gpuUtilPercent: Math.round(finiteNumber(msg.gpuUtil, previous.gpuUtilPercent, 0, 100)),
+    gpuTempC: Math.round(finiteNumber(msg.gpuTemp, previous.gpuTempC, 0, 150)),
+    networkMbps: Math.round(finiteNumber(msg.networkMbps, previous.networkMbps, 0)),
+  };
+
+  return { pcOnline, telemetry };
+}
+
+export interface TelemetrySubscriptionCallbacks {
+  onUpdate: (next: SystemTelemetry, pcOnline: boolean) => void;
+  onStatusChange?: (pcOnline: boolean) => void;
+}
+
+/**
+ * Connects to the selected PC's WebSocket telemetry bridge and automatically
+ * attempts to reconnect every 5 seconds when disconnected or unreachable.
+ * If endpointUrl is empty or invalid, stays gracefully offline with no socket errors.
  */
 export function subscribeSystemTelemetry(
   initial: SystemTelemetry,
-  onUpdate: (next: SystemTelemetry) => void
+  callbacks: TelemetrySubscriptionCallbacks,
+  endpointUrl: string = MIKI_ENDPOINTS.pythonBridgeWs,
+  reconnectDelayMs: number = RECONNECT_INTERVAL_MS
 ): () => void {
-  let tick = 1;
+  const validUrl = normalizeWsUrl(endpointUrl);
+  if (!validUrl) {
+    callbacks.onStatusChange?.(false);
+    return () => {
+      // Nothing to tear down when endpoint is not configured
+    };
+  }
+
+  let disposed = false;
   let latest = initial;
+  let socket: WebSocket | null = null;
+  let reconnectTimer: number | null = null;
+  let lastReportedOnline: boolean | null = null;
 
-  // FUTURE REAL BRIDGE:
-  // const ws = new WebSocket(MIKI_ENDPOINTS.pythonBridgeWs);
-  // ws.onmessage = (e) => onUpdate(JSON.parse(e.data));
-  // return () => ws.close();
+  const emitStatus = (online: boolean) => {
+    if (lastReportedOnline === online) return;
+    lastReportedOnline = online;
+    callbacks.onStatusChange?.(online);
+  };
 
-  const timer = window.setInterval(() => {
-    tick += 1;
-    latest = stepMockTelemetry(latest, tick);
-    onUpdate(latest);
-  }, 3000);
+  const clearReconnect = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
 
-  return () => window.clearInterval(timer);
+  const scheduleReconnect = () => {
+    if (disposed) return;
+    clearReconnect();
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, reconnectDelayMs);
+  };
+
+  const connect = () => {
+    if (disposed) return;
+    clearReconnect();
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(validUrl);
+    } catch {
+      emitStatus(false);
+      scheduleReconnect();
+      return;
+    }
+
+    socket = ws;
+
+    ws.onopen = () => {
+      if (disposed || socket !== ws) return;
+      emitStatus(true);
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      if (disposed || socket !== ws) return;
+      const parsed = parseTelemetryPayload(event.data, latest);
+      if (!parsed) return;
+      latest = parsed.telemetry;
+      emitStatus(parsed.pcOnline);
+      callbacks.onUpdate(parsed.telemetry, parsed.pcOnline);
+    };
+
+    ws.onerror = () => {
+      if (disposed || socket !== ws) return;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors while transitioning to reconnect
+      }
+    };
+
+    ws.onclose = () => {
+      if (socket === ws) {
+        socket = null;
+      }
+      if (disposed) return;
+      emitStatus(false);
+      scheduleReconnect();
+    };
+  };
+
+  connect();
+
+  return () => {
+    disposed = true;
+    clearReconnect();
+    if (socket) {
+      const active = socket;
+      socket = null;
+      active.onopen = null;
+      active.onmessage = null;
+      active.onerror = null;
+      active.onclose = null;
+      try {
+        active.close();
+      } catch {
+        // Ignore close errors on unmount
+      }
+    }
+  };
 }
