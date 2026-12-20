@@ -43,7 +43,13 @@ import {
   INITIAL_WORKFLOWS,
 } from './data/seedData';
 import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
-import { routeGeneralCommand } from './services/aiRouter';
+import { callCloudFallback, routeGeneralCommand } from './services/aiRouter';
+import {
+  AGENT_DISPLAY_NAMES,
+  dispatchAgentCommand,
+  type MikiAgentId,
+  parseAgentToolCallArgs,
+} from './services/agentDispatcher';
 import {
   GeminiLiveAudioClient,
   loadVoiceGender,
@@ -52,6 +58,7 @@ import {
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
 import {
+  type BridgeAgentHandle,
   DEFAULT_BRIDGE_URLS,
   getEffectiveBridgeUrl,
   loadActivePcDevice,
@@ -132,6 +139,24 @@ export default function App() {
   const [localPcOnline, setLocalPcOnline] = useState(false);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const prevPcOnlineRef = useRef<boolean | null>(null);
+  const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
+  const localPcOnlineRef = useRef(localPcOnline);
+  const activePcRef = useRef(activePc);
+  const tasksRef = useRef(tasks);
+  const memoriesRef = useRef(memories);
+
+  useEffect(() => {
+    localPcOnlineRef.current = localPcOnline;
+  }, [localPcOnline]);
+  useEffect(() => {
+    activePcRef.current = activePc;
+  }, [activePc]);
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
 
   const bridgeUrls = useMemo<PcBridgeUrls>(
     () => ({
@@ -238,6 +263,9 @@ export default function App() {
         },
         onStatusChange: (online) => {
           applyBridgeStatus(online);
+        },
+        onBridgeReady: (handle) => {
+          bridgeHandleRef.current = handle;
         },
       },
       activeBridgeUrl
@@ -392,6 +420,97 @@ export default function App() {
         onStatusLog: (severity, message) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           pushLog(severity, 'Voice Core', message);
+        },
+        onToolCall: async (call) => {
+          if (call.name !== 'run_agent') {
+            return { ok: false, error: `Unknown tool: ${call.name}` };
+          }
+          const parsedArgs = parseAgentToolCallArgs(call.args);
+          if (!parsedArgs) {
+            return { ok: false, error: 'Invalid run_agent arguments.' };
+          }
+          const agentLabel = AGENT_DISPLAY_NAMES[parsedArgs.agent];
+          pushLog(
+            'INFO',
+            agentLabel,
+            `Voice command (${parsedArgs.action}): ${parsedArgs.prompt}`
+          );
+
+          const bumpAgentCount = (agentId: MikiAgentId) => {
+            const name = AGENT_DISPLAY_NAMES[agentId];
+            setAgents((prev) =>
+              prev.map((a) =>
+                a.name === name
+                  ? { ...a, status: 'active', tasksCompleted: a.tasksCompleted + 1 }
+                  : a
+              )
+            );
+          };
+
+          const result = await dispatchAgentCommand(parsedArgs, {
+            localPcOnline: localPcOnlineRef.current,
+            pcLabel: PC_DEVICE_LABELS[activePcRef.current],
+            getTasks: () => tasksRef.current,
+            addTask: (title) => {
+              const created: TaskItem = {
+                id: `task-voice-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                title,
+                category: 'Voice',
+                priority: 'medium',
+                completed: false,
+                dueTime: 'Today',
+                assignedAgent: 'Task Agent',
+              };
+              setTasks((prev) => [created, ...prev]);
+              tasksRef.current = [created, ...tasksRef.current];
+              return created;
+            },
+            completeTask: (query) => {
+              const needle = query.toLowerCase();
+              const match = tasksRef.current.find(
+                (t) => !t.completed && t.title.toLowerCase().includes(needle)
+              );
+              if (!match) return null;
+              const updated = { ...match, completed: true };
+              setTasks((prev) =>
+                prev.map((t) => (t.id === match.id ? updated : t))
+              );
+              tasksRef.current = tasksRef.current.map((t) =>
+                t.id === match.id ? updated : t
+              );
+              return updated;
+            },
+            getMemories: () => memoriesRef.current,
+            addMemory: (content) => {
+              const created: MemoryEntry = {
+                id: `mem-voice-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                title: content.slice(0, 36) + (content.length > 36 ? '...' : ''),
+                content,
+                category: 'System',
+                updatedAt: 'Just now',
+                relevance: 98,
+              };
+              setMemories((prev) => [created, ...prev]);
+              memoriesRef.current = [created, ...memoriesRef.current];
+              return created;
+            },
+            callCloudFallback: (prompt) => callCloudFallback(prompt),
+            sendPcCommand: bridgeHandleRef.current
+              ? (args, timeoutMs) =>
+                  bridgeHandleRef.current!.sendAgentCommand(args, timeoutMs)
+              : undefined,
+            onAgentActivity: (agentId, detail) => {
+              bumpAgentCount(agentId);
+              pushLog('OK', AGENT_DISPLAY_NAMES[agentId], detail);
+            },
+          });
+
+          return {
+            ok: result.ok,
+            agent: result.agent,
+            modelUsed: result.modelUsed,
+            summary: result.summary,
+          };
         },
         onError: (message) => {
           if (sessionId !== voiceSessionIdRef.current) return;

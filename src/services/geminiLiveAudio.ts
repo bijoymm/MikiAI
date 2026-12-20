@@ -235,11 +235,36 @@ export function buildClientTextTurnMessage(text: string) {
   };
 }
 
+export interface ParsedLiveToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface LiveToolResponseItem {
+  id: string;
+  name: string;
+  response: Record<string, unknown>;
+}
+
+export function buildToolResponseMessage(responses: LiveToolResponseItem[]) {
+  return {
+    toolResponse: {
+      functionResponses: responses.map((r) => ({
+        id: r.id,
+        name: r.name,
+        response: r.response,
+      })),
+    },
+  };
+}
+
 export interface ParsedLiveServerMessage {
   audioChunksBase64: string[];
   transcriptText: string | null;
   inputTranscript: string | null;
   outputTranscript: string | null;
+  toolCalls: ParsedLiveToolCall[];
   interrupted: boolean;
   turnComplete: boolean;
   setupComplete: boolean;
@@ -266,6 +291,9 @@ interface RawLiveMessage {
   workerStatus?: unknown;
   workerError?: unknown;
   error?: { message?: unknown } | unknown;
+  toolCall?: {
+    functionCalls?: unknown;
+  };
   serverContent?: {
     interrupted?: unknown;
     turnComplete?: unknown;
@@ -367,10 +395,41 @@ export function parseLiveServerMessage(
       }
     : null;
 
+  const toolCalls: ParsedLiveToolCall[] = [];
+  const rawCalls = msg.toolCall?.functionCalls;
+  if (Array.isArray(rawCalls)) {
+    for (const rawCall of rawCalls) {
+      if (!rawCall || typeof rawCall !== 'object') continue;
+      const callObj = rawCall as {
+        id?: unknown;
+        name?: unknown;
+        args?: unknown;
+      };
+      if (typeof callObj.name === 'string' && callObj.name.trim()) {
+        toolCalls.push({
+          id:
+            typeof callObj.id === 'string' && callObj.id.trim()
+              ? callObj.id
+              : `call-${toolCalls.length + 1}`,
+          name: callObj.name.trim(),
+          args:
+            callObj.args && typeof callObj.args === 'object'
+              ? (callObj.args as Record<string, unknown>)
+              : {},
+        });
+      }
+    }
+  }
+
   const closeEvent = msg.type === 'close';
   const nonAudioEvents: string[] = [];
   if (workerStatus) nonAudioEvents.push(`workerStatus(${workerStatus})`);
   if (msg.setupComplete) nonAudioEvents.push('setupComplete');
+  if (toolCalls.length > 0) {
+    nonAudioEvents.push(
+      `toolCall(${toolCalls.map((c) => c.name).join(',')})`
+    );
+  }
   if (msg.serverContent?.turnComplete) nonAudioEvents.push('serverContent.turnComplete');
   if (msg.serverContent?.generationComplete) nonAudioEvents.push('serverContent.generationComplete');
   if (msg.serverContent?.interrupted) nonAudioEvents.push('serverContent.interrupted');
@@ -399,6 +458,7 @@ export function parseLiveServerMessage(
     transcriptText: textParts.length > 0 ? textParts.join(' ') : null,
     inputTranscript,
     outputTranscript,
+    toolCalls,
     interrupted: Boolean(msg.serverContent?.interrupted),
     turnComplete: Boolean(msg.serverContent?.turnComplete),
     setupComplete: Boolean(msg.setupComplete),
@@ -479,6 +539,7 @@ export interface GeminiLiveSessionCallbacks {
   onMuteChange?: (muted: boolean) => void;
   onMicLevel?: (label: string, rms: number, active: boolean) => void;
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
+  onToolCall?: (call: ParsedLiveToolCall) => Promise<Record<string, unknown>>;
   onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
   onError?: (message: string) => void;
   onClose?: () => void;
@@ -832,6 +893,10 @@ export class GeminiLiveAudioClient {
       this.callbacks.onError?.(parsed.errorMessage);
     }
 
+    if (parsed.toolCalls.length > 0 && this.callbacks.onToolCall) {
+      void this.handleToolCalls(parsed.toolCalls);
+    }
+
     if (parsed.inputTranscript) {
       this.callbacks.onTranscript?.(parsed.inputTranscript, 'operator');
       const command = detectVoiceMuteCommand(parsed.inputTranscript);
@@ -876,6 +941,50 @@ export class GeminiLiveAudioClient {
         this.nextPlayTime = 0;
         this.setState('listening');
       }
+    }
+  }
+
+  private async handleToolCalls(calls: ParsedLiveToolCall[]) {
+    if (!this.callbacks.onToolCall || this.stopped) return;
+    const responses: LiveToolResponseItem[] = [];
+
+    for (const call of calls) {
+      if (this.stopped) return;
+      try {
+        const response = await this.callbacks.onToolCall(call);
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response,
+        });
+      } catch (err) {
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Agent execution failed.',
+          },
+        });
+      }
+    }
+
+    if (
+      this.stopped ||
+      !this.ws ||
+      this.ws.readyState !== WebSocket.OPEN ||
+      responses.length === 0
+    ) {
+      return;
+    }
+
+    try {
+      this.ws.send(JSON.stringify(buildToolResponseMessage(responses)));
+      console.info(
+        `[MIKI Live] Sent toolResponse for: ${responses.map((r) => r.name).join(', ')}`
+      );
+    } catch {
+      // Ignore send errors during teardown
     }
   }
 

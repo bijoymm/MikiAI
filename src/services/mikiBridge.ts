@@ -7,6 +7,12 @@
  */
 
 import type { SystemTelemetry } from '../types/miki';
+import {
+  type AgentToolCallArgs,
+  buildAgentCommandMessage,
+  type ParsedAgentResultMessage,
+  parseAgentResultMessage,
+} from './agentDispatcher';
 
 export type PcDeviceId = 'home' | 'office';
 
@@ -272,15 +278,24 @@ export function parseTelemetryPayload(
   return { pcOnline, telemetry };
 }
 
+export interface BridgeAgentHandle {
+  sendAgentCommand: (
+    args: AgentToolCallArgs,
+    timeoutMs?: number
+  ) => Promise<ParsedAgentResultMessage>;
+}
+
 export interface TelemetrySubscriptionCallbacks {
   onUpdate: (next: SystemTelemetry, pcOnline: boolean) => void;
   onStatusChange?: (pcOnline: boolean) => void;
+  onBridgeReady?: (handle: BridgeAgentHandle | null) => void;
 }
 
 /**
  * Connects to the selected PC's WebSocket telemetry bridge and automatically
  * attempts to reconnect every 5 seconds when disconnected or unreachable.
- * If endpointUrl is empty or invalid, stays gracefully offline with no socket errors.
+ * Also supports sending `{ type: "agent_command" }` requests and awaiting
+ * `{ type: "agent_result" }` replies on the same open socket.
  */
 export function subscribeSystemTelemetry(
   initial: SystemTelemetry,
@@ -290,6 +305,7 @@ export function subscribeSystemTelemetry(
 ): () => void {
   const validUrl = normalizeWsUrl(endpointUrl);
   if (!validUrl) {
+    callbacks.onBridgeReady?.(null);
     callbacks.onStatusChange?.(false);
     return () => {
       // Nothing to tear down when endpoint is not configured
@@ -301,6 +317,49 @@ export function subscribeSystemTelemetry(
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let lastReportedOnline: boolean | null = null;
+  let cmdSeq = 0;
+
+  const pendingCommands = new Map<
+    string,
+    {
+      resolve: (res: ParsedAgentResultMessage) => void;
+      reject: (err: Error) => void;
+      timer: number;
+    }
+  >();
+
+  const rejectAllPending = (reason: string) => {
+    for (const [, entry] of pendingCommands) {
+      window.clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pendingCommands.clear();
+  };
+
+  const agentHandle: BridgeAgentHandle = {
+    sendAgentCommand: (args: AgentToolCallArgs, timeoutMs: number = 15000) =>
+      new Promise<ParsedAgentResultMessage>((resolve, reject) => {
+        if (disposed || !socket || socket.readyState !== WebSocket.OPEN) {
+          reject(new Error('PC WebSocket bridge is not connected.'));
+          return;
+        }
+        cmdSeq += 1;
+        const id = `miki-cmd-${Date.now()}-${cmdSeq}`;
+        const wireMsg = buildAgentCommandMessage(id, args);
+        const timer = window.setTimeout(() => {
+          pendingCommands.delete(id);
+          reject(new Error(`PC bridge timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }, timeoutMs);
+        pendingCommands.set(id, { resolve, reject, timer });
+        try {
+          socket.send(JSON.stringify(wireMsg));
+        } catch (err) {
+          window.clearTimeout(timer);
+          pendingCommands.delete(id);
+          reject(err instanceof Error ? err : new Error('Failed to send command to PC bridge.'));
+        }
+      }),
+  };
 
   const emitStatus = (online: boolean) => {
     if (lastReportedOnline === online) return;
@@ -341,11 +400,22 @@ export function subscribeSystemTelemetry(
 
     ws.onopen = () => {
       if (disposed || socket !== ws) return;
+      callbacks.onBridgeReady?.(agentHandle);
       emitStatus(true);
     };
 
     ws.onmessage = (event: MessageEvent) => {
       if (disposed || socket !== ws) return;
+      const agentResult = parseAgentResultMessage(event.data);
+      if (agentResult) {
+        const pending = pendingCommands.get(agentResult.id);
+        if (pending) {
+          window.clearTimeout(pending.timer);
+          pendingCommands.delete(agentResult.id);
+          pending.resolve(agentResult);
+        }
+        return;
+      }
       const parsed = parseTelemetryPayload(event.data, latest);
       if (!parsed) return;
       latest = parsed.telemetry;
@@ -366,6 +436,8 @@ export function subscribeSystemTelemetry(
       if (socket === ws) {
         socket = null;
       }
+      rejectAllPending('PC WebSocket bridge disconnected.');
+      callbacks.onBridgeReady?.(null);
       if (disposed) return;
       emitStatus(false);
       scheduleReconnect();
@@ -377,6 +449,8 @@ export function subscribeSystemTelemetry(
   return () => {
     disposed = true;
     clearReconnect();
+    rejectAllPending('PC WebSocket bridge disposed.');
+    callbacks.onBridgeReady?.(null);
     if (socket) {
       const active = socket;
       socket = null;

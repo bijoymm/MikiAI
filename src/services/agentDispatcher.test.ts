@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAgentCommandMessage,
+  dispatchAgentCommand,
+  normalizeAgentId,
+  parseAgentResultMessage,
+  parseAgentToolCallArgs,
+} from './agentDispatcher';
+import type { MemoryEntry, TaskItem } from '../types/miki';
+
+function makeDeps(overrides: Partial<Parameters<typeof dispatchAgentCommand>[1]> = {}) {
+  const tasks: TaskItem[] = [
+    {
+      id: 't1',
+      title: 'Review API logs',
+      category: 'Operations',
+      priority: 'high',
+      completed: false,
+      dueTime: 'Today',
+      assignedAgent: 'Task Agent',
+    },
+  ];
+  const memories: MemoryEntry[] = [
+    {
+      id: 'm1',
+      title: 'Server Port',
+      content: 'Local Python bridge listens on port 8765.',
+      category: 'System',
+      updatedAt: 'Today',
+      relevance: 99,
+    },
+  ];
+
+  return {
+    tasks,
+    memories,
+    deps: {
+      localPcOnline: false,
+      pcLabel: 'Home PC',
+      getTasks: () => tasks,
+      addTask: (title: string) => {
+        const created: TaskItem = {
+          id: `t-${tasks.length + 1}`,
+          title,
+          category: 'Voice',
+          priority: 'medium',
+          completed: false,
+          dueTime: 'Today',
+          assignedAgent: 'Task Agent',
+        };
+        tasks.unshift(created);
+        return created;
+      },
+      completeTask: (query: string) => {
+        const match = tasks.find(
+          (t) => !t.completed && t.title.toLowerCase().includes(query.toLowerCase())
+        );
+        if (!match) return null;
+        match.completed = true;
+        return match;
+      },
+      getMemories: () => memories,
+      addMemory: (content: string) => {
+        const entry: MemoryEntry = {
+          id: `m-${memories.length + 1}`,
+          title: 'Voice Note',
+          content,
+          category: 'Preference',
+          updatedAt: 'Just now',
+          relevance: 98,
+        };
+        memories.unshift(entry);
+        return entry;
+      },
+      callCloudFallback: async (prompt: string) => ({
+        reply: `Cloud answer for: ${prompt.slice(0, 20)}`,
+        providerUsed: 'gemma-4-26b',
+      }),
+      ...overrides,
+    },
+  };
+}
+
+test('normalizes agent names and builds/parses wire messages cleanly', () => {
+  assert.equal(normalizeAgentId('Coding Agent'), 'coding');
+  assert.equal(normalizeAgentId('research'), 'research');
+  assert.equal(normalizeAgentId('web'), 'browser');
+  assert.equal(normalizeAgentId('tasks'), 'task');
+  assert.equal(normalizeAgentId('note'), 'memory');
+  assert.equal(normalizeAgentId('pc'), 'system');
+  assert.equal(normalizeAgentId('unknown'), null);
+
+  const args = parseAgentToolCallArgs({
+    agent: 'Browser Agent',
+    action: 'open',
+    prompt: 'Open YouTube',
+    url: 'https://youtube.com',
+  });
+  assert.deepEqual(args, {
+    agent: 'browser',
+    action: 'open',
+    prompt: 'Open YouTube',
+    url: 'https://youtube.com',
+  });
+
+  const wire = buildAgentCommandMessage('cmd-1', args!);
+  assert.equal(wire.type, 'agent_command');
+  assert.equal(wire.id, 'cmd-1');
+
+  const parsed = parseAgentResultMessage(
+    JSON.stringify({
+      type: 'agent_result',
+      id: 'cmd-1',
+      ok: true,
+      agent: 'browser',
+      modelUsed: 'Home PC Python Bridge',
+      output: 'Opened YouTube.',
+    })
+  );
+  assert.deepEqual(parsed, {
+    id: 'cmd-1',
+    ok: true,
+    agent: 'browser',
+    modelUsed: 'Home PC Python Bridge',
+    output: 'Opened YouTube.',
+  });
+  assert.equal(parseAgentResultMessage({ type: 'telemetry' }), null);
+});
+
+test('dispatches task and memory agents offline from PC', async () => {
+  const { tasks, memories, deps } = makeDeps();
+
+  const addTaskRes = await dispatchAgentCommand(
+    { agent: 'task', action: 'add', prompt: 'Client meeting at 10am' },
+    deps
+  );
+  assert.equal(addTaskRes.ok, true);
+  assert.equal(tasks.length, 2);
+
+  const doneRes = await dispatchAgentCommand(
+    { agent: 'task', action: 'complete', prompt: 'API logs' },
+    deps
+  );
+  assert.equal(doneRes.ok, true);
+  assert.equal(tasks.find((t) => t.id === 't1')?.completed, true);
+
+  const saveMemRes = await dispatchAgentCommand(
+    { agent: 'memory', action: 'save', prompt: 'Favorite editor is VS Code' },
+    deps
+  );
+  assert.equal(saveMemRes.ok, true);
+  assert.equal(memories.length, 2);
+
+  const recallRes = await dispatchAgentCommand(
+    { agent: 'memory', action: 'recall', prompt: 'python bridge port' },
+    deps
+  );
+  assert.equal(recallRes.ok, true);
+  assert.ok(recallRes.summary.includes('8765'));
+});
+
+test('routes coding to Ollama 14B via PC bridge when online and falls back to cloud when offline', async () => {
+  const online = makeDeps({
+    localPcOnline: true,
+    sendPcCommand: async (args) => ({
+      id: 'cmd-99',
+      ok: true,
+      agent: args.agent,
+      modelUsed: 'Ollama 14B (Local)',
+      output: 'Bug is on line 42.',
+    }),
+  });
+  const pcRes = await dispatchAgentCommand(
+    { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
+    online.deps
+  );
+  assert.equal(pcRes.ok, true);
+  assert.equal(pcRes.modelUsed, 'Ollama 14B (Local)');
+  assert.equal(pcRes.summary, 'Bug is on line 42.');
+
+  const offline = makeDeps({ localPcOnline: false });
+  const cloudRes = await dispatchAgentCommand(
+    { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
+    offline.deps
+  );
+  assert.equal(cloudRes.ok, true);
+  assert.ok(cloudRes.modelUsed.includes('gemma-4-26b'));
+});
+
+test('returns clear message for system/browser when PC offline and executes when online', async () => {
+  const offline = makeDeps({ localPcOnline: false });
+  const sysOff = await dispatchAgentCommand(
+    { agent: 'system', action: 'open_app', prompt: 'vscode' },
+    offline.deps
+  );
+  assert.equal(sysOff.ok, false);
+  assert.ok(sysOff.summary.includes('disconnected'));
+
+  const online = makeDeps({
+    localPcOnline: true,
+    sendPcCommand: async () => ({
+      id: 'cmd-2',
+      ok: true,
+      agent: 'system',
+      modelUsed: 'Home PC Python Bridge',
+      output: 'Launched VS Code.',
+    }),
+  });
+  const sysOn = await dispatchAgentCommand(
+    { agent: 'system', action: 'open_app', prompt: 'vscode' },
+    online.deps
+  );
+  assert.equal(sysOn.ok, true);
+  assert.equal(sysOn.summary, 'Launched VS Code.');
+
+  const research = await dispatchAgentCommand(
+    { agent: 'research', action: 'search', prompt: 'Latest React 19 features' },
+    offline.deps
+  );
+  assert.equal(research.ok, true);
+  assert.equal(research.modelUsed, 'gemma-4-26b');
+});

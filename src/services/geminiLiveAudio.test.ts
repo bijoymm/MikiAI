@@ -10,6 +10,7 @@ import {
   buildClientTextTurnMessage,
   buildGeminiLiveWsUrl,
   buildRealtimeAudioChunkMessage,
+  buildToolResponseMessage,
   bytesToBase64,
   computeRms,
   detectVoiceMuteCommand,
@@ -198,4 +199,37 @@ test('formats live mic RMS label, builds clientContent text turn, and extracts n
   const pcm16 = float32ToInt16Pcm(down);
   const hasNonZero = pcm16.some((sample) => sample !== 0);
   assert.equal(hasNonZero, true);
+});
+
+test('parses toolCall functionCalls and builds valid toolResponse payload', () => {
+  const msg = parseLiveServerMessage({
+    toolCall: {
+      functionCalls: [
+        {
+          id: 'fc-1',
+          name: 'run_agent',
+          args: { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
+        },
+      ],
+    },
+  });
+  assert.ok(msg);
+  assert.equal(msg.toolCalls.length, 1);
+  assert.deepEqual(msg.toolCalls[0], {
+    id: 'fc-1',
+    name: 'run_agent',
+    args: { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
+  });
+  assert.ok(msg.nonAudioEvents.includes('toolCall(run_agent)'));
+
+  const responsePayload = buildToolResponseMessage([
+    { id: 'fc-1', name: 'run_agent', response: { ok: true, summary: 'Fixed!' } },
+  ]);
+  assert.deepEqual(responsePayload, {
+    toolResponse: {
+      functionResponses: [
+        { id: 'fc-1', name: 'run_agent', response: { ok: true, summary: 'Fixed!' } },
+      ],
+    },
+  });
 });
