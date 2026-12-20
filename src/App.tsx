@@ -43,7 +43,14 @@ import {
   INITIAL_WORKFLOWS,
 } from './data/seedData';
 import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
-import { routeGeneralCommand, routeVoiceCommand } from './services/aiRouter';
+import { routeGeneralCommand } from './services/aiRouter';
+import {
+  cancelSpeech,
+  isSpeechRecognitionSupported,
+  speakText,
+  startVoiceRecognition,
+  type VoiceRecognitionHandle,
+} from './services/speechService';
 import {
   DEFAULT_BRIDGE_URLS,
   getEffectiveBridgeUrl,
@@ -94,6 +101,8 @@ export default function App() {
   const [focusMode, setFocusMode] = useState(false);
   const [lastTranscript, setLastTranscript] = useState('');
   const voiceTimersRef = useRef<number[]>([]);
+  const recognitionRef = useRef<VoiceRecognitionHandle | null>(null);
+  const voiceSessionIdRef = useRef(0);
 
   // Global search
   const [searchQuery, setSearchQuery] = useState('');
@@ -233,22 +242,36 @@ export default function App() {
     );
   }, [session, activePc, activeBridgeUrl, bridgeReconnectNonce, pushLog]);
 
-  // Cleanup voice simulation timers on unmount
-  useEffect(() => {
-    return () => {
-      voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
-    };
-  }, []);
-
   const clearVoiceTimers = useCallback(() => {
     voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
     voiceTimersRef.current = [];
   }, []);
 
-  const handleLogout = useCallback(async () => {
+  const stopVoiceSession = useCallback(() => {
+    voiceSessionIdRef.current += 1;
     clearVoiceTimers();
+    if (recognitionRef.current) {
+      recognitionRef.current.abort();
+      recognitionRef.current = null;
+    }
+    cancelSpeech();
     setVoiceState('idle');
     setLastTranscript('');
+  }, [clearVoiceTimers]);
+
+  // Cleanup active speech & recognition on unmount
+  useEffect(() => {
+    return () => {
+      voiceSessionIdRef.current += 1;
+      voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
+      cancelSpeech();
+    };
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    stopVoiceSession();
     if (supabase) {
       try {
         await supabase.auth.signOut();
@@ -257,7 +280,7 @@ export default function App() {
       }
     }
     setSession(null);
-  }, [clearVoiceTimers]);
+  }, [stopVoiceSession]);
 
   const primaryProvider = useMemo(
     () => providers.find((p) => p.isPrimary) ?? providers[0],
@@ -295,71 +318,156 @@ export default function App() {
     [searchQuery, agents, tasks, memories, logs, docs, messages]
   );
 
-  // Interactive Voice Session lifecycle: idle -> listening -> thinking -> speaking -> idle
+  const speakReply = useCallback(
+    (text: string, label: string, sessionId: number) => {
+      if (sessionId !== voiceSessionIdRef.current) return;
+      setVoiceState('speaking');
+      setLastTranscript(`${text} (${label})`);
+      speakText(text, {
+        onError: (msg) => {
+          pushLog('WARN', 'Voice Core', msg);
+        },
+        onEnd: () => {
+          if (sessionId === voiceSessionIdRef.current) {
+            setVoiceState('idle');
+            setLastTranscript('');
+          }
+        },
+      });
+    },
+    [pushLog]
+  );
+
+  const processVoiceCommand = useCallback(
+    (commandText: string, sessionId: number) => {
+      if (sessionId !== voiceSessionIdRef.current) return;
+      setVoiceState('thinking');
+      setLastTranscript(`"${commandText}"`);
+      pushLog('INFO', 'Voice Core', `Heard: "${commandText}"`);
+
+      void routeGeneralCommand(
+        commandText,
+        { activeAgents: activeAgentsCount, openTasks: openTaskCount },
+        { localPcOnline }
+      )
+        .then((routed) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          if (!routed.localPcOnline && localPcOnline) {
+            setLocalPcOnline(false);
+            setProviders((list) =>
+              list.map((p) =>
+                p.id === 'ollama-14b' ? { ...p, status: 'offline' } : p
+              )
+            );
+          }
+          setSessionTurns((n) => n + 1);
+          const stamp = formatLogTime(new Date());
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `msg-op-${Date.now()}`,
+              sender: 'operator',
+              text: commandText,
+              timestamp: stamp,
+              mode: 'voice',
+            },
+            {
+              id: `msg-miki-${Date.now() + 1}`,
+              sender: 'miki',
+              text: routed.reply,
+              timestamp: stamp,
+              mode: 'voice',
+              modelUsed: routed.providerUsed,
+            },
+          ]);
+          pushLog(
+            routed.usedFallback ? 'WARN' : 'OK',
+            'Voice Core',
+            `${routed.reply} (${routed.providerUsed})`
+          );
+          speakReply(routed.reply, routed.providerUsed, sessionId);
+        })
+        .catch(() => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          const fallbackMsg = 'I encountered an issue reaching the AI service. Please try again.';
+          pushLog('WARN', 'Voice Core', fallbackMsg);
+          speakReply(fallbackMsg, 'Voice Core', sessionId);
+        });
+    },
+    [activeAgentsCount, localPcOnline, openTaskCount, pushLog, speakReply]
+  );
+
+  // Interactive real Voice Session: mic STT -> aiRouter -> real TTS output
   const handleToggleVoice = useCallback(() => {
-    clearVoiceTimers();
     if (voiceState !== 'idle') {
-      setVoiceState('idle');
-      setLastTranscript('');
-      pushLog('INFO', 'Voice Core', 'Voice session paused by Operator.');
+      stopVoiceSession();
+      pushLog('INFO', 'Voice Core', 'Voice session stopped by Operator.');
       return;
     }
 
+    stopVoiceSession();
+    const sessionId = voiceSessionIdRef.current;
     setVoiceState('listening');
-    setLastTranscript('Listening for command...');
-    pushLog('INFO', 'Voice Core', 'Microphone stream active via local wake-word bridge.');
+    setLastTranscript('Listening to microphone...');
 
-    const t1 = window.setTimeout(() => {
-      setVoiceState('thinking');
-      setLastTranscript('"Give me a quick system and mission summary."');
-    }, 1800);
+    if (!isSpeechRecognitionSupported()) {
+      pushLog(
+        'WARN',
+        'Voice Core',
+        'Browser speech recognition unavailable — delivering spoken system briefing.'
+      );
+      processVoiceCommand('Give me a quick system and mission summary.', sessionId);
+      return;
+    }
 
-    const t2 = window.setTimeout(() => {
-      void routeVoiceCommand(
-        'summary',
-        { activeAgents: activeAgentsCount, openTasks: openTaskCount },
-        { localPcOnline }
-      ).then((routed) => {
-        setVoiceState('speaking');
-        setLastTranscript(`${routed.reply} (${routed.providerUsed})`);
-        setSessionTurns((n) => n + 1);
-        const stamp = formatLogTime(new Date());
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `msg-op-${Date.now()}`,
-            sender: 'operator',
-            text: 'Give me a quick system and mission summary.',
-            timestamp: stamp,
-            mode: 'voice',
-          },
-          {
-            id: `msg-miki-${Date.now() + 1}`,
-            sender: 'miki',
-            text: routed.reply,
-            timestamp: stamp,
-            mode: 'voice',
-            modelUsed: routed.providerUsed,
-          },
-        ]);
-        pushLog('OK', 'Voice Core', `Spoken briefing delivered via ${routed.providerUsed}.`);
-      });
-    }, 3400);
+    pushLog('INFO', 'Voice Core', 'Microphone listening via Web Speech Recognition.');
+    let gotFinal = false;
+    let hadError = false;
 
-    const t3 = window.setTimeout(() => {
-      setVoiceState('idle');
-      setLastTranscript('');
-    }, 7600);
+    const handle = startVoiceRecognition({
+      onInterim: (interim) => {
+        if (sessionId !== voiceSessionIdRef.current) return;
+        setLastTranscript(`"${interim}"`);
+      },
+      onFinal: (transcript) => {
+        if (sessionId !== voiceSessionIdRef.current) return;
+        gotFinal = true;
+        recognitionRef.current?.stop();
+        recognitionRef.current = null;
+        processVoiceCommand(transcript, sessionId);
+      },
+      onError: (message, code) => {
+        if (sessionId !== voiceSessionIdRef.current) return;
+        recognitionRef.current = null;
+        if (code === 'aborted') {
+          setVoiceState('idle');
+          setLastTranscript('');
+          return;
+        }
+        hadError = true;
+        pushLog('WARN', 'Voice Core', message);
+        setLastTranscript(message);
+        const timer = window.setTimeout(() => {
+          if (sessionId === voiceSessionIdRef.current) {
+            setVoiceState('idle');
+            setLastTranscript('');
+          }
+        }, 2800);
+        voiceTimersRef.current = [timer];
+      },
+      onEnd: () => {
+        if (sessionId !== voiceSessionIdRef.current) return;
+        recognitionRef.current = null;
+        if (!gotFinal && !hadError) {
+          setVoiceState((cur) => (cur === 'listening' ? 'idle' : cur));
+        }
+      },
+    });
 
-    voiceTimersRef.current = [t1, t2, t3];
-  }, [
-    activeAgentsCount,
-    clearVoiceTimers,
-    localPcOnline,
-    openTaskCount,
-    pushLog,
-    voiceState,
-  ]);
+    if (handle) {
+      recognitionRef.current = handle;
+    }
+  }, [processVoiceCommand, pushLog, stopVoiceSession, voiceState]);
 
   const handleToggleAgent = (id: string) => {
     setAgents((prev) =>
@@ -451,11 +559,10 @@ export default function App() {
     } else if (cmd.id === 'open-folder') {
       pushLog('INFO', 'Local Bridge', 'Queued workspace launch request on ws://localhost:8765/control.');
     } else {
-      pushLog(
-        'OK',
-        'Daily Summary',
-        `${activeAgentsCount} agents running, ${openTaskCount} open tasks, health at ${systemHealth}%.`
-      );
+      const summaryText = `Daily summary: ${activeAgentsCount} agents running, ${openTaskCount} open tasks, and system health at ${systemHealth} percent.`;
+      pushLog('OK', 'Daily Summary', summaryText);
+      stopVoiceSession();
+      speakReply(summaryText, 'Daily Summary', voiceSessionIdRef.current);
     }
     window.setTimeout(() => {
       setLastCommandId((cur) => (cur === cmd.id ? null : cur));
@@ -524,6 +631,8 @@ export default function App() {
         'AI Router',
         `Response served by ${routed.providerUsed}.`
       );
+      stopVoiceSession();
+      speakReply(routed.reply, routed.providerUsed, voiceSessionIdRef.current);
     });
   };
 
@@ -700,8 +809,22 @@ export default function App() {
             <AiCoreView
               voiceState={voiceState}
               onSetVoiceState={(next) => {
-                clearVoiceTimers();
-                setVoiceState(next);
+                if (next === 'speaking') {
+                  stopVoiceSession();
+                  speakReply(
+                    `MIKI voice output online. ${activeAgentsCount} agents active and ${openTaskCount} open tasks.`,
+                    primaryProvider.name,
+                    voiceSessionIdRef.current
+                  );
+                } else {
+                  clearVoiceTimers();
+                  if (recognitionRef.current) {
+                    recognitionRef.current.abort();
+                    recognitionRef.current = null;
+                  }
+                  cancelSpeech();
+                  setVoiceState(next);
+                }
               }}
               providers={providers}
               onSelectPrimary={handleSelectPrimaryProvider}
