@@ -70,9 +70,45 @@ export interface AgentDispatchResult {
 
 export const PC_COMMAND_TIMEOUT_MS = {
   coding: 30000,
-  browser: 15000,
-  system: 12000,
+  browser: 60000,
+  system: 15000,
 } as const;
+
+const KNOWN_SITE_PATTERNS: Array<{ re: RegExp; url: string; label: string }> = [
+  { re: /(amar\s*desh|amardesh|আমার\s*দেশ)/i, url: 'https://www.dailyamardesh.com/', label: 'আমার দেশ (Amar Desh)' },
+  { re: /(prothom\s*alo|প্রথম\s*আলো)/i, url: 'https://www.prothomalo.com/', label: 'প্রথম আলো (Prothom Alo)' },
+  { re: /(daily\s*star|dailystar|ডেইলি\s*স্টার)/i, url: 'https://www.thedailystar.net/', label: 'The Daily Star' },
+  { re: /(kaler\s*kantho|কালের\s*কণ্ঠ)/i, url: 'https://www.kalerkantho.com/', label: 'কালের কণ্ঠ' },
+  { re: /(jugantor|যুগান্তর)/i, url: 'https://www.jugantor.com/', label: 'যুগান্তর' },
+  { re: /(bdnews24|bdnews|বিডিনিউজ)/i, url: 'https://bdnews24.com/', label: 'BDNews24' },
+  { re: /(samakal|সমকাল)/i, url: 'https://samakal.com/', label: 'সমকাল' },
+  { re: /(ittefaq|ইত্তেফাক)/i, url: 'https://www.ittefaq.com.bd/', label: 'ইত্তেফাক' },
+  { re: /(bbc\s*bangla|বিবিসি\s*বাংলা)/i, url: 'https://www.bbc.com/bengali', label: 'BBC Bangla' },
+  { re: /(al\s*jazeera|আল\s*জাজিরা)/i, url: 'https://www.aljazeera.com/', label: 'Al Jazeera' },
+  { re: /(the\s*guardian|গার্ডিয়ান)/i, url: 'https://www.theguardian.com/international', label: 'The Guardian' },
+  { re: /(reuters|রয়টার্স)/i, url: 'https://www.reuters.com/', label: 'Reuters' },
+  { re: /(nayadiganta|নয়া\s*দিগন্ত|নয়া\s*দিগন্ত)/i, url: 'https://www.dailynayadiganta.com/', label: 'নয়া দিগন্ত' },
+  { re: /(inqilab|ইনকিলাব)/i, url: 'https://dailyinqilab.com/', label: 'ইনকিলাব' },
+  { re: /(manabzamin|মানবজমিন)/i, url: 'https://mzamin.com/', label: 'মানবজমিন' },
+  { re: /(bangla\s*tribune|বাংলা\s*ট্রিবিউন)/i, url: 'https://www.banglatribune.com/', label: 'বাংলা ট্রিবিউন' },
+  { re: /(dhaka\s*post|ঢাকা\s*পোস্ট)/i, url: 'https://www.dhakapost.com/', label: 'ঢাকা পোস্ট' },
+];
+
+export function resolveKnownSiteUrl(prompt: string, explicitUrl?: string): { url: string; label: string } | null {
+  if (explicitUrl && /^https?:\/\//i.test(explicitUrl.trim())) {
+    return { url: explicitUrl.trim(), label: explicitUrl.trim() };
+  }
+  const urlInPrompt = prompt.match(/https?:\/\/[^\s"'<>]+/i);
+  if (urlInPrompt) {
+    return { url: urlInPrompt[0], label: urlInPrompt[0] };
+  }
+  for (const entry of KNOWN_SITE_PATTERNS) {
+    if (entry.re.test(prompt)) {
+      return { url: entry.url, label: entry.label };
+    }
+  }
+  return null;
+}
 
 export function normalizeAgentId(raw: unknown): MikiAgentId | null {
   if (typeof raw !== 'string') return null;
@@ -416,10 +452,53 @@ export async function dispatchAgentCommand(
     };
   }
 
-  // 3. RESEARCH AGENT (Live Google Search -> Live RSS Headlines + Gemini Synthesis fallback — ZERO 429 & NO PC NEEDED!)
+  // 3. RESEARCH AGENT (Specific site via PC Browser -> Live Google Search -> Live RSS + Gemini Synthesis fallback)
   if (args.agent === 'research') {
     const todayIso = new Date().toISOString().slice(0, 10);
     const liveTrendsFetcher = deps.fetchLiveTrends ?? fetchLiveNewsAndTrends;
+    const targetSite = resolveKnownSiteUrl(args.prompt, args.url);
+
+    // If user asked for a specific newspaper/website (e.g. "আমার দেশ") and PC bridge is online,
+    // actually OPEN & READ that site via PC Browser Agent instead of dumping unrelated international feeds!
+    if (targetSite && deps.localPcOnline && deps.sendPcCommand) {
+      try {
+        deps.onAgentActivity?.('browser', `Opening ${targetSite.label} on ${deps.pcLabel}...`);
+        const pcRes = await deps.sendPcCommand(
+          {
+            agent: 'browser',
+            action: 'read',
+            prompt: args.prompt,
+            url: targetSite.url,
+          },
+          PC_COMMAND_TIMEOUT_MS.browser
+        );
+        if (pcRes.ok && pcRes.output.trim()) {
+          let finalSummary = pcRes.output.trim();
+          let usedModel = pcRes.modelUsed || `${deps.pcLabel} Browser Reader`;
+          try {
+            const synth = await deps.callCloudFallback(
+              `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the LIVE page text just read directly from ${targetSite.label} (${targetSite.url}) by the user's PC browser below. Present the top fresh headlines in clear, natural Bengali (calling the user "বস" occasionally). Do NOT invent unrelated foreign news.\n\nUser request: ${args.prompt}\n\nLive Page Text from ${targetSite.url}:\n${finalSummary.slice(0, 3500)}`,
+              { useSearch: false, useUrlContext: false }
+            );
+            if (synth.reply?.trim()) {
+              finalSummary = synth.reply.trim();
+              usedModel = `${usedModel} + ${synth.providerUsed}`;
+            }
+          } catch {
+            // Keep raw live headlines scraped from the browser if synthesis fails
+          }
+          return {
+            ok: true,
+            agent: 'browser',
+            modelUsed: usedModel,
+            summary: finalSummary,
+          };
+        }
+      } catch {
+        // Fall through to cloud/RSS fallback if browser scrape failed
+      }
+    }
+
     let cloudError = '';
     try {
       const cloud = await deps.callCloudFallback(
@@ -626,11 +705,15 @@ export async function dispatchAgentCommand(
   }
 
   try {
+    const resolvedSite =
+      args.agent === 'browser' ? resolveKnownSiteUrl(args.prompt, args.url) : null;
+    const outboundArgs: AgentToolCallArgs =
+      resolvedSite && !args.url ? { ...args, url: resolvedSite.url } : args;
     const timeoutMs =
       args.agent === 'browser'
         ? PC_COMMAND_TIMEOUT_MS.browser
         : PC_COMMAND_TIMEOUT_MS.system;
-    const res = await deps.sendPcCommand(args, timeoutMs);
+    const res = await deps.sendPcCommand(outboundArgs, timeoutMs);
     const model = res.modelUsed || `${deps.pcLabel} Python Bridge`;
     deps.onAgentActivity?.(
       args.agent,

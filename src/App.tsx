@@ -14,6 +14,7 @@ import { MobileBottomNav, MobileCommandCenter } from './components/MobileCommand
 import { Sidebar } from './components/Sidebar';
 import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
+import { VoiceLockModal } from './components/VoiceLockModal';
 import { AgentsView, AiCoreView } from './components/views/CoreAndAgentsViews';
 import {
   KnowledgeBaseView,
@@ -50,12 +51,23 @@ import {
   parseAgentToolCallArgs,
 } from './services/agentDispatcher';
 import {
+  bytesToBase64,
+  float32ToInt16Pcm,
   GeminiLiveAudioClient,
   loadVoiceGender,
   type MikiVoiceGender,
   saveVoiceGender,
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
+import {
+  loadVoiceLockState,
+  saveVoiceLockState,
+  scoreVoiceMatch,
+  VOICE_LOCK_HOLD_MS,
+  VOICE_LOCK_MIN_RMS,
+  type VoiceBridgeResult,
+  type VoiceLockState,
+} from './services/voiceLock';
 import {
   clearLiveTrendsCache,
   fetchLiveNewsAndTrends,
@@ -176,6 +188,15 @@ export default function App() {
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [latestPreviewItem, setLatestPreviewItem] = useState<PreviewItem | null>(null);
   const [previewHistory, setPreviewHistory] = useState<PreviewItem[]>([]);
+  const [voiceLock, setVoiceLock] = useState<VoiceLockState>(() => loadVoiceLockState());
+  const [voiceLockModalOpen, setVoiceLockModalOpen] = useState(false);
+  const [neuralVoiceStatus, setNeuralVoiceStatus] = useState<VoiceBridgeResult | null>(null);
+  const voiceLockRef = useRef(voiceLock);
+  const neuralVoiceStatusRef = useRef<VoiceBridgeResult | null>(null);
+  const voiceVerifiedHoldUntilRef = useRef(0);
+  const neuralVerifyBufferRef = useRef<Float32Array[]>([]);
+  const neuralVerifyInFlightRef = useRef(false);
+  const lastVoiceBlockLogMsRef = useRef(0);
   const prevPcOnlineRef = useRef<boolean | null>(null);
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
   const localPcOnlineRef = useRef(localPcOnline);
@@ -192,6 +213,15 @@ export default function App() {
     logId: string;
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    voiceLockRef.current = voiceLock;
+    saveVoiceLockState(voiceLock);
+  }, [voiceLock]);
+
+  useEffect(() => {
+    neuralVoiceStatusRef.current = neuralVoiceStatus;
+  }, [neuralVoiceStatus]);
 
   useEffect(() => {
     localPcOnlineRef.current = localPcOnline;
@@ -936,6 +966,102 @@ export default function App() {
               : result.summary,
           };
         },
+        shouldForwardMicFrame: (samples16k, rms, nowMs) => {
+          const lock = voiceLockRef.current;
+          if (!lock.enabled || !lock.profile || lock.guestMode) {
+            return true;
+          }
+
+          if (rms >= VOICE_LOCK_MIN_RMS) {
+            const match = scoreVoiceMatch(lock.profile, samples16k);
+            if (match.active && match.score >= lock.threshold) {
+              voiceVerifiedHoldUntilRef.current = nowMs + VOICE_LOCK_HOLD_MS;
+
+              // Optional Layer 3: Async neural verification on connected PC bridge (Resemblyzer)
+              const neural = neuralVoiceStatusRef.current;
+              const bridge = bridgeHandleRef.current;
+              if (
+                localPcOnlineRef.current &&
+                bridge &&
+                neural?.neuralAvailable &&
+                neural.hasProfile &&
+                !neuralVerifyInFlightRef.current
+              ) {
+                neuralVerifyBufferRef.current.push(new Float32Array(samples16k));
+                const totalSamples = neuralVerifyBufferRef.current.reduce(
+                  (acc, buf) => acc + buf.length,
+                  0
+                );
+                if (totalSamples >= 24000) {
+                  // ~1.5s of 16kHz speech collected -> verify via Resemblyzer
+                  const merged = new Float32Array(totalSamples);
+                  let offset = 0;
+                  for (const chunk of neuralVerifyBufferRef.current) {
+                    merged.set(chunk, offset);
+                    offset += chunk.length;
+                  }
+                  neuralVerifyBufferRef.current = [];
+                  neuralVerifyInFlightRef.current = true;
+                  const pcm16 = float32ToInt16Pcm(merged);
+                  const b64 = bytesToBase64(
+                    new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
+                  );
+                  void bridge
+                    .sendVoiceCommand('verify', b64, 5000)
+                    .then((res) => {
+                      if (res.ok && res.matched === false) {
+                        voiceVerifiedHoldUntilRef.current = 0;
+                        pushLog(
+                          'WARN',
+                          'MIKI',
+                          `Neural Voice Lock blocked unverified voice (${Math.round((res.score ?? 0) * 100)}%).`
+                        );
+                      }
+                    })
+                    .catch(() => {
+                      // Keep browser lock active if PC neural check times out
+                    })
+                    .finally(() => {
+                      neuralVerifyInFlightRef.current = false;
+                    });
+                }
+              }
+              return true;
+            }
+
+            if (nowMs <= voiceVerifiedHoldUntilRef.current) {
+              return true;
+            }
+
+            if (nowMs - lastVoiceBlockLogMsRef.current > 4000) {
+              lastVoiceBlockLogMsRef.current = nowMs;
+              pushLog(
+                'INFO',
+                'MIKI',
+                `Voice Lock ignored unverified voice (${Math.round(match.score * 100)}%).`
+              );
+            }
+            return false;
+          }
+
+          return nowMs <= voiceVerifiedHoldUntilRef.current;
+        },
+        onVoiceLockCommand: (command) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          if (command === 'guest_on') {
+            setVoiceLock((prev) => ({ ...prev, guestMode: true }));
+            pushLog('OK', 'MIKI', 'Guest Mode ON — accepting other voices until you lock back.');
+            setLastTranscript('Guest Mode ON (accepting all voices)');
+          } else {
+            setVoiceLock((prev) => ({
+              ...prev,
+              guestMode: false,
+              enabled: prev.profile ? true : prev.enabled,
+            }));
+            pushLog('OK', 'MIKI', 'Owner Voice Lock ON — only your voice accepted.');
+            setLastTranscript('Voice Lock ON (owner only)');
+          }
+        },
         onError: (message) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           pushLog('WARN', 'Voice Core', message);
@@ -1602,8 +1728,52 @@ export default function App() {
           voiceGender={voiceGender}
           onSelectVoiceGender={handleSelectVoiceGender}
           isMutedByVoice={isMutedByVoice}
+          voiceLockStatus={
+            voiceLock.guestMode
+              ? 'guest'
+              : voiceLock.enabled && voiceLock.profile
+                ? 'locked'
+                : 'off'
+          }
+          onOpenVoiceLock={() => setVoiceLockModalOpen(true)}
         />
       </div>
+
+      <VoiceLockModal
+        open={voiceLockModalOpen}
+        onClose={() => setVoiceLockModalOpen(false)}
+        state={voiceLock}
+        onUpdateState={setVoiceLock}
+        pcOnline={localPcOnline}
+        neuralStatus={neuralVoiceStatus}
+        onCheckNeuralStatus={() => {
+          const bridge = bridgeHandleRef.current;
+          if (!localPcOnlineRef.current || !bridge) return;
+          void bridge
+            .sendVoiceCommand('status', undefined, 5000)
+            .then((res) => setNeuralVoiceStatus(res))
+            .catch(() => {});
+        }}
+        onEnrollNeuralPc={async (audioPcm16Base64) => {
+          const bridge = bridgeHandleRef.current;
+          if (!bridge) {
+            throw new Error('PC bridge offline');
+          }
+          const res = await bridge.sendVoiceCommand('enroll', audioPcm16Base64, 20000);
+          setNeuralVoiceStatus(res);
+          return res;
+        }}
+        onClearNeuralPc={async () => {
+          const bridge = bridgeHandleRef.current;
+          if (!bridge || !localPcOnlineRef.current) return;
+          try {
+            const res = await bridge.sendVoiceCommand('clear', undefined, 5000);
+            setNeuralVoiceStatus(res);
+          } catch {
+            // Ignore clear errors if bridge offline
+          }
+        }}
+      />
 
       {/* Sticky Mobile Bottom Nav on secondary views too */}
       {activeSection !== 'command-center' ? (

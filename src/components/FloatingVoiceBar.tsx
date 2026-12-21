@@ -1,4 +1,4 @@
-import { Mic, Square } from 'lucide-react';
+import { Mic, Shield, ShieldCheck, Square, Users } from 'lucide-react';
 import {
   type MikiVoiceGender,
   VOICE_NAME_BY_GENDER,
@@ -12,6 +12,8 @@ interface FloatingVoiceBarProps {
   voiceGender: MikiVoiceGender;
   onSelectVoiceGender: (gender: MikiVoiceGender) => void;
   isMutedByVoice?: boolean;
+  voiceLockStatus?: 'off' | 'locked' | 'guest';
+  onOpenVoiceLock?: () => void;
 }
 
 export function FloatingVoiceBar({
@@ -21,6 +23,8 @@ export function FloatingVoiceBar({
   voiceGender,
   onSelectVoiceGender,
   isMutedByVoice = false,
+  voiceLockStatus = 'off',
+  onOpenVoiceLock,
 }: FloatingVoiceBarProps) {
   const isActive = voiceState !== 'idle';
 
@@ -116,6 +120,42 @@ export function FloatingVoiceBar({
             );
           })}
         </div>
+
+        {onOpenVoiceLock ? (
+          <button
+            type="button"
+            onClick={onOpenVoiceLock}
+            title={
+              voiceLockStatus === 'locked'
+                ? 'Owner Voice Lock ON (only your voice accepted)'
+                : voiceLockStatus === 'guest'
+                  ? 'Guest Mode ON (accepting other voices)'
+                  : 'Configure Owner Voice Lock'
+            }
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              voiceLockStatus === 'locked'
+                ? 'border-emerald-400/45 bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28'
+                : voiceLockStatus === 'guest'
+                  ? 'border-amber-400/45 bg-amber-500/18 text-amber-200 hover:bg-amber-500/28'
+                  : 'border-sky-400/25 bg-[#0A1324]/90 text-slate-400 hover:text-sky-200 hover:border-sky-400/45'
+            }`}
+          >
+            {voiceLockStatus === 'locked' ? (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            ) : voiceLockStatus === 'guest' ? (
+              <Users className="h-3.5 w-3.5" />
+            ) : (
+              <Shield className="h-3.5 w-3.5" />
+            )}
+            <span>
+              {voiceLockStatus === 'locked'
+                ? 'Locked'
+                : voiceLockStatus === 'guest'
+                  ? 'Guest'
+                  : 'Voice'}
+            </span>
+          </button>
+        ) : null}
       </div>
     </footer>
   );

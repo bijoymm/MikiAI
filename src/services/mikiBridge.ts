@@ -13,6 +13,10 @@ import {
   type ParsedAgentResultMessage,
   parseAgentResultMessage,
 } from './agentDispatcher';
+import {
+  parseVoiceBridgeResult,
+  type VoiceBridgeResult,
+} from './voiceLock';
 
 export type PcDeviceId = 'home' | 'office';
 
@@ -283,6 +287,11 @@ export interface BridgeAgentHandle {
     args: AgentToolCallArgs,
     timeoutMs?: number
   ) => Promise<ParsedAgentResultMessage>;
+  sendVoiceCommand: (
+    action: 'status' | 'enroll' | 'verify' | 'clear',
+    audioPcm16Base64?: string,
+    timeoutMs?: number
+  ) => Promise<VoiceBridgeResult>;
 }
 
 export interface TelemetrySubscriptionCallbacks {
@@ -329,12 +338,26 @@ export function subscribeSystemTelemetry(
     }
   >();
 
+  const pendingVoiceCommands = new Map<
+    string,
+    {
+      resolve: (res: VoiceBridgeResult) => void;
+      reject: (err: Error) => void;
+      timer: number;
+    }
+  >();
+
   const rejectAllPending = (reason: string) => {
     for (const [, entry] of pendingCommands) {
       window.clearTimeout(entry.timer);
       entry.reject(new Error(reason));
     }
     pendingCommands.clear();
+    for (const [, entry] of pendingVoiceCommands) {
+      window.clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    pendingVoiceCommands.clear();
   };
 
   const agentHandle: BridgeAgentHandle = {
@@ -358,6 +381,36 @@ export function subscribeSystemTelemetry(
           window.clearTimeout(timer);
           pendingCommands.delete(id);
           reject(err instanceof Error ? err : new Error('Failed to send command to PC bridge.'));
+        }
+      }),
+    sendVoiceCommand: (
+      action: 'status' | 'enroll' | 'verify' | 'clear',
+      audioPcm16Base64?: string,
+      timeoutMs: number = 12000
+    ) =>
+      new Promise<VoiceBridgeResult>((resolve, reject) => {
+        if (disposed || !socket || socket.readyState !== WebSocket.OPEN) {
+          reject(new Error('PC WebSocket bridge is not connected.'));
+          return;
+        }
+        cmdSeq += 1;
+        const id = `miki-voice-${Date.now()}-${cmdSeq}`;
+        const wireMsg = {
+          type: `voice_${action}`,
+          id,
+          ...(audioPcm16Base64 ? { audioPcm16Base64 } : {}),
+        };
+        const timer = window.setTimeout(() => {
+          pendingVoiceCommands.delete(id);
+          reject(new Error(`PC voice engine timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }, timeoutMs);
+        pendingVoiceCommands.set(id, { resolve, reject, timer });
+        try {
+          socket.send(JSON.stringify(wireMsg));
+        } catch (err) {
+          window.clearTimeout(timer);
+          pendingVoiceCommands.delete(id);
+          reject(err instanceof Error ? err : new Error('Failed to send voice command to PC bridge.'));
         }
       }),
   };
@@ -407,6 +460,16 @@ export function subscribeSystemTelemetry(
 
     ws.onmessage = (event: MessageEvent) => {
       if (disposed || socket !== ws) return;
+      const voiceResult = parseVoiceBridgeResult(event.data);
+      if (voiceResult) {
+        const pending = pendingVoiceCommands.get(voiceResult.id);
+        if (pending) {
+          window.clearTimeout(pending.timer);
+          pendingVoiceCommands.delete(voiceResult.id);
+          pending.resolve(voiceResult);
+        }
+        return;
+      }
       const agentResult = parseAgentResultMessage(event.data);
       if (agentResult) {
         const pending = pendingCommands.get(agentResult.id);

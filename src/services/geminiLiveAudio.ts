@@ -7,6 +7,10 @@
  */
 
 import type { VoiceState } from '../types/miki';
+import {
+  detectVoiceLockCommand,
+  type VoiceLockCommand,
+} from './voiceLock';
 
 export type MikiVoiceGender = 'female' | 'male';
 export type GeminiLiveVoiceName = 'Aoede' | 'Charon';
@@ -541,6 +545,8 @@ export interface GeminiLiveSessionCallbacks {
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
   onTurnComplete?: () => void;
   onToolCall?: (call: ParsedLiveToolCall) => Promise<Record<string, unknown>>;
+  shouldForwardMicFrame?: (samples16k: Float32Array, rms: number, nowMs: number) => boolean;
+  onVoiceLockCommand?: (command: VoiceLockCommand) => void;
   onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
   onError?: (message: string) => void;
   onClose?: () => void;
@@ -822,6 +828,14 @@ export class GeminiLiveAudioClient {
         this.peakRmsWindow = boostedRms;
       }
 
+      // Optional Owner Voice Lock gate: drop unverified speakers BEFORE sending to Gemini Live
+      if (this.callbacks.shouldForwardMicFrame) {
+        const allowFrame = this.callbacks.shouldForwardMicFrame(gained, boostedRms, now);
+        if (!allowFrame) {
+          return;
+        }
+      }
+
       const pcm16 = float32ToInt16Pcm(gained);
       const pcmBytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
       const base64 = bytesToBase64(pcmBytes);
@@ -906,6 +920,10 @@ export class GeminiLiveAudioClient {
 
     if (parsed.inputTranscript) {
       this.callbacks.onTranscript?.(parsed.inputTranscript, 'operator');
+      const lockCmd = detectVoiceLockCommand(parsed.inputTranscript);
+      if (lockCmd && this.callbacks.onVoiceLockCommand) {
+        this.callbacks.onVoiceLockCommand(lockCmd);
+      }
       const command = detectVoiceMuteCommand(parsed.inputTranscript);
       if (command === 'mute') {
         this.setMutedByVoice(true);

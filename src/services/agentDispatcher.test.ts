@@ -302,6 +302,39 @@ test('research falls back to zero-PC live RSS/social trend feeds when cloud sear
   assert.equal(res.items?.[0].platform, 'TikTok');
 });
 
+test('routes specific BD newspaper research requests like আমার দেশ directly to PC Browser Agent when online', async () => {
+  let capturedUrl = '';
+  let capturedAgent = '';
+  const depsObj = makeDeps({
+    localPcOnline: true,
+    sendPcCommand: async (args) => {
+      capturedAgent = args.agent;
+      capturedUrl = args.url || '';
+      return {
+        id: 'b-1',
+        ok: true,
+        agent: 'browser',
+        modelUsed: 'Playwright (Office PC)',
+        output: 'Live headlines from আমার দেশ: 1. আজকের প্রধান শিরোনাম',
+      };
+    },
+    callCloudFallback: async () => ({
+      reply: 'বস, আমার দেশ পত্রিকার আজকের প্রধান শিরোনাম হলো...',
+      providerUsed: 'gemini-3.1-flash-lite',
+    }),
+  });
+
+  const res = await dispatchAgentCommand(
+    { agent: 'research', action: 'search', prompt: 'আমার দেশ পত্রিকার আজকের খবর পড়ো' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.equal(capturedAgent, 'browser');
+  assert.equal(capturedUrl, 'https://www.dailyamardesh.com/');
+  assert.ok(res.modelUsed.includes('Playwright'));
+  assert.ok(res.summary.includes('আমার দেশ'));
+});
+
 test('supports task delete via voice and instant system telemetry monitoring readout', async () => {
   const { tasks, deps } = makeDeps({
     localPcOnline: true,
