@@ -166,6 +166,7 @@ NEURAL_THRESHOLD = float(os.environ.get("MIKI_VOICE_THRESHOLD", "0.75"))
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:14b")
+BRIDGE_VERSION = "2.1"
 DEVICE_NAME = "home"
 LAST_NET = psutil.net_io_counters()
 
@@ -208,6 +209,7 @@ def collect_telemetry():
 
     return {
         "type": "telemetry",
+        "bridgeVersion": BRIDGE_VERSION,
         "pcOnline": True,
         "device": DEVICE_NAME,
         "cpu": round(cpu, 1),
@@ -311,6 +313,47 @@ def get_gemini_api_key() -> str:
     return ""
 
 
+def close_browsers(prompt: str = ""):
+    lower = (prompt or "").lower()
+    targets = []
+    if "edge" in lower or "msedge" in lower:
+        targets.append(("msedge.exe", "msedge"))
+    if "firefox" in lower:
+        targets.append(("firefox.exe", "firefox"))
+    if "chrome" in lower or "ক্রোম" in lower:
+        targets.append(("chrome.exe", "chrome"))
+    if not targets:
+        targets = [("chrome.exe", "chrome"), ("msedge.exe", "msedge"), ("firefox.exe", "firefox")]
+
+    closed = []
+    for win_exe, nix_name in targets:
+        try:
+            if os.name == "nt":
+                res = subprocess.run(
+                    ["taskkill", "/IM", win_exe, "/F"],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if res.returncode == 0:
+                    closed.append(win_exe.replace(".exe", ""))
+            else:
+                res = subprocess.run(
+                    ["pkill", "-f", nix_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if res.returncode == 0:
+                    closed.append(nix_name)
+        except Exception:
+            pass
+
+    if closed:
+        return True, f"{DEVICE_NAME.title()} PC Control", f"Closed browser(s): {', '.join(closed)}."
+    return True, f"{DEVICE_NAME.title()} PC Control", "No matching browser window was open to close."
+
+
 async def read_page_with_playwright(target_url: str, open_visible: bool = False):
     from playwright.async_api import async_playwright
 
@@ -327,42 +370,110 @@ async def read_page_with_playwright(target_url: str, open_visible: bool = False)
         )
         page = await context.new_page()
         await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-        await page.wait_for_timeout(1800)
+        await page.wait_for_timeout(2200)
 
         title = (await page.title()) or target_url
         extracted = await page.evaluate(
             """() => {
+                // Strip navigation, menus, headers, sidebars, footers so we NEVER read nav items as news
+                const kill = document.querySelectorAll(
+                    'script, style, noscript, nav, footer, aside, [role="navigation"], [role="banner"], .navbar, .nav, .menu, .sidebar, .footer, .ad, .ads, .cookie, .modal'
+                );
+                for (const el of kill) el.remove();
+
+                const banned = /^(home|login|log in|sign in|sign up|subscribe|search|menu|more|privacy|terms|contact|about|cookie|advertise|প্রচ্ছদ|সর্বশেষ|হোম|লগইন|মেনু|আরও|সাবস্ক্রাইব|ই-পেপার|আর্কাইভ|যোগাযোগ|বিজ্ঞাপন|মতামত|ভিডিও|ছবি|অন্যান্য|খেলা|বিনোদন|জাতীয়|জাতীয়|আন্তর্জাতিক|রাজনীতি|অর্থনীতি|বাংলাদেশ)$/i;
                 const seen = new Set();
                 const items = [];
-                const nodes = document.querySelectorAll('h1, h2, h3, article a, main a');
-                for (const el of nodes) {
-                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-                    if (text.length < 18 || text.length > 180) continue;
-                    const key = text.slice(0, 60);
-                    if (seen.has(key)) continue;
-                    seen.add(key);
-                    items.push(text);
-                    if (items.length >= 16) break;
+                const selectors = [
+                    'article h1, article h2, article h3',
+                    'main h1, main h2, main h3',
+                    'h1 a, h2 a, h3 a',
+                    '.title a, .headline a, .news-title a, .card-title',
+                    'h1, h2, h3'
+                ];
+                for (const sel of selectors) {
+                    const nodes = document.querySelectorAll(sel);
+                    for (const el of nodes) {
+                        const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (text.length < 22 || text.length > 180) continue;
+                        if (banned.test(text)) continue;
+                        if (text.split(' ').length < 3) continue;
+                        const key = text.slice(0, 60).toLowerCase();
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        items.push(text);
+                        if (items.length >= 16) break;
+                    }
+                    if (items.length >= 10) break;
                 }
                 return items;
             }"""
         )
-        body_excerpt = ""
-        if len(extracted) < 3:
-            body_excerpt = await page.evaluate(
-                "() => (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 2200)"
-            )
         await browser.close()
 
     if extracted:
         lines = "\\n".join([f"{i+1}. {t}" for i, t in enumerate(extracted[:14])])
-        return True, f"Playwright ({DEVICE_NAME.title()} PC)", f"Live headlines from {title} ({target_url}):\\n{lines}"
-    if body_excerpt:
-        return True, f"Playwright ({DEVICE_NAME.title()} PC)", f"Live text from {title} ({target_url}):\\n{body_excerpt}"
-    return False, f"Playwright ({DEVICE_NAME.title()} PC)", f"Loaded {target_url} but no readable headlines were found."
+        return True, f"Playwright v{BRIDGE_VERSION} ({DEVICE_NAME.title()} PC)", f"Live headlines directly from {title} ({target_url}):\\n{lines}"
+    return False, f"Playwright v{BRIDGE_VERSION} ({DEVICE_NAME.title()} PC)", f"Opened {target_url} ({title}), but no clean article headlines could be extracted."
+
+
+async def search_web_with_playwright(query: str):
+    from urllib.parse import quote_plus
+    from playwright.async_api import async_playwright
+
+    q = (query or "").strip()
+    if not q:
+        return False, f"Playwright v{BRIDGE_VERSION}", "Empty search query."
+
+    encoded = quote_plus(q)
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        page = await context.new_page()
+        results = []
+        # DuckDuckGo HTML version avoids headless Google CAPTCHA reliably
+        try:
+            await page.goto(f"https://html.duckduckgo.com/html/?q={encoded}", wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(1200)
+            results = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const cards = document.querySelectorAll('.result');
+                    for (const card of cards) {
+                        const a = card.querySelector('.result__a');
+                        const sn = card.querySelector('.result__snippet');
+                        const title = (a?.innerText || '').replace(/\\s+/g, ' ').trim();
+                        const snippet = (sn?.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (!title) continue;
+                        out.push(snippet ? (title + ' — ' + snippet) : title);
+                        if (out.length >= 8) break;
+                    }
+                    return out;
+                }"""
+            )
+        except Exception:
+            results = []
+        await browser.close()
+
+    if results:
+        lines = "\\n".join([f"{i+1}. {r}" for i, r in enumerate(results)])
+        return True, f"Playwright Search v{BRIDGE_VERSION} ({DEVICE_NAME.title()} PC)", f"Live web search results for '{q}':\\n{lines}"
+    return False, f"Playwright Search v{BRIDGE_VERSION} ({DEVICE_NAME.title()} PC)", f"No live search results returned for '{q}'."
 
 
 async def run_browser_agent(prompt: str, url: str | None = None, action: str = "read"):
+    lower_prompt = (prompt or "").lower()
+    if action in ("close", "quit", "exit", "kill") or "close" in lower_prompt or "বন্ধ" in (prompt or "") or "bondho" in lower_prompt:
+        return close_browsers(prompt)
+
+    if action == "search":
+        try:
+            return await search_web_with_playwright(prompt)
+        except Exception as exc:
+            return False, f"Playwright Search ({DEVICE_NAME.title()} PC)", f"Playwright search error: {exc}"
+
     target_url = resolve_target_url(prompt, url)
     errors = []
     want_open_visible = action in ("open", "launch", "visit", "navigate")
@@ -399,12 +510,121 @@ async def run_browser_agent(prompt: str, url: str | None = None, action: str = "
     else:
         errors.append("GEMINI_API_KEY not found in env or Windows User Environment.")
 
-    # 3. Last-resort visible browser open on desktop
-    if target_url:
+    # 3. Last-resort visible browser open ONLY for open requests (never fake a read!)
+    if target_url and want_open_visible:
         webbrowser.open(target_url)
-        return True, f"{DEVICE_NAME.title()} PC Browser", f"Opened {target_url} on {DEVICE_NAME.title()} PC browser. (Read fallback details: {' | '.join(errors)})"
+        return True, f"{DEVICE_NAME.title()} PC Browser", f"Opened {target_url} visibly on {DEVICE_NAME.title()} PC browser."
 
-    return False, f"{DEVICE_NAME.title()} PC Browser", f"Browser Agent could not complete task: {' | '.join(errors)}"
+    return False, f"{DEVICE_NAME.title()} PC Browser", f"Browser Agent could not read page: {' | '.join(errors)}"
+
+
+def handle_system_command(action: str, prompt: str):
+    a = (action or "").lower()
+    p = (prompt or "").lower()
+    raw = prompt or ""
+
+    # Close common allowlisted apps
+    is_close = a in ("close", "kill", "stop", "quit") or "close" in p or "বন্ধ" in raw or "bondho" in p
+    if is_close:
+        if any(k in p or k in raw for k in ("browser", "chrome", "edge", "firefox", "ব্রাউজার", "ক্রোম")):
+            return close_browsers(raw)
+        win_close_map = {
+            "notepad": ("notepad.exe", "Notepad"),
+            "নোটপ্যাড": ("notepad.exe", "Notepad"),
+            "calc": ("CalculatorApp.exe", "Calculator"),
+            "calculator": ("CalculatorApp.exe", "Calculator"),
+            "code": ("Code.exe", "VS Code"),
+            "vscode": ("Code.exe", "VS Code"),
+            "paint": ("mspaint.exe", "Paint"),
+        }
+        for key, (exe, label) in win_close_map.items():
+            if key in p or key in raw:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/IM", exe, "/F"], capture_output=True, timeout=8)
+                return True, f"{DEVICE_NAME.title()} PC Control", f"Closed {label}."
+        return False, f"{DEVICE_NAME.title()} PC Control", f"App close not allowlisted for: {prompt}"
+
+    # Lock screen
+    if any(k in p or k in raw for k in ("lock pc", "lock screen", "lock computer", "পিসি লক", "স্ক্রিন লক")):
+        if os.name == "nt":
+            subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+            return True, f"{DEVICE_NAME.title()} PC Control", "Locked Windows PC screen."
+        return False, f"{DEVICE_NAME.title()} PC Control", "Lock screen is only supported on Windows."
+
+    # Volume controls (Windows PowerShell SendKeys)
+    if os.name == "nt" and any(k in p or k in raw for k in ("mute", "volume", "sound", "ভলিউম", "সাউন্ড", "মিউট")):
+        vk = None
+        label = "volume"
+        if "mute" in p or "মিউট" in raw:
+            vk, label = "[char]173", "toggled mute"
+        elif any(k in p or k in raw for k in ("up", "increase", "বাড়াও", "বাড়াও", "বেশি")):
+            vk, label = "[char]175", "volume up"
+        elif any(k in p or k in raw for k in ("down", "decrease", "কমাও", "কম")):
+            vk, label = "[char]174", "volume down"
+        if vk:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", f"(New-Object -ComObject WScript.Shell).SendKeys({vk})"]
+            )
+            return True, f"{DEVICE_NAME.title()} PC Control", f"PC {label}."
+
+    # Open common websites directly
+    web_shortcuts = {
+        "youtube": ("https://www.youtube.com", "YouTube"),
+        "ইউটিউব": ("https://www.youtube.com", "YouTube"),
+        "gmail": ("https://mail.google.com", "Gmail"),
+        "জিমেইল": ("https://mail.google.com", "Gmail"),
+        "facebook": ("https://www.facebook.com", "Facebook"),
+        "ফেসবুক": ("https://www.facebook.com", "Facebook"),
+        "google": ("https://www.google.com", "Google"),
+        "গুগল": ("https://www.google.com", "Google"),
+    }
+    if "open" in a or "open" in p or "খোলো" in raw or "ওপেন" in raw or "launch" in p:
+        for key, (url, label) in web_shortcuts.items():
+            if key in p or key in raw:
+                webbrowser.open(url)
+                return True, f"{DEVICE_NAME.title()} PC Control", f"Opened {label} in your browser."
+
+        win_apps = {
+            "chrome": (["cmd", "/c", "start", "chrome"], "Google Chrome"),
+            "ক্রোম": (["cmd", "/c", "start", "chrome"], "Google Chrome"),
+            "browser": (["cmd", "/c", "start", "https://www.google.com"], "Default Browser"),
+            "ব্রাউজার": (["cmd", "/c", "start", "https://www.google.com"], "Default Browser"),
+            "edge": (["cmd", "/c", "start", "msedge"], "Microsoft Edge"),
+            "firefox": (["cmd", "/c", "start", "firefox"], "Firefox"),
+            "vscode": (["cmd", "/c", "start", "code"], "VS Code"),
+            "vs code": (["cmd", "/c", "start", "code"], "VS Code"),
+            "notepad": (["notepad"], "Notepad"),
+            "নোটপ্যাড": (["notepad"], "Notepad"),
+            "calculator": (["calc"], "Calculator"),
+            "ক্যালকুলেটর": (["calc"], "Calculator"),
+            "task manager": (["taskmgr"], "Task Manager"),
+            "paint": (["mspaint"], "Paint"),
+            "cmd": (["cmd", "/c", "start", "cmd"], "Command Prompt"),
+            "terminal": (["cmd", "/c", "start", "cmd"], "Terminal"),
+            "folder": (["explorer", os.getcwd()], f"Folder ({os.getcwd()})"),
+            "explorer": (["explorer", os.getcwd()], "File Explorer"),
+            "ফোল্ডার": (["explorer", os.getcwd()], f"Folder ({os.getcwd()})"),
+        }
+        for key, (cmd, label) in win_apps.items():
+            if key in p or key in raw:
+                if os.name == "nt":
+                    subprocess.Popen(cmd)
+                else:
+                    webbrowser.open("https://www.google.com")
+                return True, f"{DEVICE_NAME.title()} PC Control", f"Opened {label} on {DEVICE_NAME.title()} PC."
+
+    if "folder" in a or "open" in a:
+        target = os.getcwd()
+        if os.name == "nt":
+            subprocess.Popen(["explorer", target])
+        return True, f"{DEVICE_NAME.title()} PC Control", f"Opened workspace folder on {DEVICE_NAME.title()} PC: {target}"
+
+    t = collect_telemetry()
+    return (
+        True,
+        f"{DEVICE_NAME.title()} PC Bridge v{BRIDGE_VERSION}",
+        f"{DEVICE_NAME.title()} PC live (v{BRIDGE_VERSION}): CPU {t['cpu']}%, RAM {t['ramPercent']}% ({t['ramUsedGB']}/{t['ramTotalGB']} GB), Disk {t['diskPercent']}%, GPU {t['gpuUtil']}% ({t['gpuTemp']}C).",
+    )
 
 
 async def handle_command(msg: dict):
@@ -415,7 +635,7 @@ async def handle_command(msg: dict):
     url = msg.get("url")
 
     ok = True
-    model_used = f"{DEVICE_NAME.title()} PC Bridge"
+    model_used = f"{DEVICE_NAME.title()} PC Bridge v{BRIDGE_VERSION}"
     output = "Done."
 
     if agent == "coding":
@@ -423,18 +643,7 @@ async def handle_command(msg: dict):
     elif agent == "browser":
         ok, model_used, output = await run_browser_agent(prompt, url, action)
     elif agent == "system":
-        if "folder" in action or "open" in action:
-            target = os.getcwd()
-            if os.name == "nt":
-                subprocess.Popen(["explorer", target])
-            output = f"Opened workspace folder on {DEVICE_NAME.title()} PC: {target}"
-        else:
-            t = collect_telemetry()
-            output = (
-                f"{DEVICE_NAME.title()} PC live: CPU {t['cpu']}%, "
-                f"RAM {t['ramPercent']}% ({t['ramUsedGB']}/{t['ramTotalGB']} GB), "
-                f"Disk {t['diskPercent']}%, GPU {t['gpuUtil']}% ({t['gpuTemp']}C)."
-            )
+        ok, model_used, output = handle_system_command(action, prompt)
     else:
         ok = False
         output = f"Unsupported PC agent: {agent}"

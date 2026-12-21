@@ -11,6 +11,7 @@ import {
   Newspaper,
   RefreshCw,
   Sparkles,
+  Trash2,
   TrendingUp,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -50,6 +51,7 @@ interface LivePreviewPanelProps {
   onQuickFetchSocial?: () => void;
   onQuickFetchCategory?: (category: TrendCategory) => void;
   onRefreshCurrent?: () => void;
+  onClearPreview?: () => void;
   onOpenConversations?: () => void;
 }
 
@@ -101,6 +103,7 @@ export function LivePreviewPanel({
   onQuickFetchSocial,
   onQuickFetchCategory,
   onRefreshCurrent,
+  onClearPreview,
   onOpenConversations,
 }: LivePreviewPanelProps) {
   const codeBlock = item ? extractLatestCodeBlock(item.content) : null;
@@ -250,6 +253,17 @@ export function LivePreviewPanel({
               >
                 <Download className="h-3 w-3" />
               </button>
+              {onClearPreview ? (
+                <button
+                  type="button"
+                  onClick={onClearPreview}
+                  title="Clear Agent Live Preview"
+                  aria-label="Clear Agent Live Preview"
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-rose-200 hover:bg-rose-500/20 transition-colors"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              ) : null}
             </>
           ) : null}
         </div>

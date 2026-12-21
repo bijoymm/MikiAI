@@ -105,3 +105,14 @@ test('hashes and verifies Owner PIN securely without storing plaintext', async (
   assert.equal(await verifyOwnerPin('0000', hash), false);
   assert.equal(await verifyOwnerPin('', hash), false);
 });
+
+test('rejects short pop/click captures when enforcing minimum enrollment frames', () => {
+  const shortPop = [synthesizeVoiceFrame(130, [1.0, 0.8, 0.5], 512)];
+  assert.equal(buildVoiceProfileFromFrames(shortPop, VOICE_LOCK_SAMPLE_RATE, 'Boss', 10), null);
+  const longSpeech = Array.from({ length: 12 }, () =>
+    synthesizeVoiceFrame(130, [1.0, 0.8, 0.5], 512)
+  );
+  const profile = buildVoiceProfileFromFrames(longSpeech, VOICE_LOCK_SAMPLE_RATE, 'Boss', 10);
+  assert.ok(profile);
+  assert.ok(profile.frameCount >= 10);
+});

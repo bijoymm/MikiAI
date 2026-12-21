@@ -16,6 +16,12 @@ import {
   type LiveTrendsResult,
   type TrendItem,
 } from './liveTrends';
+import {
+  type EntityLookupResult,
+  extractEntityQuery,
+  isEntityOrFactQuery,
+  searchPersonOrEntity,
+} from './entitySearch';
 
 export type MikiAgentId =
   | 'coding'
@@ -108,6 +114,114 @@ export function resolveKnownSiteUrl(prompt: string, explicitUrl?: string): { url
     }
   }
   return null;
+}
+
+export type DirectAppControlIntent =
+  | { type: 'voice_gender'; gender: 'male' | 'female' }
+  | { type: 'clear_preview' }
+  | null;
+
+const FEMALE_BN_TOKENS = ['মেয়ে', 'মেয়ে', 'নারী', 'মহিলা', 'মেয়েদের', 'মেয়েদের', 'নারীর', 'মহিলার'];
+const MALE_BN_TOKENS = ['ছেলে', 'পুরুষ', 'ছেলের', 'পুরুষের', 'ছেলেদের', 'পুরুষদের'];
+const CLEAR_VERBS_BN = ['মুছে', 'পরিষ্কার', 'ক্লিয়ার', 'ক্লিয়ার', 'খালি', 'সরাও', 'ক্লিন', 'বাদ দাও', 'রিসেট'];
+const PREVIEW_TARGETS_BN = ['প্রিভিউ', 'স্ক্রিন', 'খবর', 'নিউজ', 'প্যানেল', 'লাইভ প্রিভিউ', 'এজেন্ট লাইভ'];
+
+/**
+ * Shared Unicode-safe detector for hands-free Male/Female voice switching and
+ * clearing Agent Live Preview. Never uses JS `\b` on Bengali characters.
+ */
+export function detectDirectAppControlIntent(text: string): DirectAppControlIntent {
+  const clean = text.toLowerCase().replace(/[.,!?;:"'`।()[\]{}]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+
+  // 1. Check Clear Agent Live Preview BEFORE gender words so nothing collides
+  const hasEnClearVerb = /\b(clear|clean|reset|wipe|empty|remove)\b/.test(clean);
+  const hasEnPreviewTarget = /\b(preview|live\s*preview|agent\s*preview|screen|panel|headlines?|feed|results?)\b/.test(clean);
+  const hasBnClearVerb = CLEAR_VERBS_BN.some((w) => clean.includes(w));
+  const hasBnPreviewTarget = PREVIEW_TARGETS_BN.some((w) => clean.includes(w));
+
+  if ((hasEnClearVerb && hasEnPreviewTarget) || (hasBnClearVerb && hasBnPreviewTarget)) {
+    return { type: 'clear_preview' };
+  }
+  if (clean.includes('clear preview') || clean.includes('clean preview') || clean.includes('reset preview')) {
+    return { type: 'clear_preview' };
+  }
+
+  // 2. Check Female BEFORE Male because English "female" contains "male"
+  const wantsVoiceContext =
+    /\b(voice|gender|aoede|charon|kotha|kontho|sound|speaker|switch|change|make)\b/.test(clean) ||
+    /(ভয়েস|ভয়েস|কণ্ঠ|গলা|সাউন্ড|স্বর|আওয়াজ|আওয়াজ|পরিবর্তন|চেঞ্জ|করো|দাও|যাও|হও)/.test(clean) ||
+    clean === 'female' ||
+    clean === 'male' ||
+    clean === 'aoede' ||
+    clean === 'charon';
+
+  if (wantsVoiceContext) {
+    if (
+      FEMALE_BN_TOKENS.some((w) => clean.includes(w)) ||
+      /\b(female|woman|girl|lady|meye|nari|mohila|aoede)\b/.test(clean)
+    ) {
+      return { type: 'voice_gender', gender: 'female' };
+    }
+    if (
+      MALE_BN_TOKENS.some((w) => clean.includes(w)) ||
+      /\b(male|man|boy|guy|chele|purush|charon)\b/.test(clean)
+    ) {
+      return { type: 'voice_gender', gender: 'male' };
+    }
+  }
+
+  return null;
+}
+
+export function detectMemoryAction(action: string, prompt: string): 'save' | 'recall' {
+  const a = action.toLowerCase();
+  const p = prompt.toLowerCase();
+
+  if (
+    a === 'save' ||
+    a === 'remember' ||
+    a === 'store' ||
+    a === 'add' ||
+    a === 'write' ||
+    a === 'note' ||
+    a === 'create'
+  ) {
+    return 'save';
+  }
+  if (a === 'recall' || a === 'get' || a === 'find' || a === 'search' || a === 'list' || a === 'read') {
+    return 'recall';
+  }
+
+  const recallHintsBn = ['মনে আছে', 'কী বলেছিলাম', 'কি বলেছিলাম', 'আমার নাম কী', 'আমার নাম কি', 'কী সেভ', 'কি সেভ', 'কী জানো', 'কি জানো'];
+  if (recallHintsBn.some((h) => p.includes(h))) {
+    return 'recall';
+  }
+  if (/\b(what did i|do you remember|what is my|tell me my|recall|what do you know about me|list memories|show memories)\b/.test(p)) {
+    return 'recall';
+  }
+
+  const saveHintsBn = ['মনে রাখো', 'মনে রেখো', 'মনে রাখবে', 'সেভ করো', 'সেভ করে রাখো', 'লিখে রাখো', 'নোট করো', 'নোট রাখো', 'ভুলো না', 'ভুলে যেও না', 'জেনে রাখো'];
+  if (saveHintsBn.some((h) => p.includes(h))) {
+    return 'save';
+  }
+  if (/\b(remember|save|store|note that|keep in mind|don't forget|dont forget|mone rakho|mone rekho|save koro|note koro|likhe rakho)\b/.test(p)) {
+    return 'save';
+  }
+
+  return 'recall';
+}
+
+export function detectBrowserCloseIntent(action: string, prompt: string): boolean {
+  const a = action.toLowerCase();
+  const p = prompt.toLowerCase();
+  if (a === 'close' || a === 'quit' || a === 'exit' || a === 'kill' || a === 'stop') {
+    return true;
+  }
+  if (/(বন্ধ করো|বন্ধ করে দাও|কেটে দাও|ক্লোজ করো|বন্ধ)/.test(p)) {
+    return true;
+  }
+  return /\b(close|quit|exit|kill|bondho|stop)\b/.test(p);
 }
 
 export function normalizeAgentId(raw: unknown): MikiAgentId | null {
@@ -243,6 +357,7 @@ export interface AgentDispatchDeps {
     options?: { useSearch?: boolean; useUrlContext?: boolean; preferredModel?: string }
   ) => Promise<{ reply: string; providerUsed: string }>;
   fetchLiveTrends?: (prompt: string) => Promise<LiveTrendsResult>;
+  lookupEntity?: (prompt: string) => Promise<EntityLookupResult>;
   callAntigravity?: (
     prompt: string
   ) => Promise<{ reply: string; providerUsed: string }>;
@@ -258,14 +373,18 @@ export interface AgentDispatchDeps {
 }
 
 function searchMemories(entries: MemoryEntry[], query: string): MemoryEntry[] {
-  const words = query
-    .toLowerCase()
+  const qLower = query.toLowerCase();
+  const isBroadRecall =
+    /(মনে আছে|কী জানো|কি জানো|সব মেমোরি|তালিকা|কী বলেছিলাম|কি বলেছিলাম)/.test(qLower) ||
+    /\b(all|everything|what do you remember|list|show|my memories|summary)\b/.test(qLower);
+
+  const words = qLower
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2);
-  if (words.length === 0) return entries.slice(0, 3);
+  if (words.length === 0 || isBroadRecall) return entries.slice(0, 8);
 
-  return entries
+  const scored = entries
     .map((entry) => {
       const hay = `${entry.title} ${entry.content} ${entry.category}`.toLowerCase();
       const score = words.reduce((acc, w) => acc + (hay.includes(w) ? 1 : 0), 0);
@@ -273,8 +392,11 @@ function searchMemories(entries: MemoryEntry[], query: string): MemoryEntry[] {
     })
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 3)
+    .slice(0, 5)
     .map((item) => item.entry);
+
+  // If no exact token overlap, still return the newest 3 user-saved notes so recall isn't blind
+  return scored.length > 0 ? scored : entries.slice(0, 3);
 }
 
 function detectTaskAction(action: string, prompt: string): 'add' | 'delete' | 'complete' | 'list' {
@@ -412,19 +534,22 @@ export async function dispatchAgentCommand(
 
   // 2. MEMORY AGENT (works everywhere — no PC required)
   if (args.agent === 'memory') {
-    if (
-      action === 'save' ||
-      action === 'remember' ||
-      action === 'store' ||
-      action === 'add'
-    ) {
-      const saved = deps.addMemory(args.prompt);
+    const intent = detectMemoryAction(action, args.prompt);
+    if (intent === 'save') {
+      const cleaned = args.prompt
+        .replace(
+          /^(remember(?:\s+that)?|save(?:\s+to\s+memory)?|note(?:\s+that)?|store|don'?t\s+forget(?:\s+that)?)\s*[:,-]?\s*/i,
+          ''
+        )
+        .replace(/(মনে\s*রাখো|মনে\s*রেখো|মনে\s*রাখবে|সেভ\s*করো|লিখে\s*রাখো|ভুলো\s*না)\s*[:,-।]?\s*/g, '')
+        .trim();
+      const saved = deps.addMemory(cleaned || args.prompt);
       deps.onAgentActivity?.('memory', `Saved memory: ${saved.title}`);
       return {
         ok: true,
         agent: 'memory',
         modelUsed: 'Gemini 4 Live + Memory Store',
-        summary: `Saved to memory: "${saved.content}".`,
+        summary: `Saved to memory permanently: "${saved.content}".`,
       };
     }
 
@@ -448,66 +573,97 @@ export async function dispatchAgentCommand(
       ok: true,
       agent: 'memory',
       modelUsed: 'Gemini 4 Live + Memory Store',
-      summary: `Here is what I remember: ${preview}`,
+      summary: `Here is what I remember from your saved memory: ${preview}`,
     };
   }
 
-  // 3. RESEARCH AGENT (Specific site via PC Browser -> Live Google Search -> Live RSS + Gemini Synthesis fallback)
+  // 3. RESEARCH AGENT (Specific site via PC Browser -> Entity/Person Wikipedia+DDG -> Live Google Search -> Live RSS)
   if (args.agent === 'research') {
     const todayIso = new Date().toISOString().slice(0, 10);
     const liveTrendsFetcher = deps.fetchLiveTrends ?? fetchLiveNewsAndTrends;
+    const entityFinder = deps.lookupEntity ?? searchPersonOrEntity;
     const targetSite = resolveKnownSiteUrl(args.prompt, args.url);
 
-    // If user asked for a specific newspaper/website (e.g. "আমার দেশ") and PC bridge is online,
-    // actually OPEN & READ that site via PC Browser Agent instead of dumping unrelated international feeds!
-    if (targetSite && deps.localPcOnline && deps.sendPcCommand) {
-      try {
-        deps.onAgentActivity?.('browser', `Opening ${targetSite.label} on ${deps.pcLabel}...`);
-        const pcRes = await deps.sendPcCommand(
-          {
-            agent: 'browser',
-            action: 'read',
-            prompt: args.prompt,
-            url: targetSite.url,
-          },
-          PC_COMMAND_TIMEOUT_MS.browser
-        );
-        if (pcRes.ok && pcRes.output.trim()) {
-          let finalSummary = pcRes.output.trim();
-          let usedModel = pcRes.modelUsed || `${deps.pcLabel} Browser Reader`;
-          try {
-            const synth = await deps.callCloudFallback(
-              `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the LIVE page text just read directly from ${targetSite.label} (${targetSite.url}) by the user's PC browser below. Present the top fresh headlines in clear, natural Bengali (calling the user "বস" occasionally). Do NOT invent unrelated foreign news.\n\nUser request: ${args.prompt}\n\nLive Page Text from ${targetSite.url}:\n${finalSummary.slice(0, 3500)}`,
-              { useSearch: false, useUrlContext: false }
-            );
-            if (synth.reply?.trim()) {
-              finalSummary = synth.reply.trim();
-              usedModel = `${usedModel} + ${synth.providerUsed}`;
+    // 3a. Specific newspaper/website requested (e.g. "আমার দেশ"): NEVER silently swap unrelated foreign feeds!
+    if (targetSite) {
+      const hasDirectVerifiedRss = /(prothomalo\.com|bbc\.com\/bengali|aljazeera\.com|theguardian\.com)/i.test(
+        targetSite.url
+      );
+      if (deps.localPcOnline && deps.sendPcCommand) {
+        try {
+          deps.onAgentActivity?.('browser', `Opening ${targetSite.label} on ${deps.pcLabel}...`);
+          const pcRes = await deps.sendPcCommand(
+            {
+              agent: 'browser',
+              action: 'read',
+              prompt: args.prompt,
+              url: targetSite.url,
+            },
+            PC_COMMAND_TIMEOUT_MS.browser
+          );
+          if (pcRes.ok && pcRes.output.trim()) {
+            let finalSummary = pcRes.output.trim();
+            let usedModel = pcRes.modelUsed || `${deps.pcLabel} Browser Reader`;
+            try {
+              const synth = await deps.callCloudFallback(
+                `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the LIVE page text just read directly from ${targetSite.label} (${targetSite.url}) by the user's PC browser below. Present the real headlines in clear, natural Bengali (calling the user "বস" occasionally). Do NOT invent, replace, or mention unrelated foreign news.\n\nUser request: ${args.prompt}\n\nLive Page Text from ${targetSite.url}:\n${finalSummary.slice(0, 3500)}`,
+                { useSearch: false, useUrlContext: false }
+              );
+              if (synth.reply?.trim()) {
+                finalSummary = synth.reply.trim();
+                usedModel = `${usedModel} + ${synth.providerUsed}`;
+              }
+            } catch {
+              // Keep raw live headlines scraped from the browser if synthesis fails
             }
-          } catch {
-            // Keep raw live headlines scraped from the browser if synthesis fails
+            return {
+              ok: true,
+              agent: 'browser',
+              modelUsed: usedModel,
+              summary: finalSummary,
+            };
           }
-          return {
-            ok: true,
-            agent: 'browser',
-            modelUsed: usedModel,
-            summary: finalSummary,
-          };
+          // PC bridge returned an explicit error — report honestly instead of substituting wrong news!
+          if (!hasDirectVerifiedRss) {
+            return {
+              ok: false,
+              agent: 'browser',
+              modelUsed: pcRes.modelUsed || `${deps.pcLabel} Browser Reader`,
+              summary: `বস, ${targetSite.label} (${targetSite.url}) সরাসরি পড়া যায়নি। কারণ: ${pcRes.output || 'পেজের হেডলাইন লোড হয়নি'}। অনুগ্রহ করে PC-তে নতুন miki_bridge.py (v2.1) চালু আছে কি না এবং playwright install chromium করা আছে কি না চেক করুন।`,
+            };
+          }
+        } catch (err) {
+          if (!hasDirectVerifiedRss) {
+            return {
+              ok: false,
+              agent: 'browser',
+              modelUsed: `${deps.pcLabel} Browser Reader`,
+              summary: `বস, ${targetSite.label} (${targetSite.url}) খুলতে গিয়ে PC Bridge এরর হয়েছে: ${err instanceof Error ? err.message : 'timeout'}। অনুগ্রহ করে miki_bridge.py (v2.1) চালু আছে কি না দেখুন।`,
+            };
+          }
         }
-      } catch {
-        // Fall through to cloud/RSS fallback if browser scrape failed
+      } else if (!hasDirectVerifiedRss) {
+        return {
+          ok: false,
+          agent: 'browser',
+          modelUsed: `${deps.pcLabel} (Offline)`,
+          summary: `বস, ${targetSite.label} (${targetSite.url}) সরাসরি ব্রাউজারে পড়ার জন্য আপনার PC Bridge (miki_bridge.py v2.1) অনলাইন থাকা দরকার। এখন PC অফলাইন থাকায় আমি ভুল কোনো অন্য পত্রিকার খবর দিতে চাই না।`,
+        };
       }
     }
 
+    // 3b. Person / entity / fact lookup (e.g. "তারেক রহমান", "Elon Musk", "who is ..."):
+    // First try live Cloud Google Search if available; if it fails/429s, use zero-key Wikipedia (BN+EN) + DuckDuckGo + PC Playwright Search!
+    const wantsEntityLookup = !targetSite && isEntityOrFactQuery(args.prompt);
     let cloudError = '';
     try {
       const cloud = await deps.callCloudFallback(
-        `Today's date is ${todayIso}. You are MIKI's live Research Agent. Use Google Search and URL Context to read live pages and answer accurately with verified real-time facts from today — never guess from old memory. Occasionally call the user "বস" (Boss) naturally with a warm human touch. For news/headlines, cover popular Bangladeshi (Prothom Alo, The Daily Star, Kaler Kantho, Jugantor, BDNews24) and International (BBC, Reuters, Al Jazeera, CNN, The Guardian) newspapers across politics, economy, entertainment, sports, tech, cybersecurity/banking, and social media (Facebook, X/Twitter, LinkedIn, TikTok, Instagram). Share 6–10 crisp headlines instead of stopping at 1–2, then briefly ask if they want International papers or another specific newspaper/category next:\n\n${args.prompt}`,
+        `Today's date is ${todayIso}. You are MIKI's live Research Agent. Use Google Search and URL Context to read live pages and answer accurately with verified real-time facts from today — never guess from old memory. Occasionally call the user "বস" (Boss) naturally with a warm human touch. For news/headlines, share 6–10 crisp headlines instead of stopping at 1–2. For a person/topic question, answer directly and accurately with current verified facts and dates:\n\n${args.prompt}`,
         { useSearch: true, useUrlContext: true }
       );
       const reply = cloud.reply.trim();
       const seemsOldOrRefusal =
-        /cannot (connect|access|browse)|no internet|ei muhurte|কানেক্ট করতে পারছি না/i.test(reply);
+        /cannot (connect|access|browse)|no internet|ei muhurte|কানেক্ট করতে পারছি না|লাইভ ফিডে.*পাওয়া যাচ্ছে না/i.test(reply);
       if (reply && !seemsOldOrRefusal) {
         deps.onAgentActivity?.('research', `Live research via ${cloud.providerUsed}`);
         return {
@@ -522,7 +678,107 @@ export async function dispatchAgentCommand(
       cloudError = err instanceof Error ? err.message : 'cloud unavailable';
     }
 
-    // Zero-429 fallback: direct live dated Google News RSS (BD + Intl) -> Gemini Synthesis (no search tool quota!)
+    if (wantsEntityLookup) {
+      const cleanQuery = extractEntityQuery(args.prompt);
+      // Try PC Playwright live Google/Web search first when PC bridge is online (gets freshest 2026 facts!)
+      if (deps.localPcOnline && deps.sendPcCommand) {
+        try {
+          deps.onAgentActivity?.('browser', `Searching live web for "${cleanQuery}"...`);
+          const pcSearch = await deps.sendPcCommand(
+            {
+              agent: 'browser',
+              action: 'search',
+              prompt: cleanQuery,
+            },
+            PC_COMMAND_TIMEOUT_MS.browser
+          );
+          if (pcSearch.ok && pcSearch.output.trim() && !/unsupported/i.test(pcSearch.output)) {
+            let finalSummary = pcSearch.output.trim();
+            let usedModel = pcSearch.modelUsed || `${deps.pcLabel} Playwright Search`;
+            try {
+              const synth = await deps.callCloudFallback(
+                `Today's date is ${todayIso}. CRITICAL: Answer the user's question in clear, concise Bengali (calling the user "বস" occasionally) relying ONLY on the live web search results below. Do NOT dump unrelated social media trends or invent facts.\n\nQuestion: ${args.prompt}\n\nLive Web Search Results:\n${finalSummary.slice(0, 3500)}`,
+                { useSearch: false, useUrlContext: false }
+              );
+              if (synth.reply?.trim()) {
+                finalSummary = synth.reply.trim();
+                usedModel = `${usedModel} + ${synth.providerUsed}`;
+              }
+            } catch {
+              // Return raw search results
+            }
+            return {
+              ok: true,
+              agent: 'research',
+              modelUsed: usedModel,
+              summary: finalSummary,
+            };
+          }
+        } catch {
+          // Fall through to CORS-safe Wikipedia/DDG lookup
+        }
+      }
+
+      // Zero-key CORS-safe Wikipedia (BN + EN) + DuckDuckGo lookup!
+      try {
+        const entity = await entityFinder(args.prompt);
+        if (entity.found && entity.extract) {
+          let finalSummary = `${entity.title}${entity.description ? ` (${entity.description})` : ''}: ${entity.extract}`;
+          let usedModel: string = entity.source;
+          const items: TrendItem[] = [
+            {
+              id: `entity-main-${Date.now()}`,
+              platform: 'Web',
+              title: entity.title,
+              summary: entity.extract.slice(0, 220),
+              url: entity.url,
+              publishedAt: todayIso,
+            },
+            ...entity.alternatives.map((alt, idx) => ({
+              id: `entity-alt-${idx}-${Date.now()}`,
+              platform: 'Web' as const,
+              title: alt.title,
+              summary: alt.snippet,
+              url: alt.url,
+              publishedAt: todayIso,
+            })),
+          ];
+
+          try {
+            const synth = await deps.callCloudFallback(
+              `Today's date is ${todayIso}. Answer the user's question directly in natural Bengali (calling the user "বস" occasionally) using the verified ${entity.source} information below. Be honest if a real-time 2026 date isn't mentioned in the extract.\n\nQuestion: ${args.prompt}\n\nVerified ${entity.source} Summary (${entity.url}):\nTitle: ${entity.title}\n${entity.description ? `Description: ${entity.description}\n` : ''}${entity.extract}`,
+              { useSearch: false, useUrlContext: false }
+            );
+            if (synth.reply?.trim()) {
+              finalSummary = synth.reply.trim();
+              usedModel = `${synth.providerUsed} + ${entity.source}`;
+            }
+          } catch {
+            // Keep clean verified Wikipedia/DDG summary directly
+          }
+
+          deps.onAgentActivity?.('research', `Verified ${entity.source}: ${entity.title}`);
+          return {
+            ok: true,
+            agent: 'research',
+            modelUsed: usedModel,
+            summary: finalSummary,
+            items,
+          };
+        }
+      } catch {
+        // Fall through to honest not-found message below
+      }
+
+      return {
+        ok: false,
+        agent: 'research',
+        modelUsed: 'Live Lookup',
+        summary: `বস, "${cleanQuery}" সম্পর্কে এই মুহূর্তে লাইভ সার্চ বা উইকিপিডিয়া থেকে নিশ্চিত তথ্য পাওয়া যায়নি (${cloudError || 'no verified match'})। ভুল তথ্য এড়াতে আমি বানিয়ে কিছু বলছি না।`,
+      };
+    }
+
+    // 3c. Zero-429 fallback for NEWS/SOCIAL headlines: direct verified live RSS -> Gemini Synthesis
     try {
       const live = await liveTrendsFetcher(args.prompt);
       let finalSummary = live.summary;
@@ -538,7 +794,7 @@ export async function dispatchAgentCommand(
             )
             .join('\n');
           const synth = await deps.callCloudFallback(
-            `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the verified LIVE news headlines fetched RIGHT NOW below (do NOT use outdated pre-2026 memory!). Answer the user's question in natural Bengali (calling the user "বস" occasionally with a warm human touch). If the headlines directly reveal a newer officeholder/fact (for example, who is currently Prime Minister or what happened with banks), state that clearly with the headline date. If asked for general headlines, share 6–10 crisp items and ask whether to read International newspapers or another category next.\n\nUser Question: ${args.prompt}\n\nVerified Live Headlines:\n${contextLines}`,
+            `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the verified LIVE news headlines fetched RIGHT NOW below (do NOT use outdated pre-2026 memory!). Answer in natural Bengali (calling the user "বস" occasionally). Share 6–10 crisp items and ask whether to read International newspapers or another category next.\n\nUser Question: ${args.prompt}\n\nVerified Live Headlines:\n${contextLines}`,
             { useSearch: false, useUrlContext: false }
           );
           if (synth.reply?.trim()) {
@@ -705,10 +961,17 @@ export async function dispatchAgentCommand(
   }
 
   try {
+    const isBrowserClose =
+      args.agent === 'browser' && detectBrowserCloseIntent(args.action, args.prompt);
     const resolvedSite =
-      args.agent === 'browser' ? resolveKnownSiteUrl(args.prompt, args.url) : null;
-    const outboundArgs: AgentToolCallArgs =
-      resolvedSite && !args.url ? { ...args, url: resolvedSite.url } : args;
+      args.agent === 'browser' && !isBrowserClose
+        ? resolveKnownSiteUrl(args.prompt, args.url)
+        : null;
+    const outboundArgs: AgentToolCallArgs = isBrowserClose
+      ? { ...args, action: 'close' }
+      : resolvedSite && !args.url
+        ? { ...args, url: resolvedSite.url }
+        : args;
     const timeoutMs =
       args.agent === 'browser'
         ? PC_COMMAND_TIMEOUT_MS.browser
@@ -717,7 +980,7 @@ export async function dispatchAgentCommand(
     const model = res.modelUsed || `${deps.pcLabel} Python Bridge`;
     deps.onAgentActivity?.(
       args.agent,
-      `${args.action}: ${args.prompt.slice(0, 60)}`
+      `${outboundArgs.action}: ${args.prompt.slice(0, 60)}`
     );
     return {
       ok: res.ok,

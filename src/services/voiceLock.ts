@@ -17,7 +17,9 @@
 
 export const VOICE_LOCK_SAMPLE_RATE = 16000;
 export const VOICE_LOCK_MIN_RMS = 0.006;
-export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.76;
+export const VOICE_LOCK_ROOM_GATE_RMS = 0.022;
+export const VOICE_LOCK_MIN_ENROLL_FRAMES = 10;
+export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.70;
 export const VOICE_LOCK_HOLD_MS = 1800;
 
 export const STORAGE_KEY_VOICE_PROFILE = 'miki.voiceLock.profile.v1';
@@ -25,6 +27,7 @@ export const STORAGE_KEY_VOICE_ENABLED = 'miki.voiceLock.enabled.v1';
 export const STORAGE_KEY_VOICE_THRESHOLD = 'miki.voiceLock.threshold.v1';
 export const STORAGE_KEY_VOICE_GUEST = 'miki.voiceLock.guest.v1';
 export const STORAGE_KEY_VOICE_PIN_HASH = 'miki.voiceLock.pinHash.v1';
+export const STORAGE_KEY_VOICE_ROOM_GATE = 'miki.voiceLock.roomGate.v1';
 
 export type VoiceLockCommand = 'guest_on' | 'lock_on';
 
@@ -53,6 +56,7 @@ export interface VoiceBridgeResult {
 export interface VoiceLockState {
   enabled: boolean;
   guestMode: boolean;
+  roomNoiseGate?: boolean;
   threshold: number;
   profile: VoiceProfile | null;
   pinHash?: string;
@@ -265,7 +269,8 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 export function buildVoiceProfileFromFrames(
   frames: Float32Array[],
   sampleRate = VOICE_LOCK_SAMPLE_RATE,
-  ownerLabel = 'Boss'
+  ownerLabel = 'Boss',
+  minFrames = 3
 ): VoiceProfile | null {
   const vectors: number[][] = [];
   const pitches: number[] = [];
@@ -290,7 +295,7 @@ export function buildVoiceProfileFromFrames(
     }
   }
 
-  if (vectors.length < 3) return null;
+  if (vectors.length < minFrames) return null;
 
   const dim = vectors[0].length;
   const mean = new Array<number>(dim).fill(0);
@@ -463,6 +468,7 @@ export function loadVoiceLockState(): VoiceLockState {
 
     const enabledRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_ENABLED);
     const guestRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_GUEST);
+    const roomGateRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_ROOM_GATE);
     const pinHash = window.localStorage.getItem(STORAGE_KEY_VOICE_PIN_HASH) || undefined;
     const thresholdRaw = Number(window.localStorage.getItem(STORAGE_KEY_VOICE_THRESHOLD));
     const threshold =
@@ -474,6 +480,7 @@ export function loadVoiceLockState(): VoiceLockState {
       profile: validProfile,
       enabled: enabledRaw === 'true' && validProfile !== null,
       guestMode: guestRaw === 'true',
+      roomNoiseGate: roomGateRaw === 'true',
       threshold,
       pinHash,
     };
@@ -482,6 +489,7 @@ export function loadVoiceLockState(): VoiceLockState {
       profile: null,
       enabled: false,
       guestMode: false,
+      roomNoiseGate: false,
       threshold: VOICE_LOCK_DEFAULT_THRESHOLD,
       pinHash: undefined,
     };
@@ -502,6 +510,7 @@ export function saveVoiceLockState(state: VoiceLockState): void {
     }
     window.localStorage.setItem(STORAGE_KEY_VOICE_ENABLED, String(state.enabled));
     window.localStorage.setItem(STORAGE_KEY_VOICE_GUEST, String(state.guestMode));
+    window.localStorage.setItem(STORAGE_KEY_VOICE_ROOM_GATE, String(Boolean(state.roomNoiseGate)));
     window.localStorage.setItem(STORAGE_KEY_VOICE_THRESHOLD, String(state.threshold));
   } catch {
     // Ignore storage quota or private mode failures

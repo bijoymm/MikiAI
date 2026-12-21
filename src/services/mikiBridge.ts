@@ -212,6 +212,7 @@ export const BRIDGE_CONNECTIONS: BridgeConnectionSpec[] = [
 
 export interface RawTelemetryMessage {
   type?: unknown;
+  bridgeVersion?: unknown;
   pcOnline?: unknown;
   cpu?: unknown;
   ramPercent?: unknown;
@@ -227,6 +228,7 @@ export interface RawTelemetryMessage {
 
 export interface ParsedTelemetryUpdate {
   pcOnline: boolean;
+  bridgeVersion?: string;
   telemetry: SystemTelemetry;
 }
 
@@ -264,6 +266,10 @@ export function parseTelemetryPayload(
   }
 
   const pcOnline = typeof msg.pcOnline === 'boolean' ? msg.pcOnline : true;
+  const bridgeVersion =
+    typeof msg.bridgeVersion === 'string' && msg.bridgeVersion.trim()
+      ? msg.bridgeVersion.trim()
+      : undefined;
 
   const telemetry: SystemTelemetry = {
     ...previous,
@@ -279,7 +285,7 @@ export function parseTelemetryPayload(
     networkMbps: Math.round(finiteNumber(msg.networkMbps, previous.networkMbps, 0)),
   };
 
-  return { pcOnline, telemetry };
+  return { pcOnline, bridgeVersion, telemetry };
 }
 
 export interface BridgeAgentHandle {
@@ -295,7 +301,7 @@ export interface BridgeAgentHandle {
 }
 
 export interface TelemetrySubscriptionCallbacks {
-  onUpdate: (next: SystemTelemetry, pcOnline: boolean) => void;
+  onUpdate: (next: SystemTelemetry, pcOnline: boolean, bridgeVersion?: string) => void;
   onStatusChange?: (pcOnline: boolean) => void;
   onBridgeReady?: (handle: BridgeAgentHandle | null) => void;
   onError?: (reason: string) => void;
@@ -484,7 +490,7 @@ export function subscribeSystemTelemetry(
       if (!parsed) return;
       latest = parsed.telemetry;
       emitStatus(parsed.pcOnline);
-      callbacks.onUpdate(parsed.telemetry, parsed.pcOnline);
+      callbacks.onUpdate(parsed.telemetry, parsed.pcOnline, parsed.bridgeVersion);
     };
 
     ws.onerror = () => {

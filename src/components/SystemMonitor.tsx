@@ -28,6 +28,7 @@ interface SystemMonitorProps {
   onSaveBridgeUrls?: (next: Partial<PcBridgeUrls>) => void;
   onResetBridgeUrls?: () => void;
   onSyncRemoteUrls?: () => void;
+  bridgeVersion?: string;
 }
 
 export function SystemMonitor({
@@ -42,6 +43,7 @@ export function SystemMonitor({
   onSaveBridgeUrls,
   onResetBridgeUrls,
   onSyncRemoteUrls,
+  bridgeVersion,
 }: SystemMonitorProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [homeDraft, setHomeDraft] = useState('');
@@ -192,7 +194,7 @@ export function SystemMonitor({
         ) : null}
       </div>
 
-      {/* Subtle PC Offline — Cloud Mode Active badge */}
+      {/* Subtle PC Offline / Outdated Bridge Notice */}
       {!localPcOnline ? (
         <div
           role="status"
@@ -205,6 +207,17 @@ export function SystemMonitor({
               : `${PC_DEVICE_LABELS[activePc]} Offline — Cloud Mode`}
           </span>
         </div>
+      ) : bridgeVersion !== '2.1' ? (
+        <button
+          type="button"
+          onClick={openSettings}
+          className="mb-2 w-full flex items-center justify-between gap-2 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-left text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/20 transition-colors"
+        >
+          <span className="truncate">
+            Old miki_bridge.py ({bridgeVersion || 'v1'}) — update to v2.1 for full PC control
+          </span>
+          <Download className="h-3 w-3 shrink-0" />
+        </button>
       ) : null}
 
       <div

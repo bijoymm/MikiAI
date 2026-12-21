@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAgentCommandMessage,
+  detectBrowserCloseIntent,
+  detectDirectAppControlIntent,
+  detectMemoryAction,
   dispatchAgentCommand,
   normalizeAgentId,
   parseAgentResultMessage,
@@ -409,5 +412,120 @@ test('supports optional Antigravity fallback and app UI navigation control', asy
   );
   assert.equal(appRes.ok, true);
   assert.equal(appRes.summary, 'Executed navigate: tasks');
+});
+
+test('detects Bengali and English male/female voice switching and clear preview without word-boundary bugs', () => {
+  assert.deepEqual(detectDirectAppControlIntent('ছেলে ভয়েস করো'), { type: 'voice_gender', gender: 'male' });
+  assert.deepEqual(detectDirectAppControlIntent('পুরুষ কণ্ঠ দাও'), { type: 'voice_gender', gender: 'male' });
+  assert.deepEqual(detectDirectAppControlIntent('switch to male voice'), { type: 'voice_gender', gender: 'male' });
+  assert.deepEqual(detectDirectAppControlIntent('মেয়ে ভয়েস করো'), { type: 'voice_gender', gender: 'female' });
+  assert.deepEqual(detectDirectAppControlIntent('মেয়ে ভয়েস দাও'), { type: 'voice_gender', gender: 'female' });
+  assert.deepEqual(detectDirectAppControlIntent('নারীর কণ্ঠ অন করো'), { type: 'voice_gender', gender: 'female' });
+  assert.deepEqual(detectDirectAppControlIntent('female voice please'), { type: 'voice_gender', gender: 'female' });
+
+  assert.deepEqual(detectDirectAppControlIntent('Agent Live Preview clean করো'), { type: 'clear_preview' });
+  assert.deepEqual(detectDirectAppControlIntent('স্ক্রিন পরিষ্কার করো'), { type: 'clear_preview' });
+  assert.deepEqual(detectDirectAppControlIntent('প্রিভিউ খালি করো'), { type: 'clear_preview' });
+  assert.deepEqual(detectDirectAppControlIntent('clear live preview'), { type: 'clear_preview' });
+
+  assert.equal(detectDirectAppControlIntent('আজকের খবর বলো'), null);
+});
+
+test('saves Bengali memory notes even when action is run and recalls saved items reliably', async () => {
+  assert.equal(detectMemoryAction('run', 'আমার নাম মুন্না মনে রাখো'), 'save');
+  assert.equal(detectMemoryAction('run', 'মনে রেখো আমি ঢাকায় থাকি'), 'save');
+  assert.equal(detectMemoryAction('run', 'আমার নাম কী মনে আছে?'), 'recall');
+
+  const { memories, deps } = makeDeps();
+  const saved = await dispatchAgentCommand(
+    { agent: 'memory', action: 'run', prompt: 'আমার নাম মুন্না মনে রাখো' },
+    deps
+  );
+  assert.equal(saved.ok, true);
+  assert.ok(memories[0].content.includes('মুন্না'));
+
+  const recalled = await dispatchAgentCommand(
+    { agent: 'memory', action: 'run', prompt: 'আমার নাম কী মনে আছে?' },
+    deps
+  );
+  assert.equal(recalled.ok, true);
+  assert.ok(recalled.summary.includes('মুন্না'));
+});
+
+test('uses live person lookup instead of unrelated RSS feeds when cloud search fails', async () => {
+  const depsObj = makeDeps({
+    localPcOnline: false,
+    callCloudFallback: async (_p, opts) => {
+      if (opts?.useSearch) throw new Error('HTTP 429');
+      return { reply: 'বস, উইকিপিডিয়া অনুযায়ী ড. মুহাম্মদ ইউনূস একজন নোবেল বিজয়ী অর্থনীতিবিদ।', providerUsed: 'gemini-3.1-flash-lite' };
+    },
+    lookupEntity: async () => ({
+      found: true,
+      query: 'মুহাম্মদ ইউনূস',
+      title: 'মুহাম্মদ ইউনূস',
+      description: 'বাংলাদেশি অর্থনীতিবিদ',
+      extract: 'মুহাম্মদ ইউনূস একজন নোবেল বিজয়ী বাংলাদেশি অর্থনীতিবিদ।',
+      url: 'https://bn.wikipedia.org/wiki/মুহাম্মদ_ইউনূস',
+      source: 'Wikipedia (BN)',
+      alternatives: [],
+    }),
+    fetchLiveTrends: async () => {
+      throw new Error('Should NOT dump generic RSS trends for a person lookup!');
+    },
+  });
+
+  const res = await dispatchAgentCommand(
+    { agent: 'research', action: 'search', prompt: 'মুহাম্মদ ইউনূস সম্পর্কে বলো' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.ok(res.modelUsed.includes('Wikipedia (BN)'));
+  assert.ok(res.summary.includes('ইউনূস'));
+});
+
+test('reports honest error instead of unrelated news when a specific newspaper fails on PC bridge', async () => {
+  const depsObj = makeDeps({
+    localPcOnline: true,
+    sendPcCommand: async () => ({
+      id: 'b-fail',
+      ok: false,
+      agent: 'browser',
+      modelUsed: 'Playwright v2.1',
+      output: 'No clean article headlines extracted.',
+    }),
+    fetchLiveTrends: async () => {
+      throw new Error('Must NOT substitute unrelated BBC/Al Jazeera feeds!');
+    },
+  });
+
+  const res = await dispatchAgentCommand(
+    { agent: 'research', action: 'search', prompt: 'আমার দেশ পত্রিকার খবর বলো' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, false);
+  assert.ok(res.summary.includes('আমার দেশ'));
+  assert.ok(res.summary.includes('miki_bridge.py'));
+});
+
+test('normalizes browser close commands in Bengali and English', async () => {
+  assert.equal(detectBrowserCloseIntent('run', 'ব্রাউজার বন্ধ করো'), true);
+  assert.equal(detectBrowserCloseIntent('run', 'close chrome browser'), true);
+  assert.equal(detectBrowserCloseIntent('open', 'https://example.com'), false);
+
+  let sentAction = '';
+  const depsObj = makeDeps({
+    localPcOnline: true,
+    sendPcCommand: async (args) => {
+      sentAction = args.action;
+      return { id: 'c-1', ok: true, agent: 'browser', modelUsed: 'PC Bridge', output: 'Closed browser(s): chrome.' };
+    },
+  });
+
+  const res = await dispatchAgentCommand(
+    { agent: 'browser', action: 'run', prompt: 'ব্রাউজার বন্ধ করো' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.equal(sentAction, 'close');
 });
 

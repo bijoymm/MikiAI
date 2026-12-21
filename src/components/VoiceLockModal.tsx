@@ -9,6 +9,7 @@ import {
   Trash2,
   Unlock,
   Users,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -18,6 +19,7 @@ import {
   hashOwnerPin,
   scoreVoiceMatch,
   verifyOwnerPin,
+  VOICE_LOCK_MIN_ENROLL_FRAMES,
   VOICE_LOCK_SAMPLE_RATE,
   type VoiceBridgeResult,
   type VoiceLockState,
@@ -156,11 +158,11 @@ export function VoiceLockModal({
 
   const captureMicSeconds = async (
     durationMs: number,
-    onDone: (frames: Float32Array[], mergedPcm16Base64: string) => void
+    onDone: (frames: Float32Array[], mergedPcm16Base64: string, peakRms: number, durationSec: number) => void
   ) => {
     stopCapture();
     setProgress(0);
-    setStatusMsg('মাইকের কাছে এসে স্বাভাবিকভাবে কথা বলুন (বাংলা বা ইংরেজি)...');
+    setStatusMsg('মাইকের কাছে এসে ৪ সেকেন্ড স্বাভাবিকভাবে কথা বলুন (বাংলা বা ইংরেজি)...');
 
     if (
       typeof navigator === 'undefined' ||
@@ -207,46 +209,48 @@ export function VoiceLockModal({
 
     let ctx: AudioContext;
     try {
-      ctx = new AudioCtx({ sampleRate: VOICE_LOCK_SAMPLE_RATE });
-    } catch {
       ctx = new AudioCtx();
+    } catch {
+      stream.getTracks().forEach((t) => t.stop());
+      setStatusMsg('Could not start audio engine.');
+      setRecording(false);
+      setTesting(false);
+      return;
     }
     if (ctx.state === 'suspended') {
       try {
         await ctx.resume();
       } catch {
-        // Continue — some browsers auto-resume on audio graph connect
+        // Continue
       }
     }
 
     const source = ctx.createMediaStreamSource(stream);
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const silent = ctx.createGain();
-    silent.gain.value = 0;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+    const timeBuf = new Float32Array(analyser.fftSize);
 
-    const frames: Float32Array[] = [];
     const startMs = Date.now();
+    let peakRms = 0;
     let finished = false;
     let progressTimer: number | null = null;
     let endTimer: number | null = null;
 
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      if (progressTimer !== null) window.clearInterval(progressTimer);
-      if (endTimer !== null) window.clearTimeout(endTimer);
-      processor.onaudioprocess = null;
-      try {
-        source.disconnect();
-        processor.disconnect();
-        silent.disconnect();
-      } catch {
-        // Ignore disconnect errors
+    const splitIntoFrames = (samples16k: Float32Array): Float32Array[] => {
+      const out: Float32Array[] = [];
+      const frameLen = 1024;
+      for (let off = 0; off + 512 <= samples16k.length; off += frameLen) {
+        const slice = samples16k.subarray(off, Math.min(samples16k.length, off + frameLen));
+        const rms = computeRms(slice);
+        if (rms > peakRms) peakRms = rms;
+        const gained = applyGentleMicGain(slice, rms);
+        out.push(new Float32Array(gained));
       }
-      stream.getTracks().forEach((t) => t.stop());
-      void ctx.close().catch(() => {});
-      cleanupRef.current = null;
+      return out;
+    };
 
+    const emitDecoded = (frames: Float32Array[], durationSec: number) => {
       const totalLen = frames.reduce((acc, f) => acc + f.length, 0);
       const merged = new Float32Array(totalLen);
       let offset = 0;
@@ -260,7 +264,123 @@ export function VoiceLockModal({
       );
       setProgress(100);
       setLiveRms(0);
-      onDone(frames, base64);
+      onDone(frames, base64, peakRms, durationSec);
+    };
+
+    const cleanupMedia = () => {
+      if (progressTimer !== null) window.clearInterval(progressTimer);
+      if (endTimer !== null) window.clearTimeout(endTimer);
+      try {
+        source.disconnect();
+        analyser.disconnect();
+      } catch {
+        // Ignore
+      }
+      stream.getTracks().forEach((t) => t.stop());
+      cleanupRef.current = null;
+    };
+
+    progressTimer = window.setInterval(() => {
+      const elapsed = Date.now() - startMs;
+      setProgress(Math.min(100, Math.round((elapsed / durationMs) * 100)));
+      analyser.getFloatTimeDomainData(timeBuf);
+      const rms = computeRms(timeBuf);
+      if (rms > peakRms) peakRms = rms;
+      setLiveRms(Math.min(1, rms * 8));
+    }, 80);
+
+    // Primary bulletproof path: MediaRecorder -> decodeAudioData (works reliably on Windows Chrome/Edge!)
+    if (typeof MediaRecorder !== 'undefined') {
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+      ];
+      const mimeType = preferredTypes.find((t) => {
+        try {
+          return MediaRecorder.isTypeSupported(t);
+        } catch {
+          return false;
+        }
+      });
+
+      try {
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        const chunks: BlobPart[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onstop = () => {
+          if (finished) return;
+          finished = true;
+          const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+          cleanupMedia();
+          void (async () => {
+            try {
+              const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
+              const arrBuf = await blob.arrayBuffer();
+              const decoded = await ctx.decodeAudioData(arrBuf);
+              const rawChannel = decoded.getChannelData(0);
+              const resampled = downsampleFloat32(
+                rawChannel,
+                decoded.sampleRate || ctx.sampleRate || VOICE_LOCK_SAMPLE_RATE,
+                VOICE_LOCK_SAMPLE_RATE
+              );
+              const frames = splitIntoFrames(resampled);
+              await ctx.close().catch(() => {});
+              emitDecoded(frames, decoded.duration || elapsedSec);
+            } catch {
+              await ctx.close().catch(() => {});
+              emitDecoded([], elapsedSec);
+            }
+          })();
+        };
+
+        const stopRecorder = () => {
+          if (recorder.state !== 'inactive') {
+            try {
+              recorder.stop();
+            } catch {
+              finished = true;
+              cleanupMedia();
+              void ctx.close().catch(() => {});
+              emitDecoded([], (Date.now() - startMs) / 1000);
+            }
+          }
+        };
+
+        recorder.start(200);
+        cleanupRef.current = stopRecorder;
+        endTimer = window.setTimeout(stopRecorder, durationMs);
+        return;
+      } catch {
+        // Fall through to ScriptProcessorNode fallback below
+      }
+    }
+
+    // Fallback path when MediaRecorder is unavailable
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const silent = ctx.createGain();
+    silent.gain.value = 0;
+    const frames: Float32Array[] = [];
+
+    const finishFallback = () => {
+      if (finished) return;
+      finished = true;
+      processor.onaudioprocess = null;
+      try {
+        processor.disconnect();
+        silent.disconnect();
+      } catch {
+        // Ignore
+      }
+      const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+      cleanupMedia();
+      void ctx.close().catch(() => {});
+      emitDecoded(frames, elapsedSec);
     };
 
     processor.onaudioprocess = (ev) => {
@@ -272,24 +392,15 @@ export function VoiceLockModal({
         VOICE_LOCK_SAMPLE_RATE
       );
       const rawRms = computeRms(resampled);
-      const gained = applyGentleMicGain(resampled, rawRms);
-      frames.push(new Float32Array(gained));
-      setLiveRms(Math.min(1, computeRms(gained) * 7));
+      if (rawRms > peakRms) peakRms = rawRms;
+      frames.push(new Float32Array(applyGentleMicGain(resampled, rawRms)));
     };
 
     source.connect(processor);
     processor.connect(silent);
     silent.connect(ctx.destination);
-    cleanupRef.current = finish;
-
-    progressTimer = window.setInterval(() => {
-      const elapsed = Date.now() - startMs;
-      setProgress(Math.min(100, Math.round((elapsed / durationMs) * 100)));
-    }, 100);
-
-    endTimer = window.setTimeout(() => {
-      finish();
-    }, durationMs);
+    cleanupRef.current = finishFallback;
+    endTimer = window.setTimeout(finishFallback, durationMs);
   };
 
   const handleEnroll = async () => {
@@ -310,16 +421,17 @@ export function VoiceLockModal({
     }
 
     setRecording(true);
-    await captureMicSeconds(4200, (frames, mergedPcm16Base64) => {
+    await captureMicSeconds(4200, (frames, mergedPcm16Base64, peakRms, durationSec) => {
       setRecording(false);
       const profile: VoiceProfile | null = buildVoiceProfileFromFrames(
         frames,
         VOICE_LOCK_SAMPLE_RATE,
-        'Boss'
+        'Boss',
+        VOICE_LOCK_MIN_ENROLL_FRAMES
       );
       if (!profile) {
         setStatusMsg(
-          `Not enough clear speech detected (${frames.length} raw chunks captured). মাইক্রোফোন চেক করে একটু জোরে ও স্পষ্টভাবে ৪ সেকেন্ড কথা বলুন।`
+          `পর্যাপ্ত পরিষ্কার কণ্ঠ পাওয়া যায়নি (${durationSec.toFixed(1)}s recorded, peak RMS ${peakRms.toFixed(3)})। মাইক্রোফোনের কাছে এসে টানা ৪ সেকেন্ড জোরে ও স্পষ্টভাবে কথা বলুন (যেমন: "আমি মিকির বস, শুধু আমার কমান্ড শুনবে")।`
         );
         return;
       }
@@ -334,7 +446,7 @@ export function VoiceLockModal({
       setConfirmPin('');
       setPinUnlocked(true);
       setStatusMsg(
-        `Saved browser voiceprint (${profile.frameCount} frames, ~${profile.avgPitchHz || '?'} Hz). Owner Voice Lock + PIN এখন ON!`
+        `Saved Owner Voiceprint (${durationSec.toFixed(1)}s · ${profile.frameCount} speech frames · ~${profile.avgPitchHz || '?'} Hz). Voice Lock + PIN এখন ON! এখন "Test Match" দিয়ে চেক করুন।`
       );
 
       if (pcOnline && neuralStatus?.neuralAvailable && onEnrollNeuralPc) {
@@ -357,15 +469,15 @@ export function VoiceLockModal({
   const handleTestVoice = async () => {
     if (!state.profile) return;
     setTesting(true);
-    await captureMicSeconds(2400, (frames) => {
+    await captureMicSeconds(2400, (frames, _b64, peakRms) => {
       setTesting(false);
       const scores: number[] = [];
       for (const f of frames) {
         const res = scoreVoiceMatch(state.profile!, f, VOICE_LOCK_SAMPLE_RATE);
         if (res.active) scores.push(res.score);
       }
-      if (scores.length === 0) {
-        setStatusMsg('No speech detected during test. মাইকে একটু জোরে কথা বলুন।');
+      if (scores.length < 3) {
+        setStatusMsg(`No clear speech detected during test (peak RMS ${peakRms.toFixed(3)}). মাইকে একটু জোরে কথা বলুন।`);
         return;
       }
       const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
@@ -373,7 +485,7 @@ export function VoiceLockModal({
       setStatusMsg(
         matched
           ? `MATCHED (${Math.round(avg * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — MIKI accepts this voice.`
-          : `BLOCKED (${Math.round(avg * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — MIKI ignores this voice.`
+          : `BLOCKED (${Math.round(avg * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — MIKI ignores this voice. (নিজের ভয়েস ব্লক হলে Sensitivity একটু কমান অথবা Re-Enroll করুন।)`
       );
     });
   };
@@ -559,6 +671,27 @@ export function VoiceLockModal({
             {state.guestMode ? 'Guest Mode: ON' : 'Allow Other Voices'}
           </button>
         </div>
+
+        {/* Immediate Room Noise Filter (blocks distant bystander chatter even without a voiceprint) */}
+        <button
+          type="button"
+          onClick={() =>
+            onUpdateState({ ...state, roomNoiseGate: !state.roomNoiseGate })
+          }
+          className={`mt-2 w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+            state.roomNoiseGate
+              ? 'border-sky-400/50 bg-sky-500/18 text-sky-100'
+              : 'border-sky-400/18 bg-[#0A1324]/75 text-slate-300 hover:border-sky-400/40'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            <VolumeX className="h-3.5 w-3.5 text-sky-300" />
+            <span>Room Noise Filter (পাশের মানুষের কথা ব্লক)</span>
+          </span>
+          <span className="font-mono text-[10px] uppercase">
+            {state.roomNoiseGate ? 'ON' : 'OFF'}
+          </span>
+        </button>
 
         {/* Enrollment & Test */}
         <div className="mt-3 rounded-xl border border-sky-400/20 bg-[#0A1324]/90 p-3.5">

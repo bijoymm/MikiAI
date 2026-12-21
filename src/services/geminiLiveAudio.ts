@@ -8,6 +8,10 @@
 
 import type { VoiceState } from '../types/miki';
 import {
+  detectDirectAppControlIntent,
+  type DirectAppControlIntent,
+} from './agentDispatcher';
+import {
   detectVoiceLockCommand,
   type VoiceLockCommand,
 } from './voiceLock';
@@ -547,6 +551,8 @@ export interface GeminiLiveSessionCallbacks {
   onToolCall?: (call: ParsedLiveToolCall) => Promise<Record<string, unknown>>;
   shouldForwardMicFrame?: (samples16k: Float32Array, rms: number, nowMs: number) => boolean;
   onVoiceLockCommand?: (command: VoiceLockCommand) => void;
+  onDirectVoiceCommand?: (intent: Exclude<DirectAppControlIntent, null>) => void;
+  getInitialContext?: () => string;
   onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
   onError?: (message: string) => void;
   onClose?: () => void;
@@ -576,6 +582,10 @@ export class GeminiLiveAudioClient {
   private peakRmsWindow = 0;
   private outgoingChunksSent = 0;
   private debugSenderFn: ((text: string) => boolean) | null = null;
+  private lastDirectCmdAt = 0;
+  private lastDirectCmdKey = '';
+  private recentInputWindow = '';
+  private recentInputResetAt = 0;
 
   constructor(callbacks: GeminiLiveSessionCallbacks) {
     this.callbacks = callbacks;
@@ -737,6 +747,27 @@ export class GeminiLiveAudioClient {
         const sender = (text: string) => this.sendTextTurn(text);
         this.debugSenderFn = sender;
         (window as MikiDebugWindow).__mikiSendText = sender;
+      }
+      // Seed saved operator memories & today's date silently into the live session context
+      const initialContext = this.callbacks.getInitialContext?.()?.trim();
+      if (initialContext) {
+        try {
+          ws.send(
+            JSON.stringify({
+              clientContent: {
+                turns: [
+                  {
+                    role: 'user',
+                    parts: [{ text: initialContext }],
+                  },
+                ],
+                turnComplete: false,
+              },
+            })
+          );
+        } catch {
+          // Ignore context seeding failure
+        }
       }
       this.startMicStreaming(ws);
       this.setState('listening');
@@ -920,10 +951,38 @@ export class GeminiLiveAudioClient {
 
     if (parsed.inputTranscript) {
       this.callbacks.onTranscript?.(parsed.inputTranscript, 'operator');
-      const lockCmd = detectVoiceLockCommand(parsed.inputTranscript);
+      const nowMs = Date.now();
+      if (nowMs > this.recentInputResetAt) {
+        this.recentInputWindow = parsed.inputTranscript;
+      } else {
+        this.recentInputWindow = `${this.recentInputWindow} ${parsed.inputTranscript}`.slice(-180);
+      }
+      this.recentInputResetAt = nowMs + 4500;
+
+      const lockCmd =
+        detectVoiceLockCommand(parsed.inputTranscript) ??
+        detectVoiceLockCommand(this.recentInputWindow);
       if (lockCmd && this.callbacks.onVoiceLockCommand) {
         this.callbacks.onVoiceLockCommand(lockCmd);
+        this.recentInputWindow = '';
       }
+
+      const directCmd =
+        detectDirectAppControlIntent(parsed.inputTranscript) ??
+        detectDirectAppControlIntent(this.recentInputWindow);
+      if (directCmd && this.callbacks.onDirectVoiceCommand) {
+        const cmdKey =
+          directCmd.type === 'voice_gender'
+            ? `voice:${directCmd.gender}`
+            : directCmd.type;
+        if (cmdKey !== this.lastDirectCmdKey || nowMs - this.lastDirectCmdAt > 2500) {
+          this.lastDirectCmdKey = cmdKey;
+          this.lastDirectCmdAt = nowMs;
+          this.recentInputWindow = '';
+          this.callbacks.onDirectVoiceCommand(directCmd);
+        }
+      }
+
       const command = detectVoiceMuteCommand(parsed.inputTranscript);
       if (command === 'mute') {
         this.setMutedByVoice(true);

@@ -46,6 +46,7 @@ import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
 import { callCloudFallback, routeGeneralCommand } from './services/aiRouter';
 import {
   AGENT_DISPLAY_NAMES,
+  detectDirectAppControlIntent,
   dispatchAgentCommand,
   type MikiAgentId,
   parseAgentToolCallArgs,
@@ -65,6 +66,7 @@ import {
   scoreVoiceMatch,
   VOICE_LOCK_HOLD_MS,
   VOICE_LOCK_MIN_RMS,
+  VOICE_LOCK_ROOM_GATE_RMS,
   type VoiceBridgeResult,
   type VoiceLockState,
 } from './services/voiceLock';
@@ -185,6 +187,7 @@ export default function App() {
     loadBridgeUrlOverrides()
   );
   const [localPcOnline, setLocalPcOnline] = useState(false);
+  const [bridgeVersion, setBridgeVersion] = useState<string | undefined>(undefined);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [latestPreviewItem, setLatestPreviewItem] = useState<PreviewItem | null>(null);
   const [previewHistory, setPreviewHistory] = useState<PreviewItem[]>([]);
@@ -312,6 +315,12 @@ export default function App() {
     });
   }, []);
 
+  const handleClearPreview = useCallback(() => {
+    setLatestPreviewItem(null);
+    setPreviewHistory([]);
+    pushLog('OK', 'MIKI', 'Cleared Agent Live Preview.');
+  }, [pushLog]);
+
   // Periodically sync auto-registered Home & Office PC URLs from the Cloudflare Worker
   const refreshRemotePcUrls = useCallback(async (manual = false) => {
     const fetched = await fetchRemotePcUrls();
@@ -430,17 +439,19 @@ export default function App() {
         subscribeSystemTelemetry(
           INITIAL_TELEMETRY,
           {
-            onUpdate: (next, pcOnline) => {
+            onUpdate: (next, pcOnline, version) => {
               lastErrors[dev] = '';
               deviceOnline[dev] = pcOnline;
               // Only update visible telemetry from the active/connected device
               if (!currentConnectedDevice || currentConnectedDevice === dev || !deviceOnline[currentConnectedDevice]) {
                 setTelemetry(next);
+                setBridgeVersion(version);
               }
               syncAggregateStatus();
             },
             onStatusChange: (online) => {
               if (online) lastErrors[dev] = '';
+              else setBridgeVersion(undefined);
               deviceOnline[dev] = online;
               syncAggregateStatus();
             },
@@ -565,6 +576,25 @@ export default function App() {
 
       const client = new GeminiLiveAudioClient({
         voiceGender: gender,
+        getInitialContext: () => {
+          const todayIso = new Date().toISOString().slice(0, 10);
+          const savedMemories = memoriesRef.current
+            .slice(0, 15)
+            .map((m) => `- ${m.title}: ${m.content}`)
+            .join('\n');
+          return [
+            `[SYSTEM CONTEXT - DO NOT REPLY TO THIS NOTE]`,
+            `Today's date is ${todayIso}. Address the user warmly as "বস" (Boss) in Bengali.`,
+            `Always call run_agent when the user asks to:`,
+            `- Save or recall any personal fact/memory (agent="memory", action="save" or "recall").`,
+            `- Look up any person, news, newspaper, or current fact (agent="research" or "browser"). Never guess old facts from pre-2026 memory.`,
+            `- Open/close browser or control PC apps/volume/lock (agent="browser" or "system").`,
+            `- Clear Agent Live Preview or switch Male/Female voice (agent="app").`,
+            savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+        },
         onStateChange: (next) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           setVoiceState(next);
@@ -860,17 +890,24 @@ export default function App() {
             callCloudFallback: (prompt, options) =>
               callCloudFallback(prompt, undefined, undefined, options),
             onAppControl: (action, prompt) => {
+              const directIntent = detectDirectAppControlIntent(`${action} ${prompt}`);
+              if (directIntent?.type === 'clear_preview') {
+                handleClearPreview();
+                return { ok: true, summary: 'Cleared Agent Live Preview screen.' };
+              }
+              if (directIntent?.type === 'voice_gender') {
+                voiceGenderActionRef.current?.(directIntent.gender);
+                return {
+                  ok: true,
+                  summary:
+                    directIntent.gender === 'male'
+                      ? 'Switched voice to Male (Charon).'
+                      : 'Switched voice to Female (Aoede).',
+                };
+              }
               const p = `${action} ${prompt}`.toLowerCase();
-              if (/\b(male|purush|ছেলে|charon|পুরুষ)\b/.test(p)) {
-                voiceGenderActionRef.current?.('male');
-                return { ok: true, summary: 'Switched voice to Male (Charon).' };
-              }
-              if (/\b(female|mey|নারী|মেয়ে|aoede|মহিলা)\b/.test(p)) {
-                voiceGenderActionRef.current?.('female');
-                return { ok: true, summary: 'Switched voice to Female (Aoede).' };
-              }
               if (/\b(focus)\b/.test(p)) {
-                const enable = !/\b(off|disable|bandho|বন্ধ)\b/.test(p);
+                const enable = !/\b(off|disable|bandho)\b/.test(p) && !p.includes('বন্ধ');
                 setFocusMode((prev) => (/\b(toggle)\b/.test(p) ? !prev : enable));
                 return {
                   ok: true,
@@ -968,11 +1005,26 @@ export default function App() {
         },
         shouldForwardMicFrame: (samples16k, rms, nowMs) => {
           const lock = voiceLockRef.current;
+
+          // Immediate Room Noise Filter (blocks quiet distant chatter even before enrolling a voiceprint)
+          if (lock.roomNoiseGate && !lock.guestMode) {
+            if (rms >= VOICE_LOCK_ROOM_GATE_RMS) {
+              if (!lock.enabled || !lock.profile) {
+                voiceVerifiedHoldUntilRef.current = nowMs + VOICE_LOCK_HOLD_MS;
+              }
+            } else if (!lock.enabled || !lock.profile) {
+              return nowMs <= voiceVerifiedHoldUntilRef.current;
+            }
+          }
+
           if (!lock.enabled || !lock.profile || lock.guestMode) {
             return true;
           }
 
-          if (rms >= VOICE_LOCK_MIN_RMS) {
+          const effectiveMinRms = lock.roomNoiseGate
+            ? VOICE_LOCK_ROOM_GATE_RMS
+            : VOICE_LOCK_MIN_RMS;
+          if (rms >= effectiveMinRms) {
             const match = scoreVoiceMatch(lock.profile, samples16k);
             if (match.active && match.score >= lock.threshold) {
               voiceVerifiedHoldUntilRef.current = nowMs + VOICE_LOCK_HOLD_MS;
@@ -1046,6 +1098,15 @@ export default function App() {
 
           return nowMs <= voiceVerifiedHoldUntilRef.current;
         },
+        onDirectVoiceCommand: (intent) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          if (intent.type === 'clear_preview') {
+            handleClearPreview();
+            setLastTranscript('Agent Live Preview cleared.');
+          } else if (intent.type === 'voice_gender') {
+            voiceGenderActionRef.current?.(intent.gender);
+          }
+        },
         onVoiceLockCommand: (command) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           if (command === 'guest_on') {
@@ -1080,7 +1141,7 @@ export default function App() {
       liveClientRef.current = client;
       void client.start();
     },
-    [pushLog, stopVoiceSession, upsertPreviewItem]
+    [handleClearPreview, pushLog, stopVoiceSession, upsertPreviewItem]
   );
 
   const handleQuickLiveFeed = useCallback(
@@ -1529,6 +1590,7 @@ export default function App() {
                       onSyncRemoteUrls={() => {
                         void refreshRemotePcUrls(true);
                       }}
+                      bridgeVersion={bridgeVersion}
                     />
                     <MemoryInsights
                       growth={memoryGrowth}
@@ -1566,6 +1628,7 @@ export default function App() {
                         const cat = latestPreviewItem?.category ?? 'all';
                         void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat, true);
                       }}
+                      onClearPreview={handleClearPreview}
                       onOpenConversations={() => setActiveSection('conversations')}
                     />
                   </div>
