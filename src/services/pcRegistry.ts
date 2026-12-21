@@ -125,10 +125,13 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 import webbrowser
 
 import psutil
 import websockets
+
+warnings.filterwarnings("ignore", category=FutureWarning)
 
 try:
     import pynvml
@@ -149,16 +152,32 @@ DEVICE_NAME = "home"
 LAST_NET = psutil.net_io_counters()
 
 
+def get_disk_root():
+    if os.name == "nt":
+        drive = os.path.splitdrive(os.getcwd())[0] or "C:"
+        return f"{drive}\\\\"
+    return "/"
+
+
 def collect_telemetry():
     global LAST_NET
     cpu = psutil.cpu_percent(interval=None)
     vm = psutil.virtual_memory()
-    disk = psutil.disk_usage(os.path.splitdrive(os.getcwd())[0] + "\\\\" if os.name == "nt" else "/")
+    try:
+        disk = psutil.disk_usage(get_disk_root())
+        disk_pct = round(disk.percent, 1)
+        disk_used = round(disk.used / (1024 ** 3), 1)
+        disk_total = round(disk.total / (1024 ** 3), 1)
+    except Exception:
+        disk_pct, disk_used, disk_total = 0, 0, 0
 
-    now_net = psutil.net_io_counters()
-    delta_bytes = max(0, (now_net.bytes_recv + now_net.bytes_sent) - (LAST_NET.bytes_recv + LAST_NET.bytes_sent))
-    LAST_NET = now_net
-    mbps = round((delta_bytes * 8) / 1_000_000, 1)
+    try:
+        now_net = psutil.net_io_counters()
+        delta_bytes = max(0, (now_net.bytes_recv + now_net.bytes_sent) - (LAST_NET.bytes_recv + LAST_NET.bytes_sent))
+        LAST_NET = now_net
+        mbps = round((delta_bytes * 8) / 1_000_000, 1)
+    except Exception:
+        mbps = 0
 
     gpu_util, gpu_temp = 0, 0
     if GPU_HANDLE and pynvml:
@@ -177,9 +196,9 @@ def collect_telemetry():
         "ramPercent": round(vm.percent, 1),
         "ramUsedGB": round(vm.used / (1024 ** 3), 1),
         "ramTotalGB": round(vm.total / (1024 ** 3), 1),
-        "diskPercent": round(disk.percent, 1),
-        "diskUsedGB": round(disk.used / (1024 ** 3), 1),
-        "diskTotalGB": round(disk.total / (1024 ** 3), 1),
+        "diskPercent": disk_pct,
+        "diskUsedGB": disk_used,
+        "diskTotalGB": disk_total,
         "gpuUtil": gpu_util,
         "gpuTemp": gpu_temp,
         "networkMbps": mbps,
@@ -204,7 +223,6 @@ async def run_ollama(prompt: str):
 
 
 async def run_browser_agent(prompt: str, url: str | None = None):
-    # Preferred: Autonomous Browser Use with free Google AI Studio key
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
@@ -219,7 +237,6 @@ async def run_browser_agent(prompt: str, url: str | None = None):
         except Exception as exc:
             print(f"[Browser Use fallback] {exc}", file=sys.stderr)
 
-    # Safe fallback: Open target URL directly in default browser
     if url and (url.startswith("https://") or url.startswith("http://")):
         webbrowser.open(url)
         return True, f"{DEVICE_NAME.title()} PC Browser", f"Opened {url} on {DEVICE_NAME.title()} PC."
@@ -269,8 +286,19 @@ async def handle_command(msg: dict):
 
 
 async def telemetry_loop(ws):
+    first = True
     while True:
-        await ws.send(json.dumps(collect_telemetry()))
+        try:
+            payload = collect_telemetry()
+            await ws.send(json.dumps(payload))
+            if first:
+                print(f"[MIKI] Telemetry active: CPU {payload['cpu']}% | RAM {payload['ramPercent']}% | GPU {payload['gpuTemp']}C")
+                first = False
+        except websockets.ConnectionClosed:
+            break
+        except Exception as exc:
+            print(f"[MIKI Telemetry Error] {exc}", file=sys.stderr)
+            break
         await asyncio.sleep(2)
 
 
@@ -286,16 +314,24 @@ async def client_handler(ws):
             if msg.get("type") == "agent_command":
                 res = await handle_command(msg)
                 await ws.send(json.dumps(res))
-    except websockets.ConnectionClosed:
-        pass
+    except websockets.ConnectionClosed as cc:
+        print(f"[MIKI] Dashboard disconnected (code={cc.code}, reason={cc.reason}).")
+    except Exception as exc:
+        print(f"[MIKI Handler Error] {exc}", file=sys.stderr)
     finally:
         sender.cancel()
-        print("[MIKI] Dashboard disconnected.")
 
 
 async def main(port: int):
     print(f"[MIKI] {DEVICE_NAME.upper()} PC WebSocket Bridge listening on ws://127.0.0.1:{port}")
-    async with websockets.serve(client_handler, "127.0.0.1", port, ping_interval=20, ping_timeout=20):
+    async with websockets.serve(
+        client_handler,
+        "127.0.0.1",
+        port,
+        ping_interval=25,
+        ping_timeout=60,
+        max_size=None,
+    ):
         await asyncio.Future()
 
 
@@ -342,8 +378,8 @@ echo [2/3] Starting miki_bridge.py for ${label}...
 start "MIKI Bridge (${label})" /min python "%~dp0miki_bridge.py" --device ${device} --port 8765
 timeout /t 2 /nobreak >nul
 
-:: 3. Start Cloudflare Tunnel and auto-register the wss:// URL with MIKI Worker!
-echo [3/3] Opening Cloudflare Tunnel & auto-registering URL with MIKI...
+:: 3. Start Cloudflare Tunnel (HTTP2 for stable WebSockets) and auto-register wss:// URL
+echo [3/3] Opening Cloudflare Tunnel ^& auto-registering URL with MIKI...
 where cloudflared >nul 2>nul
 if errorlevel 1 (
   echo [ERROR] cloudflared not found! Install from: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
@@ -354,7 +390,7 @@ if errorlevel 1 (
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$log = Join-Path $env:TEMP 'miki_tunnel_${device}.log'; " ^
   "if (Test-Path $log) { Remove-Item $log -Force }; " ^
-  "$proc = Start-Process -FilePath 'cloudflared' -ArgumentList 'tunnel','--url','http://127.0.0.1:8765','--logfile',$log -PassThru -WindowStyle Minimized; " ^
+  "$proc = Start-Process -FilePath 'cloudflared' -ArgumentList 'tunnel','--protocol','http2','--url','http://127.0.0.1:8765','--logfile',$log -PassThru -WindowStyle Minimized; " ^
   "Write-Host 'Waiting for live tunnel URL...' -ForegroundColor Cyan; " ^
   "$found = ''; " ^
   "for ($i=0; $i -lt 45; $i++) { " ^

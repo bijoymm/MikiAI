@@ -285,7 +285,12 @@ export default function App() {
   const refreshRemotePcUrls = useCallback(async (manual = false) => {
     const fetched = await fetchRemotePcUrls();
     if (fetched.home || fetched.office) {
-      setRemotePcUrls(fetched);
+      setRemotePcUrls((prev) => {
+        if (prev.home === fetched.home && prev.office === fetched.office) {
+          return prev;
+        }
+        return fetched;
+      });
       if (manual) {
         pushLog('OK', 'MIKI', 'Synced latest Home & Office PC URLs.');
       }
@@ -303,10 +308,17 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [session, refreshRemotePcUrls]);
 
+  const homeBridgeUrl = bridgeUrls.home;
+  const officeBridgeUrl = bridgeUrls.office;
+
   // Subscribe to Home & Office PC bridges (in 'auto' mode, connects to whichever PC is live!)
   useEffect(() => {
     if (!session) return;
 
+    const urlByDevice: Record<PcDeviceId, string> = {
+      home: homeBridgeUrl,
+      office: officeBridgeUrl,
+    };
     const targetDevices: PcDeviceId[] =
       pcMode === 'auto' ? ['home', 'office'] : [pcMode];
 
@@ -372,7 +384,7 @@ export default function App() {
     let anyUrl = false;
 
     for (const dev of targetDevices) {
-      const url = bridgeUrls[dev];
+      const url = urlByDevice[dev];
       if (!url) continue;
       anyUrl = true;
 
@@ -420,7 +432,7 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [session, pcMode, bridgeUrls, bridgeReconnectNonce, pushLog]);
+  }, [session, pcMode, homeBridgeUrl, officeBridgeUrl, bridgeReconnectNonce, pushLog]);
 
   const clearVoiceTimers = useCallback(() => {
     voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
