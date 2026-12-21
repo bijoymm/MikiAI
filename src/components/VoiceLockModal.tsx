@@ -1,10 +1,13 @@
 import {
   Check,
   Copy,
+  KeyRound,
+  Lock,
   Mic,
   Shield,
   ShieldCheck,
   Trash2,
+  Unlock,
   Users,
   X,
 } from 'lucide-react';
@@ -12,13 +15,21 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   buildVoiceProfileFromFrames,
+  hashOwnerPin,
   scoreVoiceMatch,
+  verifyOwnerPin,
   VOICE_LOCK_SAMPLE_RATE,
   type VoiceBridgeResult,
   type VoiceLockState,
   type VoiceProfile,
 } from '../services/voiceLock';
-import { bytesToBase64, downsampleFloat32, float32ToInt16Pcm } from '../services/geminiLiveAudio';
+import {
+  applyGentleMicGain,
+  bytesToBase64,
+  computeRms,
+  downsampleFloat32,
+  float32ToInt16Pcm,
+} from '../services/geminiLiveAudio';
 
 interface VoiceLockModalProps {
   open: boolean;
@@ -51,16 +62,42 @@ export function VoiceLockModal({
   const [liveRms, setLiveRms] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  // Owner PIN security gate (prevents anyone on an open logged-in browser from deleting/replacing owner voice)
+  const [pinUnlocked, setPinUnlocked] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [pinError, setPinError] = useState('');
+
   const cleanupRef = useRef<(() => void) | null>(null);
+  const onCheckNeuralStatusRef = useRef(onCheckNeuralStatus);
 
   useEffect(() => {
-    if (!open) return;
-    onCheckNeuralStatus?.();
+    onCheckNeuralStatusRef.current = onCheckNeuralStatus;
+  }, [onCheckNeuralStatus]);
+
+  // STRICTLY keyed on `[open]` so re-renders (recording progress, telemetry ticks, etc.)
+  // NEVER cancel an active 4-second microphone recording!
+  useEffect(() => {
+    if (!open) {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      setPinUnlocked(false);
+      setPinInput('');
+      setPinError('');
+      setRecording(false);
+      setTesting(false);
+      setProgress(0);
+      setLiveRms(0);
+      return;
+    }
+    onCheckNeuralStatusRef.current?.();
     return () => {
       cleanupRef.current?.();
       cleanupRef.current = null;
     };
-  }, [open, onCheckNeuralStatus]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -73,6 +110,9 @@ export function VoiceLockModal({
 
   if (!open || typeof document === 'undefined') return null;
 
+  const hasExistingPin = Boolean(state.pinHash);
+  const controlsProtected = hasExistingPin && !pinUnlocked;
+
   const stopCapture = () => {
     cleanupRef.current?.();
     cleanupRef.current = null;
@@ -81,24 +121,77 @@ export function VoiceLockModal({
     setLiveRms(0);
   };
 
+  const handleUnlockWithPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+    const ok = await verifyOwnerPin(pinInput, state.pinHash);
+    if (!ok) {
+      setPinError('ভুল PIN! সঠিক Owner PIN দিন।');
+      return;
+    }
+    setPinUnlocked(true);
+    setPinInput('');
+    setStatusMsg('Settings unlocked for this session. Closing this window locks it again.');
+  };
+
+  const handleSetOwnerPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+    const clean = newPin.trim();
+    if (!/^\d{4,8}$/.test(clean)) {
+      setPinError('PIN অবশ্যই ৪ থেকে ৮ সংখ্যার হতে হবে।');
+      return;
+    }
+    if (clean !== confirmPin.trim()) {
+      setPinError('দুটি PIN মেলেনি।');
+      return;
+    }
+    const pinHash = await hashOwnerPin(clean);
+    onUpdateState({ ...state, pinHash });
+    setNewPin('');
+    setConfirmPin('');
+    setPinUnlocked(true);
+    setStatusMsg('Owner PIN saved! এখন আপনার ভয়েস ছাড়া কেউ ডিলিট বা পরিবর্তন করতে পারবে না।');
+  };
+
   const captureMicSeconds = async (
     durationMs: number,
     onDone: (frames: Float32Array[], mergedPcm16Base64: string) => void
   ) => {
     stopCapture();
     setProgress(0);
-    setStatusMsg('Speak normally in Bengali or English...');
+    setStatusMsg('মাইকের কাছে এসে স্বাভাবিকভাবে কথা বলুন (বাংলা বা ইংরেজি)...');
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      setStatusMsg('Microphone access is unavailable in this browser context.');
+      setRecording(false);
+      setTesting(false);
+      return;
+    }
 
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
       });
     } catch {
-      setStatusMsg('Microphone permission denied.');
-      setRecording(false);
-      setTesting(false);
-      return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch {
+        setStatusMsg('Microphone permission denied. ব্রাউজারে মাইক্রোফোন Allow করুন।');
+        setRecording(false);
+        setTesting(false);
+        return;
+      }
     }
 
     const AudioCtx =
@@ -107,10 +200,25 @@ export function VoiceLockModal({
     if (!AudioCtx) {
       stream.getTracks().forEach((t) => t.stop());
       setStatusMsg('Web Audio API is unavailable in this browser.');
+      setRecording(false);
+      setTesting(false);
       return;
     }
 
-    const ctx = new AudioCtx({ sampleRate: VOICE_LOCK_SAMPLE_RATE });
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ sampleRate: VOICE_LOCK_SAMPLE_RATE });
+    } catch {
+      ctx = new AudioCtx();
+    }
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Continue — some browsers auto-resume on audio graph connect
+      }
+    }
+
     const source = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     const silent = ctx.createGain();
@@ -119,10 +227,14 @@ export function VoiceLockModal({
     const frames: Float32Array[] = [];
     const startMs = Date.now();
     let finished = false;
+    let progressTimer: number | null = null;
+    let endTimer: number | null = null;
 
     const finish = () => {
       if (finished) return;
       finished = true;
+      if (progressTimer !== null) window.clearInterval(progressTimer);
+      if (endTimer !== null) window.clearTimeout(endTimer);
       processor.onaudioprocess = null;
       try {
         source.disconnect();
@@ -135,7 +247,6 @@ export function VoiceLockModal({
       void ctx.close().catch(() => {});
       cleanupRef.current = null;
 
-      // Merge Float32 frames into 16kHz PCM16 base64 for optional neural enrollment
       const totalLen = frames.reduce((acc, f) => acc + f.length, 0);
       const merged = new Float32Array(totalLen);
       let offset = 0;
@@ -153,32 +264,51 @@ export function VoiceLockModal({
     };
 
     processor.onaudioprocess = (ev) => {
+      if (finished) return;
       const ch = ev.inputBuffer.getChannelData(0);
       const resampled = downsampleFloat32(
         ch,
         ev.inputBuffer.sampleRate || ctx.sampleRate || VOICE_LOCK_SAMPLE_RATE,
         VOICE_LOCK_SAMPLE_RATE
       );
-      frames.push(new Float32Array(resampled));
-
-      let sumSq = 0;
-      for (let i = 0; i < resampled.length; i++) sumSq += resampled[i] * resampled[i];
-      setLiveRms(Math.min(1, Math.sqrt(sumSq / Math.max(1, resampled.length)) * 8));
-
-      const elapsed = Date.now() - startMs;
-      setProgress(Math.min(100, Math.round((elapsed / durationMs) * 100)));
-      if (elapsed >= durationMs) {
-        finish();
-      }
+      const rawRms = computeRms(resampled);
+      const gained = applyGentleMicGain(resampled, rawRms);
+      frames.push(new Float32Array(gained));
+      setLiveRms(Math.min(1, computeRms(gained) * 7));
     };
 
     source.connect(processor);
     processor.connect(silent);
     silent.connect(ctx.destination);
     cleanupRef.current = finish;
+
+    progressTimer = window.setInterval(() => {
+      const elapsed = Date.now() - startMs;
+      setProgress(Math.min(100, Math.round((elapsed / durationMs) * 100)));
+    }, 100);
+
+    endTimer = window.setTimeout(() => {
+      finish();
+    }, durationMs);
   };
 
   const handleEnroll = async () => {
+    if (controlsProtected) return;
+    if (!hasExistingPin && !/^\d{4,8}$/.test(newPin.trim())) {
+      setPinError('প্রথমে একটি ৪–৮ সংখ্যার Owner PIN সেট করুন (যাতে অন্য কেউ আপনার ভয়েস মুছে ফেলতে না পারে)।');
+      return;
+    }
+
+    let nextPinHash = state.pinHash;
+    if (!hasExistingPin) {
+      if (newPin.trim() !== confirmPin.trim()) {
+        setPinError('দুটি PIN মেলেনি।');
+        return;
+      }
+      nextPinHash = await hashOwnerPin(newPin.trim());
+      setPinError('');
+    }
+
     setRecording(true);
     await captureMicSeconds(4200, (frames, mergedPcm16Base64) => {
       setRecording(false);
@@ -188,7 +318,9 @@ export function VoiceLockModal({
         'Boss'
       );
       if (!profile) {
-        setStatusMsg('Not enough clear speech detected — speak closer to the mic and try again.');
+        setStatusMsg(
+          `Not enough clear speech detected (${frames.length} raw chunks captured). মাইক্রোফোন চেক করে একটু জোরে ও স্পষ্টভাবে ৪ সেকেন্ড কথা বলুন।`
+        );
         return;
       }
       onUpdateState({
@@ -196,12 +328,15 @@ export function VoiceLockModal({
         profile,
         enabled: true,
         guestMode: false,
+        pinHash: nextPinHash,
       });
+      setNewPin('');
+      setConfirmPin('');
+      setPinUnlocked(true);
       setStatusMsg(
-        `Saved browser voiceprint (${profile.frameCount} frames, ~${profile.avgPitchHz || '?'} Hz). Voice Lock is now ON!`
+        `Saved browser voiceprint (${profile.frameCount} frames, ~${profile.avgPitchHz || '?'} Hz). Owner Voice Lock + PIN এখন ON!`
       );
 
-      // If Home/Office PC bridge has Resemblyzer neural engine installed, enroll there too automatically!
       if (pcOnline && neuralStatus?.neuralAvailable && onEnrollNeuralPc) {
         setStatusMsg('Browser voiceprint saved! Syncing neural voiceprint to PC bridge...');
         void onEnrollNeuralPc(mergedPcm16Base64)
@@ -222,7 +357,7 @@ export function VoiceLockModal({
   const handleTestVoice = async () => {
     if (!state.profile) return;
     setTesting(true);
-    await captureMicSeconds(2200, (frames) => {
+    await captureMicSeconds(2400, (frames) => {
       setTesting(false);
       const scores: number[] = [];
       for (const f of frames) {
@@ -230,7 +365,7 @@ export function VoiceLockModal({
         if (res.active) scores.push(res.score);
       }
       if (scores.length === 0) {
-        setStatusMsg('No speech detected during test.');
+        setStatusMsg('No speech detected during test. মাইকে একটু জোরে কথা বলুন।');
         return;
       }
       const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
@@ -244,15 +379,18 @@ export function VoiceLockModal({
   };
 
   const handleClear = () => {
+    if (controlsProtected) return;
     stopCapture();
     onUpdateState({
       ...state,
       profile: null,
       enabled: false,
       guestMode: false,
+      pinHash: undefined,
     });
+    setPinUnlocked(false);
     void onClearNeuralPc?.();
-    setStatusMsg('Voiceprint cleared. MIKI accepts any voice until re-enrolled.');
+    setStatusMsg('Voiceprint & Owner PIN cleared.');
   };
 
   const handleCopyCmd = () => {
@@ -286,11 +424,11 @@ export function VoiceLockModal({
                 <Shield className="h-5 w-5 text-sky-300" />
               )}
               <h2 id="voice-lock-title" className="text-base font-bold text-slate-100">
-                Owner Voice Lock &amp; Guest Mode
+                Owner Voice Lock &amp; PIN Protection
               </h2>
             </div>
             <p className="mt-1 text-[11px] text-slate-400">
-              শুধু আপনার ভয়েসেই MIKI কমান্ড নেবে যতক্ষণ না আপনি অন্য ভয়েস অ্যালাও করেন।
+              শুধু আপনার ভয়েসেই MIKI কমান্ড নেবে, আর Owner PIN ছাড়া কেউ আপনার ভয়েস মুছতে বা বদলাতে পারবে না।
             </p>
           </div>
           <button
@@ -303,11 +441,94 @@ export function VoiceLockModal({
           </button>
         </div>
 
+        {/* OWNER PIN PROTECTION GATE */}
+        {controlsProtected ? (
+          <form
+            onSubmit={(e) => void handleUnlockWithPin(e)}
+            className="mt-4 rounded-xl border border-amber-400/35 bg-amber-500/8 p-3.5"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+              <Lock className="h-4 w-4" />
+              <span>Owner PIN Required to Edit or Delete Voiceprint</span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-300/90">
+              লগইন খোলা থাকলেও অন্য কেউ যাতে আপনার ভয়েস ডিলিট বা পরিবর্তন করতে না পারে, তাই সেটিংস লক করা আছে।
+            </p>
+            <div className="mt-2.5 flex items-center gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                placeholder="Enter Owner PIN"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                className="flex-1 rounded-lg border border-sky-400/25 bg-[#060D1A] px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/45 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 whitespace-nowrap"
+              >
+                <Unlock className="h-3.5 w-3.5" />
+                Unlock
+              </button>
+            </div>
+            {pinError ? <p className="mt-1.5 text-[11px] text-rose-300">{pinError}</p> : null}
+          </form>
+        ) : !hasExistingPin ? (
+          <form
+            onSubmit={(e) => void handleSetOwnerPin(e)}
+            className="mt-4 rounded-xl border border-sky-400/25 bg-[#0A1324]/90 p-3.5"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-sky-200">
+              <KeyRound className="h-4 w-4" />
+              <span>Step 1: Set Owner PIN (4–8 digits)</span>
+            </div>
+            <p className="mt-1 text-[10.5px] text-slate-400">
+              এই PIN ছাড়া লগইন করা ব্রাউজারেও কেউ আপনার ভয়েস ডিলিট বা পরিবর্তন করতে পারবে না।
+            </p>
+            <div className="mt-2.5 grid grid-cols-2 gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                placeholder="New PIN (e.g. 4829)"
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value)}
+                className="rounded-lg border border-sky-400/25 bg-[#060D1A] px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              />
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                placeholder="Confirm PIN"
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value)}
+                className="rounded-lg border border-sky-400/25 bg-[#060D1A] px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+            {pinError ? <p className="mt-1.5 text-[11px] text-rose-300">{pinError}</p> : null}
+          </form>
+        ) : (
+          <div className="mt-4 flex items-center justify-between rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Unlock className="h-3.5 w-3.5" />
+              PIN verified — editing unlocked until you close this dialog.
+            </span>
+            <button
+              type="button"
+              onClick={() => setPinUnlocked(false)}
+              className="rounded border border-emerald-400/35 px-2 py-0.5 font-mono text-[10px] hover:bg-emerald-500/20"
+            >
+              Lock Now
+            </button>
+          </div>
+        )}
+
         {/* Mode Toggles */}
-        <div className="mt-4 grid grid-cols-2 gap-2.5">
+        <div className="mt-3 grid grid-cols-2 gap-2.5">
           <button
             type="button"
-            disabled={!state.profile}
+            disabled={!state.profile || controlsProtected}
             onClick={() =>
               onUpdateState({
                 ...state,
@@ -326,8 +547,9 @@ export function VoiceLockModal({
           </button>
           <button
             type="button"
+            disabled={controlsProtected}
             onClick={() => onUpdateState({ ...state, guestMode: !state.guestMode })}
-            className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors ${
+            className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors disabled:opacity-40 ${
               state.guestMode
                 ? 'border-amber-400/50 bg-amber-500/18 text-amber-200'
                 : 'border-sky-400/20 bg-[#0A1324] text-slate-300 hover:border-amber-400/40'
@@ -339,10 +561,10 @@ export function VoiceLockModal({
         </div>
 
         {/* Enrollment & Test */}
-        <div className="mt-4 rounded-xl border border-sky-400/20 bg-[#0A1324]/90 p-3.5">
+        <div className="mt-3 rounded-xl border border-sky-400/20 bg-[#0A1324]/90 p-3.5">
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-sky-300">
-              1. Browser Voiceprint (Free · Instant)
+              {hasExistingPin ? 'Browser Voiceprint' : 'Step 2: Record Browser Voiceprint (4s)'}
             </span>
             <span className="font-mono text-[10px] text-slate-400">
               {state.profile
@@ -355,15 +577,15 @@ export function VoiceLockModal({
             <button
               type="button"
               onClick={recording ? stopCapture : () => void handleEnroll()}
-              disabled={testing}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              disabled={testing || controlsProtected}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
                 recording
                   ? 'border-rose-400/50 bg-rose-500/20 text-rose-200'
                   : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
               }`}
             >
               <Mic className="h-3.5 w-3.5" />
-              {recording ? 'Recording...' : state.profile ? 'Re-Enroll (4s)' : 'Record My Voice (4s)'}
+              {recording ? 'Stop Recording' : state.profile ? 'Re-Enroll (4s)' : 'Record My Voice (4s)'}
             </button>
             <button
               type="button"
@@ -373,11 +595,11 @@ export function VoiceLockModal({
             >
               {testing ? 'Testing...' : 'Test Match (2s)'}
             </button>
-            {state.profile ? (
+            {state.profile && !controlsProtected ? (
               <button
                 type="button"
                 onClick={handleClear}
-                title="Clear saved voiceprint"
+                title="Clear saved voiceprint & PIN"
                 className="inline-flex items-center gap-1 rounded-lg border border-rose-400/25 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200 hover:bg-rose-500/20"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -387,13 +609,17 @@ export function VoiceLockModal({
 
           {(recording || testing) && (
             <div className="mt-3 space-y-1.5">
+              <div className="flex justify-between font-mono text-[9.5px] text-slate-400">
+                <span>{recording ? 'Recording voiceprint...' : 'Matching live mic...'}</span>
+                <span>{progress}%</span>
+              </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                 <div
                   className="h-full bg-emerald-400 transition-all duration-100"
                   style={{ width: `${progress}%` }}
                 />
               </div>
-              <div className="h-1 w-full overflow-hidden rounded-full bg-slate-900">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
                 <div
                   className="h-full bg-sky-400 transition-all duration-75"
                   style={{ width: `${Math.round(liveRms * 100)}%` }}
@@ -417,15 +643,16 @@ export function VoiceLockModal({
               min={0.6}
               max={0.92}
               step={0.02}
+              disabled={controlsProtected}
               value={state.threshold}
               onChange={(e) =>
                 onUpdateState({ ...state, threshold: Number(e.target.value) })
               }
-              className="mt-1.5 w-full accent-sky-400"
+              className="mt-1.5 w-full accent-sky-400 disabled:opacity-40"
             />
             <div className="flex justify-between text-[9.5px] font-mono text-slate-500">
               <span>Relaxed (60%)</span>
-              <span>Balanced (78%)</span>
+              <span>Balanced (76%)</span>
               <span>Strict (92%)</span>
             </div>
           </div>
@@ -434,7 +661,7 @@ export function VoiceLockModal({
         {/* Voice Commands Cheat Sheet */}
         <div className="mt-3 rounded-xl border border-sky-400/18 bg-[#0A1324]/70 p-3 text-[11px] text-slate-300 space-y-1">
           <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-sky-300">
-            2. Voice Commands (Hands-Free)
+            Voice Commands (Hands-Free)
           </p>
           <p>
             <span className="text-amber-200 font-semibold">Allow others:</span>{' '}
@@ -450,7 +677,7 @@ export function VoiceLockModal({
         <div className="mt-3 rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-              3. PC Neural Engine (Resemblyzer · Optional)
+              PC Neural Engine (Resemblyzer · Optional)
             </span>
             <span
               className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${

@@ -16,14 +16,15 @@
  */
 
 export const VOICE_LOCK_SAMPLE_RATE = 16000;
-export const VOICE_LOCK_MIN_RMS = 0.014;
-export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.78;
+export const VOICE_LOCK_MIN_RMS = 0.006;
+export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.76;
 export const VOICE_LOCK_HOLD_MS = 1800;
 
 export const STORAGE_KEY_VOICE_PROFILE = 'miki.voiceLock.profile.v1';
 export const STORAGE_KEY_VOICE_ENABLED = 'miki.voiceLock.enabled.v1';
 export const STORAGE_KEY_VOICE_THRESHOLD = 'miki.voiceLock.threshold.v1';
 export const STORAGE_KEY_VOICE_GUEST = 'miki.voiceLock.guest.v1';
+export const STORAGE_KEY_VOICE_PIN_HASH = 'miki.voiceLock.pinHash.v1';
 
 export type VoiceLockCommand = 'guest_on' | 'lock_on';
 
@@ -54,6 +55,38 @@ export interface VoiceLockState {
   guestMode: boolean;
   threshold: number;
   profile: VoiceProfile | null;
+  pinHash?: string;
+}
+
+const PIN_SALT = 'miki-owner-voice-lock-v1::';
+
+export async function hashOwnerPin(pin: string): Promise<string> {
+  const clean = pin.trim();
+  const data = new TextEncoder().encode(`${PIN_SALT}${clean}`);
+  if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback deterministic non-plaintext hash if subtle crypto unavailable (non-HTTPS localhost)
+  let h1 = 0xdeadbeef ^ clean.length;
+  let h2 = 0x41c6ce57 ^ clean.length;
+  for (let i = 0; i < data.length; i++) {
+    const ch = data[i];
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export async function verifyOwnerPin(pin: string, expectedHash?: string): Promise<boolean> {
+  if (!expectedHash) return true;
+  if (!pin.trim()) return false;
+  const candidate = await hashOwnerPin(pin);
+  return candidate === expectedHash;
 }
 
 const BAND_COUNT = 20;
@@ -430,6 +463,7 @@ export function loadVoiceLockState(): VoiceLockState {
 
     const enabledRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_ENABLED);
     const guestRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_GUEST);
+    const pinHash = window.localStorage.getItem(STORAGE_KEY_VOICE_PIN_HASH) || undefined;
     const thresholdRaw = Number(window.localStorage.getItem(STORAGE_KEY_VOICE_THRESHOLD));
     const threshold =
       Number.isFinite(thresholdRaw) && thresholdRaw >= 0.5 && thresholdRaw <= 0.95
@@ -441,6 +475,7 @@ export function loadVoiceLockState(): VoiceLockState {
       enabled: enabledRaw === 'true' && validProfile !== null,
       guestMode: guestRaw === 'true',
       threshold,
+      pinHash,
     };
   } catch {
     return {
@@ -448,6 +483,7 @@ export function loadVoiceLockState(): VoiceLockState {
       enabled: false,
       guestMode: false,
       threshold: VOICE_LOCK_DEFAULT_THRESHOLD,
+      pinHash: undefined,
     };
   }
 }
@@ -458,6 +494,11 @@ export function saveVoiceLockState(state: VoiceLockState): void {
       window.localStorage.setItem(STORAGE_KEY_VOICE_PROFILE, JSON.stringify(state.profile));
     } else {
       window.localStorage.removeItem(STORAGE_KEY_VOICE_PROFILE);
+    }
+    if (state.pinHash) {
+      window.localStorage.setItem(STORAGE_KEY_VOICE_PIN_HASH, state.pinHash);
+    } else {
+      window.localStorage.removeItem(STORAGE_KEY_VOICE_PIN_HASH);
     }
     window.localStorage.setItem(STORAGE_KEY_VOICE_ENABLED, String(state.enabled));
     window.localStorage.setItem(STORAGE_KEY_VOICE_GUEST, String(state.guestMode));

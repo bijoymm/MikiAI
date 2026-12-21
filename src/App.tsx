@@ -1165,6 +1165,15 @@ export default function App() {
     [pushLog, upsertPreviewItem]
   );
 
+  const handleCheckNeuralStatus = useCallback(() => {
+    const bridge = bridgeHandleRef.current;
+    if (!localPcOnlineRef.current || !bridge) return;
+    void bridge
+      .sendVoiceCommand('status', undefined, 5000)
+      .then((res) => setNeuralVoiceStatus(res))
+      .catch(() => {});
+  }, []);
+
   const autoNewsBootedRef = useRef(false);
   useEffect(() => {
     if (autoNewsBootedRef.current) return;
@@ -1752,14 +1761,7 @@ export default function App() {
         onUpdateState={setVoiceLock}
         pcOnline={localPcOnline}
         neuralStatus={neuralVoiceStatus}
-        onCheckNeuralStatus={() => {
-          const bridge = bridgeHandleRef.current;
-          if (!localPcOnlineRef.current || !bridge) return;
-          void bridge
-            .sendVoiceCommand('status', undefined, 5000)
-            .then((res) => setNeuralVoiceStatus(res))
-            .catch(() => {});
-        }}
+        onCheckNeuralStatus={handleCheckNeuralStatus}
         onEnrollNeuralPc={async (audioPcm16Base64) => {
           const bridge = bridgeHandleRef.current;
           if (!bridge) {

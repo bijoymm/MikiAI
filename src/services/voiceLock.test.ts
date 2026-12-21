@@ -5,8 +5,10 @@ import {
   cosineSimilarity,
   detectVoiceLockCommand,
   extractVoiceFeatures,
+  hashOwnerPin,
   parseVoiceBridgeResult,
   scoreVoiceMatch,
+  verifyOwnerPin,
   VOICE_LOCK_SAMPLE_RATE,
 } from './voiceLock';
 
@@ -93,4 +95,13 @@ test('parses PC neural voice verification result messages cleanly', () => {
   assert.equal(parsed.score, 0.91);
   assert.equal(parsed.neuralAvailable, true);
   assert.equal(parseVoiceBridgeResult('{"type":"telemetry"}'), null);
+});
+
+test('hashes and verifies Owner PIN securely without storing plaintext', async () => {
+  const hash = await hashOwnerPin('4829');
+  assert.notEqual(hash, '4829');
+  assert.ok(hash.length >= 16);
+  assert.equal(await verifyOwnerPin('4829', hash), true);
+  assert.equal(await verifyOwnerPin('0000', hash), false);
+  assert.equal(await verifyOwnerPin('', hash), false);
 });
