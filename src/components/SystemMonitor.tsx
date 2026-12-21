@@ -276,7 +276,7 @@ export function SystemMonitor({
               }}
               className="fixed inset-0 z-[120] flex items-center justify-center bg-[#020617]/80 p-4 backdrop-blur-sm"
             >
-              <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto miki-panel rounded-2xl border border-sky-400/35 bg-[#0A1324] p-5 shadow-2xl space-y-4">
+              <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#081121] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.85)] space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3
@@ -309,7 +309,7 @@ export function SystemMonitor({
                   <button
                     type="button"
                     onClick={onSyncRemoteUrls}
-                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/25"
+                    className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 whitespace-nowrap"
                   >
                     <RefreshCw className="h-2.5 w-2.5" />
                     Sync Now
@@ -320,25 +320,25 @@ export function SystemMonitor({
                 <button
                   type="button"
                   onClick={() => triggerTextDownload('miki_bridge.py', buildMikiBridgePythonScript())}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-sky-200 hover:bg-sky-500/20 transition-colors"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-[#0A1324] px-3 py-2 font-mono text-[11px] font-semibold text-sky-200 hover:bg-sky-500/20 transition-colors whitespace-nowrap"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Download className="h-3.5 w-3.5 shrink-0" />
                   miki_bridge.py
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerTextDownload('START_MIKI_HOME.bat', buildWindowsLauncherBat('home'))}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-400/35 bg-[#0A1324] px-3 py-2 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Download className="h-3.5 w-3.5 shrink-0" />
                   Home .bat
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerTextDownload('START_MIKI_OFFICE.bat', buildWindowsLauncherBat('office'))}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-amber-200 hover:bg-amber-500/20 transition-colors"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-[#0A1324] px-3 py-2 font-mono text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20 transition-colors whitespace-nowrap"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  <Download className="h-3.5 w-3.5 shrink-0" />
                   Office .bat
                 </button>
               </div>

@@ -84,8 +84,8 @@ export function Sidebar({
   localPcOnline = false,
 }: SidebarProps) {
   const isVoiceActive = voiceState !== 'idle';
-  const [quickOpen, setQuickOpen] = useState(true);
-  const [llmOpen, setLlmOpen] = useState(true);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [llmOpen, setLlmOpen] = useState(false);
 
   const content = (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-sky-400/20 bg-[#0A1324]/95 backdrop-blur-xl">
