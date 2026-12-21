@@ -160,9 +160,34 @@ test('dispatches task and memory agents offline from PC', async () => {
   assert.ok(recallRes.summary.includes('8765'));
 });
 
-test('routes coding to Ollama 14B via PC bridge when online and falls back to cloud when offline', async () => {
-  const online = makeDeps({
+test('routes coding to Gemini 4 Hydrogen primary and falls back to Ollama 14B / cloud cleanly', async () => {
+  let capturedPreferredModel: string | undefined;
+  const primary = makeDeps({
     localPcOnline: true,
+    callCloudFallback: async (_prompt, options) => {
+      capturedPreferredModel = options?.preferredModel;
+      return {
+        reply: '```html\n<form>Login</form>\n```',
+        providerUsed: 'Gemini 4 Hydrogen',
+      };
+    },
+    sendPcCommand: async () => {
+      throw new Error('Should not hit local PC when Gemini 4 Hydrogen succeeded');
+    },
+  });
+  const hydrogenRes = await dispatchAgentCommand(
+    { agent: 'coding', action: 'generate', prompt: 'Build a login page' },
+    primary.deps
+  );
+  assert.equal(hydrogenRes.ok, true);
+  assert.equal(capturedPreferredModel, 'gemini-4-hydrogen');
+  assert.equal(hydrogenRes.modelUsed, 'Gemini 4 Hydrogen');
+
+  const fallbackPc = makeDeps({
+    localPcOnline: true,
+    callCloudFallback: async () => {
+      throw new Error('Hydrogen rate limit');
+    },
     sendPcCommand: async (args) => ({
       id: 'cmd-99',
       ok: true,
@@ -173,13 +198,21 @@ test('routes coding to Ollama 14B via PC bridge when online and falls back to cl
   });
   const pcRes = await dispatchAgentCommand(
     { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
-    online.deps
+    fallbackPc.deps
   );
   assert.equal(pcRes.ok, true);
   assert.equal(pcRes.modelUsed, 'Ollama 14B (Local)');
   assert.equal(pcRes.summary, 'Bug is on line 42.');
 
-  const offline = makeDeps({ localPcOnline: false });
+  const offline = makeDeps({
+    localPcOnline: false,
+    callCloudFallback: async (_prompt, options) => {
+      if (options?.preferredModel === 'gemini-4-hydrogen') {
+        throw new Error('Hydrogen unavailable');
+      }
+      return { reply: 'Fallback code', providerUsed: 'gemma-4-26b' };
+    },
+  });
   const cloudRes = await dispatchAgentCommand(
     { agent: 'coding', action: 'analyze', prompt: 'Check login bug' },
     offline.deps
@@ -237,6 +270,37 @@ test('returns clear message for system/browser when PC offline and executes when
   assert.equal(research.modelUsed, 'gemini-3.1-flash-lite (Google Search)');
 });
 
+test('research falls back to zero-PC live RSS/social trend feeds when cloud search fails', async () => {
+  const depsObj = makeDeps({
+    localPcOnline: false,
+    callCloudFallback: async () => {
+      throw new Error('Worker offline');
+    },
+    fetchLiveTrends: async () => ({
+      intent: 'social',
+      items: [
+        {
+          id: 't1',
+          platform: 'TikTok',
+          title: 'Trending AI filters today',
+          summary: 'Spiking hashtag on TikTok.',
+          url: 'https://example.com/tiktok',
+        },
+      ],
+      summary: 'Live social media trends: 1. [TikTok] Trending AI filters today',
+      providerUsed: 'Live News & Social Feeds (No PC Needed)',
+    }),
+  });
+  const res = await dispatchAgentCommand(
+    { agent: 'research', action: 'search', prompt: 'What is trending on TikTok and Facebook?' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.modelUsed, 'Live News & Social Feeds (No PC Needed)');
+  assert.equal(res.items?.length, 1);
+  assert.equal(res.items?.[0].platform, 'TikTok');
+});
+
 test('supports task delete via voice and instant system telemetry monitoring readout', async () => {
   const { tasks, deps } = makeDeps({
     localPcOnline: true,
@@ -278,47 +342,26 @@ test('supports task delete via voice and instant system telemetry monitoring rea
   assert.equal(tasks.length, 0);
 });
 
-test('prefers Antigravity for coding when configured and falls back cleanly to Ollama 14B', async () => {
+test('supports optional Antigravity fallback and app UI navigation control', async () => {
   assert.equal(normalizeAgentId('app'), 'app');
   assert.equal(normalizeAgentId('navigate'), 'app');
 
-  const agPrimary = makeDeps({
+  const agFallback = makeDeps({
     localPcOnline: true,
+    callCloudFallback: async () => {
+      throw new Error('Hydrogen quota reached');
+    },
     callAntigravity: async () => ({
       reply: '```html\n<h1>Hello</h1>\n```',
       providerUsed: 'Antigravity',
     }),
-    sendPcCommand: async () => {
-      throw new Error('should not call PC when Antigravity succeeded');
-    },
   });
   const agRes = await dispatchAgentCommand(
     { agent: 'coding', action: 'generate', prompt: 'Build a login page' },
-    agPrimary.deps
+    agFallback.deps
   );
   assert.equal(agRes.ok, true);
   assert.equal(agRes.modelUsed, 'Antigravity');
-
-  const agFallback = makeDeps({
-    localPcOnline: true,
-    callAntigravity: async () => {
-      throw new Error('quota exceeded');
-    },
-    sendPcCommand: async (args) => ({
-      id: 'cmd-fb',
-      ok: true,
-      agent: args.agent,
-      modelUsed: 'Ollama 14B (Local)',
-      output: 'Served from Ollama 14B fallback.',
-    }),
-  });
-  const fbRes = await dispatchAgentCommand(
-    { agent: 'coding', action: 'generate', prompt: 'Build a login page' },
-    agFallback.deps
-  );
-  assert.equal(fbRes.ok, true);
-  assert.equal(fbRes.modelUsed, 'Ollama 14B (Local)');
-  assert.equal(fbRes.summary, 'Served from Ollama 14B fallback.');
 
   const uiDeps = makeDeps({
     onAppControl: (action, prompt) => ({

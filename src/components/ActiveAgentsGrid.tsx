@@ -5,6 +5,7 @@ interface ActiveAgentsGridProps {
   agents: AgentInfo[];
   onToggleAgent: (id: string) => void;
   onViewAll: () => void;
+  compact?: boolean;
 }
 
 const MINI_BARS = [0.4, 0.85, 0.55, 1, 0.65];
@@ -13,10 +14,11 @@ export function ActiveAgentsGrid({
   agents,
   onToggleAgent,
   onViewAll,
+  compact = false,
 }: ActiveAgentsGridProps) {
   return (
-    <section className="miki-panel rounded-2xl p-4 flex flex-col h-full">
-      <div className="mb-2.5 flex items-center justify-between gap-2">
+    <section className={`miki-panel rounded-2xl flex flex-col h-full ${compact ? 'p-3' : 'p-4'}`}>
+      <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100">
           Active Agents
         </h2>
@@ -29,49 +31,55 @@ export function ActiveAgentsGrid({
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2 flex-1">
+      <div
+        className={`grid gap-1.5 flex-1 ${
+          compact ? 'grid-cols-2' : 'grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3 gap-2'
+        }`}
+      >
         {agents.map((agent) => {
           const isActive = agent.status === 'active';
+          const shortName = compact ? agent.name.replace(/\s+Agent$/i, '') : agent.name;
           return (
             <button
               key={agent.id}
               type="button"
               onClick={() => onToggleAgent(agent.id)}
               aria-label={`${agent.name} — ${isActive ? 'Working' : 'Inactive'}. Click to toggle.`}
-              className={`miki-panel-hover group flex flex-col justify-between rounded-xl border px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+              className={`miki-panel-hover group flex flex-col justify-between rounded-xl border text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+                compact ? 'px-2.5 py-2' : 'px-3 py-2.5'
+              } ${
                 isActive
                   ? 'border-emerald-400/50 bg-[#0D1E35] shadow-[0_0_16px_rgba(52,211,153,0.12)]'
-                  : 'border-slate-700/55 bg-[#0A1324]/35 opacity-60 hover:opacity-90'
+                  : 'border-slate-700/55 bg-[#0A1324]/35 opacity-65 hover:opacity-95'
               }`}
             >
-              <div className="flex items-center justify-between gap-1.5 mb-1.5">
-                <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1 mb-1">
+                <div className="flex items-center gap-1 min-w-0">
                   <Bot
-                    className={`h-3.5 w-3.5 shrink-0 ${
+                    className={`h-3 w-3 shrink-0 ${
                       isActive ? 'text-emerald-300' : 'text-slate-500'
                     }`}
                   />
-                  <span className="text-[11.5px] font-semibold text-slate-100 whitespace-nowrap">
-                    {agent.name}
+                  <span className="text-[11px] font-semibold text-slate-100 truncate">
+                    {shortName}
                   </span>
                 </div>
                 <span
-                  className={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none ${
+                  className={`shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[8.5px] font-semibold leading-none ${
                     isActive
                       ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-300'
                       : 'border-slate-600/60 bg-slate-800/70 text-slate-500'
                   }`}
                 >
-                  {isActive ? 'Working' : 'Inactive'}
+                  {isActive ? 'Live' : 'Idle'}
                 </span>
               </div>
 
-              <div className="flex items-end justify-between gap-2">
-                <span className="text-[10.5px] leading-tight text-slate-400 truncate">
+              <div className="flex items-end justify-between gap-1.5">
+                <span className="text-[10px] leading-tight text-slate-400 truncate">
                   {isActive ? agent.currentTask : agent.role}
                 </span>
-                {/* Mini waveform indicator */}
-                <div className="flex h-3.5 items-end gap-0.5 shrink-0" aria-hidden="true">
+                <div className="flex h-3 items-end gap-0.5 shrink-0" aria-hidden="true">
                   {MINI_BARS.map((ratio, idx) => (
                     <span
                       key={idx}

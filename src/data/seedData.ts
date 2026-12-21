@@ -193,6 +193,16 @@ export const INITIAL_MEMORY_GROWTH: MemoryGrowthPoint[] = [
 
 export const INITIAL_LLM_PROVIDERS: LlmProvider[] = [
   {
+    id: 'gemini-4-hydrogen',
+    name: 'Gemini 4 Hydrogen',
+    host: 'Cloud',
+    status: 'connected',
+    latencyMs: 86,
+    contextWindow: '250K',
+    isPrimary: false,
+    roleLabel: 'Primary Coding',
+  },
+  {
     id: 'ollama-14b',
     name: 'Ollama 14B (Local)',
     host: 'Local',
@@ -200,7 +210,7 @@ export const INITIAL_LLM_PROVIDERS: LlmProvider[] = [
     latencyMs: 38,
     contextWindow: '32K',
     isPrimary: false,
-    roleLabel: 'Primary Local',
+    roleLabel: 'Coding Fallback 1',
   },
   {
     id: 'gemma-4-26b',
@@ -220,7 +230,7 @@ export const INITIAL_LLM_PROVIDERS: LlmProvider[] = [
     latencyMs: 74,
     contextWindow: '1M',
     isPrimary: false,
-    roleLabel: 'Cloud Fallback 2',
+    roleLabel: 'Live Search / Fallback',
   },
   {
     id: 'gemini-4-live',
@@ -246,10 +256,11 @@ export const INITIAL_LLM_PROVIDERS: LlmProvider[] = [
     id: 'antigravity',
     name: 'Antigravity',
     host: 'Cloud',
-    status: 'connected',
+    status: 'standby',
     latencyMs: 110,
     contextWindow: '200K',
     isPrimary: false,
+    roleLabel: 'Optional (Paid)',
   },
 ];
 

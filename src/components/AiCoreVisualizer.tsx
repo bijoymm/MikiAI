@@ -97,7 +97,7 @@ export function AiCoreVisualizer({
       data-testid="ai-core-visualizer"
       data-voice-state={isMutedActive ? 'muted' : voiceState}
       data-voice-gender={voiceGender}
-      className="miki-panel relative flex flex-col items-center justify-between overflow-hidden rounded-2xl p-3.5 h-full min-h-[248px]"
+      className="miki-panel relative flex flex-col items-center justify-between overflow-hidden rounded-2xl p-4 min-h-[344px] shrink-0"
     >
       {/* Top Quiet Context Row */}
       <div className="relative z-10 flex w-full items-center justify-between gap-2 text-xs">
@@ -118,17 +118,17 @@ export function AiCoreVisualizer({
         </span>
       </div>
 
-      {/* Central Animated Orbital Sphere + 3D Wireframe Human Avatar */}
+      {/* Central Animated Orbital Sphere + 3D Wireframe Human Avatar (Enlarged Hero) */}
       <button
         type="button"
         onClick={onActivateVoice}
         aria-label={`MIKI AI Core ${voiceGender} wireframe avatar, state: ${meta.badge}. Click to toggle voice session.`}
-        className="group relative my-1 flex h-48 w-48 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+        className="group relative my-1.5 flex h-64 w-64 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
       >
         {/* Ambient radial bloom */}
         <div
           aria-hidden="true"
-          className={`pointer-events-none absolute -inset-4 rounded-full transition-all duration-500 ${meta.animClass}`}
+          className={`pointer-events-none absolute -inset-5 rounded-full transition-all duration-500 ${meta.animClass}`}
           style={{ background: meta.coreGlow }}
         />
 
@@ -141,7 +141,7 @@ export function AiCoreVisualizer({
           <circle
             cx="120"
             cy="120"
-            r="112"
+            r="114"
             fill="none"
             stroke="rgba(56,189,248,0.18)"
             strokeWidth="1"
@@ -154,11 +154,11 @@ export function AiCoreVisualizer({
             <circle
               cx="120"
               cy="120"
-              r="102"
+              r="105"
               fill="none"
               stroke={meta.ringColor}
               strokeWidth="2"
-              strokeDasharray="102 38 30 34"
+              strokeDasharray="106 38 30 34"
               strokeLinecap="round"
             />
           </g>
@@ -169,7 +169,7 @@ export function AiCoreVisualizer({
             <circle
               cx="120"
               cy="120"
-              r="90"
+              r="95"
               fill="none"
               stroke={isSpeaking ? 'rgba(16,185,129,0.58)' : 'rgba(56,189,248,0.42)'}
               strokeWidth="1.4"
@@ -179,20 +179,20 @@ export function AiCoreVisualizer({
           <ellipse
             cx="120"
             cy="120"
-            rx="108"
+            rx="111"
             ry="34"
             fill="none"
-            stroke="rgba(56,189,248,0.2)"
+            stroke="rgba(56,189,248,0.22)"
             strokeWidth="1"
             transform="rotate(-22 120 120)"
           />
           <ellipse
             cx="120"
             cy="120"
-            rx="104"
+            rx="108"
             ry="32"
             fill="none"
-            stroke={isSpeaking ? 'rgba(16,185,129,0.28)' : 'rgba(125,211,252,0.2)'}
+            stroke={isSpeaking ? 'rgba(16,185,129,0.3)' : 'rgba(125,211,252,0.22)'}
             strokeWidth="1"
             transform="rotate(28 120 120)"
           />
@@ -200,12 +200,12 @@ export function AiCoreVisualizer({
 
         {/* Inner Holographic Portrait Disc */}
         <div
-          className={`relative z-10 h-36 w-36 overflow-hidden rounded-full border-2 bg-[#060D1A] transition-all duration-300 group-hover:scale-[1.03] ${
+          className={`relative z-10 h-48 w-48 overflow-hidden rounded-full border-2 bg-[#060D1A] transition-all duration-300 group-hover:scale-[1.03] ${
             isSpeaking
-              ? 'border-emerald-300/80 shadow-[inset_0_0_24px_rgba(16,185,129,0.35),0_0_30px_rgba(16,185,129,0.34)]'
+              ? 'border-emerald-300/80 shadow-[inset_0_0_28px_rgba(16,185,129,0.35),0_0_36px_rgba(16,185,129,0.36)]'
               : isFast
-                ? 'border-sky-200/80 shadow-[inset_0_0_24px_rgba(56,189,248,0.38),0_0_28px_rgba(56,189,248,0.32)]'
-                : 'border-sky-300/55 shadow-[inset_0_0_22px_rgba(56,189,248,0.25),0_0_24px_rgba(56,189,248,0.2)]'
+                ? 'border-sky-200/80 shadow-[inset_0_0_28px_rgba(56,189,248,0.38),0_0_32px_rgba(56,189,248,0.34)]'
+                : 'border-sky-300/55 shadow-[inset_0_0_24px_rgba(56,189,248,0.25),0_0_26px_rgba(56,189,248,0.22)]'
           }`}
         >
           {/* Head & Portrait Motion Layer */}

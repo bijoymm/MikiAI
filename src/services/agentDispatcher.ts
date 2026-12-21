@@ -11,6 +11,11 @@
  */
 
 import type { MemoryEntry, SystemTelemetry, TaskItem } from '../types/miki';
+import {
+  fetchLiveNewsAndTrends,
+  type LiveTrendsResult,
+  type TrendItem,
+} from './liveTrends';
 
 export type MikiAgentId =
   | 'coding'
@@ -60,6 +65,7 @@ export interface AgentDispatchResult {
   agent: MikiAgentId;
   modelUsed: string;
   summary: string;
+  items?: TrendItem[];
 }
 
 export const PC_COMMAND_TIMEOUT_MS = {
@@ -198,8 +204,9 @@ export interface AgentDispatchDeps {
   addMemory: (content: string) => MemoryEntry;
   callCloudFallback: (
     prompt: string,
-    options?: { useSearch?: boolean }
+    options?: { useSearch?: boolean; preferredModel?: string }
   ) => Promise<{ reply: string; providerUsed: string }>;
+  fetchLiveTrends?: (prompt: string) => Promise<LiveTrendsResult>;
   callAntigravity?: (
     prompt: string
   ) => Promise<{ reply: string; providerUsed: string }>;
@@ -409,27 +416,53 @@ export async function dispatchAgentCommand(
     };
   }
 
-  // 3. RESEARCH AGENT (Cloud Worker with live Google Search grounding + today's date)
+  // 3. RESEARCH AGENT (Cloud Search -> Live RSS & Social Media Trends fallback — NO PC NEEDED!)
   if (args.agent === 'research') {
     const todayIso = new Date().toISOString().slice(0, 10);
+    const liveTrendsFetcher = deps.fetchLiveTrends ?? fetchLiveNewsAndTrends;
+    let cloudError = '';
     try {
       const cloud = await deps.callCloudFallback(
-        `Today's date is ${todayIso}. You are MIKI's Research Agent. Use live web search results to answer with up-to-date facts from today (never cite old training-cutoff headlines as today's news). Summarize concisely in 3-4 sentences so it sounds natural when read aloud:\n\n${args.prompt}`,
+        `Today's date is ${todayIso}. You are MIKI's Research Agent. Use live web search to answer with up-to-date facts, news headlines, and social media trends (Facebook, X/Twitter, LinkedIn, TikTok, Instagram) from today. Summarize concisely in 3-5 sentences so it sounds natural when read aloud:\n\n${args.prompt}`,
         { useSearch: true }
       );
-      deps.onAgentActivity?.('research', `Live research via ${cloud.providerUsed}`);
+      const reply = cloud.reply.trim();
+      const seemsOldOrRefusal =
+        /cannot (connect|access|browse)|no internet|ei muhurte|কানেক্ট করতে পারছি না/i.test(reply);
+      if (reply && !seemsOldOrRefusal) {
+        deps.onAgentActivity?.('research', `Live research via ${cloud.providerUsed}`);
+        return {
+          ok: true,
+          agent: 'research',
+          modelUsed: cloud.providerUsed,
+          summary: reply,
+        };
+      }
+      cloudError = seemsOldOrRefusal ? 'Cloud search returned offline refusal' : 'Empty cloud response';
+    } catch (err) {
+      cloudError = err instanceof Error ? err.message : 'cloud unavailable';
+    }
+
+    // Zero-PC fallback: direct live Google News, Hacker News, and Social Trend feeds
+    try {
+      const live = await liveTrendsFetcher(args.prompt);
+      deps.onAgentActivity?.(
+        'research',
+        `Live feeds (${live.items.length} items) — ${cloudError ? 'cloud fallback' : 'ready'}`
+      );
       return {
         ok: true,
         agent: 'research',
-        modelUsed: cloud.providerUsed,
-        summary: cloud.reply,
+        modelUsed: live.providerUsed,
+        summary: live.summary,
+        items: live.items,
       };
     } catch (err) {
       return {
         ok: false,
         agent: 'research',
-        modelUsed: 'Cloud Fallback',
-        summary: `Research failed: ${err instanceof Error ? err.message : 'cloud unavailable'}.`,
+        modelUsed: 'Research Unavailable',
+        summary: `Research could not fetch live feeds right now (${cloudError || (err instanceof Error ? err.message : 'network error')}).`,
       };
     }
   }
@@ -454,8 +487,32 @@ export async function dispatchAgentCommand(
     };
   }
 
-  // 4. CODING AGENT (Optional Antigravity primary -> Home PC Ollama 14B -> Cloud Fallback)
+  // 4. CODING AGENT (Gemini 4 Hydrogen primary -> Ollama 14B local -> Gemma 4 26B / Flash Lite -> optional Antigravity)
   if (args.agent === 'coding') {
+    const codingPrompt = `You are MIKI's Coding Agent. Return complete, working code inside a fenced markdown code block (for single-page UI/login pages, prefer a single self-contained \`\`\`html block with CSS/JS included so it can be previewed and downloaded directly):\n\n${args.prompt}`;
+
+    // Primary: Gemini 4 Hydrogen (via Cloud Worker preferredModel)
+    try {
+      const hydrogen = await deps.callCloudFallback(codingPrompt, {
+        preferredModel: 'gemini-4-hydrogen',
+      });
+      deps.onAgentActivity?.('coding', `Gemini 4 Hydrogen: ${args.prompt.slice(0, 56)}`);
+      return {
+        ok: true,
+        agent: 'coding',
+        modelUsed: hydrogen.providerUsed.toLowerCase().includes('hydrogen')
+          ? hydrogen.providerUsed
+          : `Gemini 4 Hydrogen (${hydrogen.providerUsed})`,
+        summary: hydrogen.reply,
+      };
+    } catch (err) {
+      deps.onAgentActivity?.(
+        'coding',
+        `Gemini 4 Hydrogen unavailable (${err instanceof Error ? err.message : 'fallback'}), trying fallback models.`
+      );
+    }
+
+    // Fallback 1: Optional Antigravity if explicitly configured
     if (deps.callAntigravity) {
       try {
         const agRes = await deps.callAntigravity(args.prompt);
@@ -475,6 +532,7 @@ export async function dispatchAgentCommand(
       }
     }
 
+    // Fallback 2: Home PC Ollama 14B via bridge when online
     if (deps.localPcOnline && deps.sendPcCommand) {
       try {
         const res = await deps.sendPcCommand(args, PC_COMMAND_TIMEOUT_MS.coding);
@@ -494,15 +552,14 @@ export async function dispatchAgentCommand(
       }
     }
 
+    // Fallback 3: Standard Cloud Fallback (Gemma 4 26B -> Gemini 3.1/3.5 Flash Lite)
     try {
-      const cloud = await deps.callCloudFallback(
-        `You are MIKI's Coding Agent (local PC Ollama 14B is offline). Return complete, working code inside a fenced markdown code block (for single-page UI/login pages, prefer a single self-contained \`\`\`html block with CSS/JS included so it can be previewed and downloaded directly):\n\n${args.prompt}`
-      );
+      const cloud = await deps.callCloudFallback(codingPrompt);
       deps.onAgentActivity?.('coding', `Cloud fallback (${cloud.providerUsed})`);
       return {
         ok: true,
         agent: 'coding',
-        modelUsed: `${cloud.providerUsed} (PC Offline)`,
+        modelUsed: `${cloud.providerUsed} (Fallback)`,
         summary: cloud.reply,
       };
     } catch (err) {
@@ -510,7 +567,7 @@ export async function dispatchAgentCommand(
         ok: false,
         agent: 'coding',
         modelUsed: 'Unavailable',
-        summary: `Coding Agent could not reach ${deps.pcLabel} or cloud fallback: ${err instanceof Error ? err.message : 'unknown error'}.`,
+        summary: `Coding Agent could not reach Gemini 4 Hydrogen, ${deps.pcLabel}, or cloud fallback: ${err instanceof Error ? err.message : 'unknown error'}.`,
       };
     }
   }

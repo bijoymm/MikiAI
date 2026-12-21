@@ -58,6 +58,7 @@ import {
   saveVoiceGender,
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
+import { fetchLiveNewsAndTrends } from './services/liveTrends';
 import {
   type BridgeAgentHandle,
   DEFAULT_BRIDGE_URLS,
@@ -162,6 +163,7 @@ export default function App() {
   const [localPcOnline, setLocalPcOnline] = useState(false);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [latestPreviewItem, setLatestPreviewItem] = useState<PreviewItem | null>(null);
+  const [previewHistory, setPreviewHistory] = useState<PreviewItem[]>([]);
   const prevPcOnlineRef = useRef<boolean | null>(null);
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
   const localPcOnlineRef = useRef(localPcOnline);
@@ -172,6 +174,12 @@ export default function App() {
   const agentIdleTimersRef = useRef<Record<string, number>>({});
   const voiceGenderActionRef = useRef<((gender: MikiVoiceGender) => void) | null>(null);
   const switchPcActionRef = useRef<((device: PcDeviceId) => void) | null>(null);
+  const activeVoiceTurnRef = useRef<{
+    role: 'operator' | 'miki';
+    msgId: string;
+    logId: string;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     localPcOnlineRef.current = localPcOnline;
@@ -257,6 +265,14 @@ export default function App() {
     []
   );
 
+  const upsertPreviewItem = useCallback((item: PreviewItem) => {
+    setLatestPreviewItem(item);
+    setPreviewHistory((prev) => {
+      const withoutSame = prev.filter((p) => p.id !== item.id);
+      return [item, ...withoutSame].slice(0, 8);
+    });
+  }, []);
+
   // Subscribe to the selected PC's WebSocket telemetry bridge (auto-reconnects every 5s)
   useEffect(() => {
     if (!session) return;
@@ -329,6 +345,7 @@ export default function App() {
   const stopVoiceSession = useCallback(() => {
     voiceSessionIdRef.current += 1;
     clearVoiceTimers();
+    activeVoiceTurnRef.current = null;
     if (liveClientRef.current) {
       liveClientRef.current.stop();
       liveClientRef.current = null;
@@ -446,25 +463,73 @@ export default function App() {
         },
         onTranscript: (text, role) => {
           if (sessionId !== voiceSessionIdRef.current) return;
-          if (!client.getMutedByVoice()) {
-            setLastTranscript(role === 'operator' ? `"${text}"` : text);
-          }
+          const chunk = text.trim();
+          if (!chunk) return;
           const stamp = formatLogTime(new Date());
+          const existing = activeVoiceTurnRef.current;
+
+          if (existing && existing.role === role) {
+            // Coalesce streaming word/phrase chunks into the SAME turn card
+            const merged = /^[.,!?;:।]/.test(chunk)
+              ? `${existing.text}${chunk}`
+              : `${existing.text} ${chunk}`;
+            existing.text = merged;
+
+            if (!client.getMutedByVoice()) {
+              setLastTranscript(role === 'operator' ? `"${merged}"` : merged);
+            }
+            setMessages((prev) =>
+              prev.map((m) => (m.id === existing.msgId ? { ...m, text: merged } : m))
+            );
+            if (role === 'miki') {
+              setLogs((prev) =>
+                prev.map((l) =>
+                  l.id === existing.logId
+                    ? { ...l, message: `${merged} (Gemini 4 Live · ${voiceName})` }
+                    : l
+                )
+              );
+            }
+            return;
+          }
+
+          // Start a fresh turn card when the speaker switches or after turnComplete
+          const msgId = `msg-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+          const logId = `log-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+          activeVoiceTurnRef.current = { role, msgId, logId, text: chunk };
+
+          if (!client.getMutedByVoice()) {
+            setLastTranscript(role === 'operator' ? `"${chunk}"` : chunk);
+          }
           setSessionTurns((n) => n + 1);
           setMessages((prev) => [
             ...prev,
             {
-              id: `msg-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              id: msgId,
               sender: role,
-              text,
+              text: chunk,
               timestamp: stamp,
               mode: 'voice',
               modelUsed: role === 'miki' ? `Gemini 4 Live (${voiceName})` : undefined,
             },
           ]);
           if (role === 'miki') {
-            pushLog('OK', 'Voice Core', `${text} (Gemini 4 Live · ${voiceName})`);
+            setLogs((prev) => [
+              {
+                id: logId,
+                timestamp: stamp,
+                severity: 'OK' as const,
+                source: 'Voice Core',
+                message: `${chunk} (Gemini 4 Live · ${voiceName})`,
+                read: false,
+              },
+              ...prev,
+            ].slice(0, 30));
           }
+        },
+        onTurnComplete: () => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          activeVoiceTurnRef.current = null;
         },
         onStatusLog: (severity, message) => {
           if (sessionId !== voiceSessionIdRef.current) return;
@@ -571,6 +636,38 @@ export default function App() {
           };
 
           markAgentWorking(parsedArgs.agent, `${parsedArgs.action}: ${parsedArgs.prompt}`);
+          const previewId = `prev-${parsedArgs.agent}-${Date.now()}`;
+          const startStamp = formatLogTime(new Date());
+          upsertPreviewItem({
+            id: previewId,
+            title: parsedArgs.prompt.slice(0, 44),
+            agent: parsedArgs.agent,
+            modelUsed:
+              parsedArgs.agent === 'coding'
+                ? 'Gemini 4 Hydrogen'
+                : parsedArgs.agent === 'research'
+                  ? 'Google Search / Live Feeds'
+                  : AGENT_DISPLAY_NAMES[parsedArgs.agent],
+            timestamp: startStamp,
+            content:
+              parsedArgs.agent === 'coding'
+                ? `Writing code for: "${parsedArgs.prompt}"...`
+                : parsedArgs.agent === 'research'
+                  ? `Searching live web, news & social media for: "${parsedArgs.prompt}"...`
+                  : parsedArgs.agent === 'browser'
+                    ? `Opening ${parsedArgs.url || parsedArgs.prompt}...`
+                    : `Running ${parsedArgs.action}: ${parsedArgs.prompt}...`,
+            kind:
+              parsedArgs.agent === 'coding'
+                ? 'code'
+                : parsedArgs.agent === 'research'
+                  ? 'research'
+                  : parsedArgs.agent === 'browser'
+                    ? 'browser'
+                    : 'agent',
+            status: 'working',
+            url: parsedArgs.url,
+          });
 
           const result = await dispatchAgentCommand(parsedArgs, {
             localPcOnline: localPcOnlineRef.current,
@@ -704,28 +801,25 @@ export default function App() {
                 modelUsed: `${AGENT_DISPLAY_NAMES[result.agent]} · ${result.modelUsed}`,
               },
             ]);
-            if (
-              result.agent === 'coding' ||
-              result.agent === 'research' ||
-              result.summary.includes('```')
-            ) {
-              setLatestPreviewItem({
-                id: `prev-${Date.now()}`,
-                title:
-                  result.agent === 'coding'
-                    ? parsedArgs.prompt.slice(0, 42)
-                    : AGENT_DISPLAY_NAMES[result.agent],
-                modelUsed: result.modelUsed,
-                timestamp: stamp,
-                content: result.summary,
-                kind:
-                  result.agent === 'coding' || result.summary.includes('```')
-                    ? 'code'
-                    : result.agent === 'research'
-                      ? 'research'
+            upsertPreviewItem({
+              id: previewId,
+              title: parsedArgs.prompt.slice(0, 44),
+              agent: result.agent,
+              modelUsed: result.modelUsed,
+              timestamp: stamp,
+              content: result.summary,
+              kind:
+                result.agent === 'coding' || result.summary.includes('```')
+                  ? 'code'
+                  : result.agent === 'research'
+                    ? 'research'
+                    : result.agent === 'browser'
+                      ? 'browser'
                       : 'agent',
-              });
-            }
+              status: result.ok ? 'done' : 'error',
+              url: parsedArgs.url,
+              items: result.items,
+            });
           }
 
           const hasCodeBlock = result.summary.includes('```');
@@ -734,7 +828,7 @@ export default function App() {
             agent: result.agent,
             modelUsed: result.modelUsed,
             summary: hasCodeBlock
-              ? 'Code generated and shown in the Live Preview panel below Intelligence Feed (and saved in Conversations) with Preview, Copy, and Download buttons.'
+              ? 'Code generated and shown in the Agent Live Preview panel directly below the avatar (and saved in Conversations) with Preview, Copy, and Download buttons.'
               : result.summary,
           };
         },
@@ -745,6 +839,7 @@ export default function App() {
         },
         onClose: () => {
           if (sessionId !== voiceSessionIdRef.current) return;
+          activeVoiceTurnRef.current = null;
           liveClientRef.current = null;
           setIsMutedByVoice(false);
           setVoiceState('idle');
@@ -755,7 +850,74 @@ export default function App() {
       liveClientRef.current = client;
       void client.start();
     },
-    [pushLog, stopVoiceSession]
+    [pushLog, stopVoiceSession, upsertPreviewItem]
+  );
+
+  const handleQuickLiveFeed = useCallback(
+    async (intent: 'news' | 'social') => {
+      const id = `prev-live-${intent}-${Date.now()}`;
+      const stamp = formatLogTime(new Date());
+      const label = intent === 'social' ? 'Social Trends (FB/X/LI/TT/IG)' : "Today's Top News";
+      upsertPreviewItem({
+        id,
+        title: label,
+        agent: 'research',
+        modelUsed: 'Live Feeds (No PC Needed)',
+        timestamp: stamp,
+        content: `Fetching live ${intent === 'social' ? 'social media trends' : 'news headlines'}...`,
+        kind: 'research',
+        status: 'working',
+      });
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.id === 'research'
+            ? { ...a, status: 'active', currentTask: `Fetching ${label}...`, latencyMs: 68 }
+            : a
+        )
+      );
+      try {
+        const res = await fetchLiveNewsAndTrends(
+          intent === 'social'
+            ? 'Facebook X Twitter LinkedIn TikTok Instagram trending today'
+            : 'top latest news headlines today',
+          intent
+        );
+        upsertPreviewItem({
+          id,
+          title: label,
+          agent: 'research',
+          modelUsed: res.providerUsed,
+          timestamp: formatLogTime(new Date()),
+          content: res.summary,
+          kind: 'research',
+          status: 'done',
+          items: res.items,
+        });
+        pushLog('OK', 'Research Agent', `Loaded ${res.items.length} live ${intent} items (No PC required).`);
+      } catch (err) {
+        upsertPreviewItem({
+          id,
+          title: label,
+          agent: 'research',
+          modelUsed: 'Live Feeds',
+          timestamp: formatLogTime(new Date()),
+          content: `Could not load live feeds: ${err instanceof Error ? err.message : 'network error'}.`,
+          kind: 'research',
+          status: 'error',
+        });
+      } finally {
+        window.setTimeout(() => {
+          setAgents((prev) =>
+            prev.map((a) =>
+              a.id === 'research'
+                ? { ...a, status: 'standby', latencyMs: 0, currentTask: 'Idle — awaiting command' }
+                : a
+            )
+          );
+        }, 3000);
+      }
+    },
+    [pushLog, upsertPreviewItem]
   );
 
   const handleToggleVoice = useCallback(() => {
@@ -1059,97 +1221,93 @@ export default function App() {
                 onNavigate={setActiveSection}
               />
 
-              {/* Desktop / 2K Widescreen Command Center Layout */}
-              <div className="hidden lg:grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                {/* Left Column: Compacted Core, Visualizer, Agents, Timeline, Commands, Telemetry */}
-                <div className="xl:col-span-8 flex flex-col gap-3 min-w-0">
-                  {/* Row 1: AI Core Overview | Central Talking Human Avatar */}
-                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                    <div className="xl:col-span-5">
-                      <AiCoreOverview
-                        memoryCount={totalMemories}
-                        activeAgentsCount={activeAgentsCount}
-                        totalAgentsCount={agents.length}
-                        connectedLlmsCount={connectedLlmsCount}
-                        voiceState={voiceState}
-                        systemHealth={systemHealth}
-                        onNavigate={setActiveSection}
-                      />
-                    </div>
-                    <div className="xl:col-span-7">
-                      <AiCoreVisualizer
-                        voiceState={voiceState}
-                        primaryModel={primaryProvider.name}
-                        onActivateVoice={handleToggleVoice}
-                        isMutedByVoice={isMutedByVoice}
-                        voiceGender={voiceGender}
-                      />
-                    </div>
+              {/* Desktop / 2K Widescreen Command Center Layout — Center Hero Avatar + Live Preview */}
+              <div className="hidden lg:flex flex-col gap-3">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                  {/* Left Compact Rail: Overview | System Monitor | LLM Status */}
+                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0">
+                    <AiCoreOverview
+                      memoryCount={totalMemories}
+                      activeAgentsCount={activeAgentsCount}
+                      totalAgentsCount={agents.length}
+                      connectedLlmsCount={connectedLlmsCount}
+                      voiceState={voiceState}
+                      systemHealth={systemHealth}
+                      onNavigate={setActiveSection}
+                    />
+                    <SystemMonitor
+                      telemetry={telemetry}
+                      localPcOnline={localPcOnline}
+                      onToggleLocalPc={handleRetryBridge}
+                      activePc={activePc}
+                      onSelectPc={handleSelectPc}
+                      bridgeUrls={bridgeUrls}
+                      onSaveBridgeUrls={handleSaveBridgeUrls}
+                      onResetBridgeUrls={handleResetBridgeUrls}
+                    />
+                    <LlmStatusPanel
+                      providers={providers}
+                      onSelectPrimary={handleSelectPrimaryProvider}
+                    />
                   </div>
 
-                  {/* Row 2: Active Agents Grid */}
-                  <ActiveAgentsGrid
-                    agents={agents}
-                    onToggleAgent={handleToggleAgent}
-                    onViewAll={() => setActiveSection('agents')}
-                  />
-
-                  {/* Row 3: Mission Timeline | Quick Commands */}
-                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                    <div className="xl:col-span-7">
-                      <MissionTimeline
-                        missions={missions}
-                        onToggleMission={handleToggleMission}
-                      />
-                    </div>
-                    <div className="xl:col-span-5">
-                      <QuickCommandsPanel
-                        onRunCommand={handleRunCommand}
-                        lastRunId={lastCommandId}
-                        localPcOnline={localPcOnline}
-                      />
-                    </div>
+                  {/* Center Hero Column: BIG AI Avatar Card + Multi-Agent Live Preview directly below */}
+                  <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0">
+                    <AiCoreVisualizer
+                      voiceState={voiceState}
+                      primaryModel={primaryProvider.name}
+                      onActivateVoice={handleToggleVoice}
+                      isMutedByVoice={isMutedByVoice}
+                      voiceGender={voiceGender}
+                    />
+                    <LivePreviewPanel
+                      item={latestPreviewItem}
+                      history={previewHistory}
+                      onSelectHistoryItem={setLatestPreviewItem}
+                      onQuickFetchNews={() => {
+                        void handleQuickLiveFeed('news');
+                      }}
+                      onQuickFetchSocial={() => {
+                        void handleQuickLiveFeed('social');
+                      }}
+                      onOpenConversations={() => setActiveSection('conversations')}
+                    />
                   </div>
 
-                  {/* Row 4: System Monitor | Memory Insights | LLM Status */}
-                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                    <div className="xl:col-span-4">
-                      <SystemMonitor
-                        telemetry={telemetry}
-                        localPcOnline={localPcOnline}
-                        onToggleLocalPc={handleRetryBridge}
-                        activePc={activePc}
-                        onSelectPc={handleSelectPc}
-                        bridgeUrls={bridgeUrls}
-                        onSaveBridgeUrls={handleSaveBridgeUrls}
-                        onResetBridgeUrls={handleResetBridgeUrls}
-                      />
-                    </div>
-                    <div className="xl:col-span-4">
-                      <MemoryInsights
-                        growth={memoryGrowth}
-                        totalMemories={totalMemories}
-                        sessionTurns={sessionTurns}
-                        openTasks={openTaskCount}
-                        onOpenMemory={() => setActiveSection('memory')}
-                      />
-                    </div>
-                    <div className="xl:col-span-4">
-                      <LlmStatusPanel
-                        providers={providers}
-                        onSelectPrimary={handleSelectPrimaryProvider}
-                      />
-                    </div>
+                  {/* Right Compact Rail: Intelligence Feed | Compact Active Agents | Mission Timeline */}
+                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0">
+                    <LiveIntelligenceFeed logs={logs} />
+                    <ActiveAgentsGrid
+                      agents={agents}
+                      onToggleAgent={handleToggleAgent}
+                      onViewAll={() => setActiveSection('agents')}
+                      compact
+                    />
+                    <MissionTimeline
+                      missions={missions}
+                      onToggleMission={handleToggleMission}
+                    />
                   </div>
                 </div>
 
-                {/* Right Column: Intelligence Feed (top) + Live Preview stretching to footer */}
-                <div className="xl:col-span-4 flex flex-col gap-3 min-w-0 min-h-0">
-                  <LiveIntelligenceFeed logs={logs} />
-                  <LivePreviewPanel
-                    item={latestPreviewItem}
-                    onOpenConversations={() => setActiveSection('conversations')}
-                  />
+                {/* Compact Bottom Strip: Memory Insights | Quick Commands */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+                  <div className="xl:col-span-6">
+                    <MemoryInsights
+                      growth={memoryGrowth}
+                      totalMemories={totalMemories}
+                      sessionTurns={sessionTurns}
+                      openTasks={openTaskCount}
+                      onOpenMemory={() => setActiveSection('memory')}
+                    />
+                  </div>
+                  <div className="xl:col-span-6">
+                    <QuickCommandsPanel
+                      onRunCommand={handleRunCommand}
+                      lastRunId={lastCommandId}
+                      localPcOnline={localPcOnline}
+                    />
+                  </div>
                 </div>
               </div>
             </>

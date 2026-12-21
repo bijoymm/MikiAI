@@ -539,6 +539,7 @@ export interface GeminiLiveSessionCallbacks {
   onMuteChange?: (muted: boolean) => void;
   onMicLevel?: (label: string, rms: number, active: boolean) => void;
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
+  onTurnComplete?: () => void;
   onToolCall?: (call: ParsedLiveToolCall) => Promise<Record<string, unknown>>;
   onStatusLog?: (severity: 'INFO' | 'OK' | 'WARN', message: string) => void;
   onError?: (message: string) => void;
@@ -872,9 +873,15 @@ export class GeminiLiveAudioClient {
     const parsed = parseLiveServerMessage(textPayload);
     if (!parsed) return;
 
-    // Log EVERY non-audio server event to Console AND Intelligence Feed
-    if (parsed.nonAudioEvents.length > 0) {
-      const eventLine = parsed.nonAudioEvents.join(', ');
+    // Log non-audio lifecycle events to Console AND Intelligence Feed
+    // (skip noisy per-chunk input/outputTranscription strings — those coalesce cleanly into one turn card)
+    const feedEvents = parsed.nonAudioEvents.filter(
+      (ev) => !ev.startsWith('inputTranscription(') && !ev.startsWith('outputTranscription(')
+    );
+    if (parsed.nonAudioEvents.length > 0 && feedEvents.length === 0) {
+      console.debug(`[MIKI Live] Chunk: ${parsed.nonAudioEvents.join(', ')}`);
+    } else if (feedEvents.length > 0) {
+      const eventLine = feedEvents.join(', ');
       const severity: 'INFO' | 'OK' | 'WARN' =
         parsed.errorMessage || parsed.workerClose || parsed.closeEvent
           ? 'WARN'
@@ -913,6 +920,7 @@ export class GeminiLiveAudioClient {
 
     if (parsed.interrupted) {
       this.stopQueuedPlayback();
+      this.callbacks.onTurnComplete?.();
       if (!this.stopped) {
         this.setState('listening');
       }
@@ -937,6 +945,7 @@ export class GeminiLiveAudioClient {
     }
 
     if (parsed.turnComplete && !this.stopped) {
+      this.callbacks.onTurnComplete?.();
       if (this.activeSources.size === 0) {
         this.nextPlayTime = 0;
         this.setState('listening');
