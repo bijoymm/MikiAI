@@ -1,16 +1,17 @@
 /**
  * Live News & Social Media Trends Service (No Local PC Required)
  * --------------------------------------------------------------
- * Fetches real-time headlines across popular Bangladeshi & International
- * newspapers (Prothom Alo, The Daily Star, Kaler Kantho, Jugantor, BDNews24,
- * Samakal, Ittefaq, BBC, Reuters, Al Jazeera, CNN, The Guardian), category
- * sections (politics, economy, entertainment, sports, tech, cyber/banking),
+ * Fetches REAL-TIME headlines directly from Google News RSS (BD & Intl),
  * Hacker News, and major social platforms (Facebook, X/Twitter, LinkedIn,
- * TikTok, Instagram) directly in the browser.
+ * TikTok, Instagram) via rss2json — zero rate-limit `HTTP 429`!
  *
- * NOTE: RSS feeds deliver live headlines. For deep Google-search-style factual
- * synthesis (e.g. "how long has X been in power?"), the Cloudflare Worker must
- * run Gemini with `tools: [{ google_search: {} }]`.
+ * Key upgrades:
+ * - Preserves the user's ACTUAL question/topic (e.g. "তারেক রহমান", "bank cybersecurity")
+ *   instead of overwriting it with a generic category query.
+ * - Drops bloated `site:... OR site:...` filters on topic searches so Google News
+ *   actually returns today's freshest articles from Prothom Alo, Daily Star, BBC, etc.
+ * - Sorts results newest-first by published date.
+ * - Never dumps Facebook/TikTok explore links onto a failed news/politics query.
  */
 
 export type ResearchIntent = 'social' | 'news' | 'general';
@@ -98,7 +99,7 @@ export const TREND_CATEGORIES: Array<{ id: TrendCategory; label: string; labelBn
 const RSS2JSON_BASE = 'https://api.rss2json.com/v1/api.json?rss_url=';
 const HN_FRONT_PAGE_URL =
   'https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=6';
-const FETCH_TIMEOUT_MS = 7500;
+const FETCH_TIMEOUT_MS = 8500;
 
 export function detectResearchIntent(prompt: string): ResearchIntent {
   const p = prompt.toLowerCase();
@@ -114,7 +115,7 @@ export function detectResearchIntent(prompt: string): ResearchIntent {
     /\b(news|headline|headlines|newspaper|paper|today|latest|current|breaking|update|khobor|ajker|politics|rajniti|economy|orthoniti|sports|khela|cricket|football|entertainment|binodon|cyber|bank|prothom\s*alo|daily\s*star|bbc|reuters|cnn|al\s*jazeera|guardian|kaler\s*kantho|jugantor|bdnews)\b/.test(
       p
     ) ||
-    /(খবর|আজকের|ব্রেকিং|নিউজ|আপডেট|পত্রিকা|রাজনীতি|অর্থনীতি|বিনোদন|খেলা|প্রযুক্তি|সাইবার|ব্যাংক|প্রথম আলো|যুগান্তর|কালের কণ্ঠ)/.test(
+    /(খবর|আজকের|ব্রেকিং|নিউজ|আপডেট|পত্রিকা|রাজনীতি|অর্থনীতি|বিনোদন|খেলা|প্রযুক্তি|সাইবার|ব্যাংক|প্রথম আলো|যুগান্তর|কালের কণ্ঠ|তারেক|ক্ষমতা|প্রধানমন্ত্রী|সরকার)/.test(
       p
     )
   ) {
@@ -145,7 +146,7 @@ export function detectTrendCategory(prompt: string): TrendCategory {
     /\b(politic|election|government|minister|parliament|pm|president|rajniti|tarek|tarique|bnp|awami|jamat)\b/.test(
       p
     ) ||
-    /(রাজনীতি|সরকার|নির্বাচন|মন্ত্রী|সংসদ|তারেক|ক্ষমতা)/.test(p)
+    /(রাজনীতি|সরকার|নির্বাচন|মন্ত্রী|সংসদ|তারেক|ক্ষমতা|প্রধানমন্ত্রী)/.test(p)
   ) {
     return 'politics';
   }
@@ -187,13 +188,13 @@ export function detectTrendCategory(prompt: string): TrendCategory {
 export function inferPlatformFromText(text: string, fallback: TrendPlatform): TrendPlatform {
   const lower = text.toLowerCase();
   if (/(prothom\s*alo|প্রথম আলো)/.test(lower)) return 'Prothom Alo';
-  if (/(the\s*daily\s*star|dailystar)/.test(lower)) return 'The Daily Star';
+  if (/(the\s*daily\s*star|dailystar|ডেইলি স্টার)/.test(lower)) return 'The Daily Star';
   if (/(kaler\s*kantho|কালের কণ্ঠ)/.test(lower)) return 'Kaler Kantho';
   if (/(jugantor|যুগান্তর)/.test(lower)) return 'Jugantor';
-  if (/(bdnews24|bdnews)/.test(lower)) return 'BDNews24';
-  if (/\bbbc\b/.test(lower)) return 'BBC';
-  if (/\breuters\b/.test(lower)) return 'Reuters';
-  if (/(al\s*jazeera|aljazeera)/.test(lower)) return 'Al Jazeera';
+  if (/(bdnews24|bdnews|বিডিনিউজ)/.test(lower)) return 'BDNews24';
+  if (/\bbbc\b|বিবিসি/.test(lower)) return 'BBC';
+  if (/\breuters\b|রয়টার্স/.test(lower)) return 'Reuters';
+  if (/(al\s*jazeera|aljazeera|আল জাজিরা)/.test(lower)) return 'Al Jazeera';
   if (/\bcnn\b/.test(lower)) return 'CNN';
   if (/(the\s*guardian|guardian)/.test(lower)) return 'The Guardian';
   if (/\b(tiktok|tik\s*tok)\b/.test(lower)) return 'TikTok';
@@ -246,6 +247,21 @@ export function stripHtml(raw: string): string {
     .replace(/&amp;/gi, '&')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractCleanSearchTopic(prompt: string): string {
+  return prompt
+    .replace(/[?!।,;:]+/g, ' ')
+    .replace(
+      /\b(give me|tell me|read|show|fetch|latest|today'?s?|news|headlines?|about|ajker|khobor|dao|bolo|newspaper|paper|all|what is|who is|how long|has been|are there|please)\b/gi,
+      ' '
+    )
+    .replace(
+      /(সর্বশেষ|আজকের|খবর|দাও|বলো|পত্রিকা|সব|শিরোনাম|জানাও|দেখাও|কি|কী|কতদিন|ধরে|আছে|আছেন|হয়েছে|হয়েছেন|সম্পর্কে)/g,
+      ' '
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -348,49 +364,46 @@ function buildGoogleNewsRssUrl(query: string, useBangla: boolean): string {
 }
 
 function buildCategoryQueries(category: TrendCategory): { bdQuery: string; intlQuery: string } {
-  const bdSites = '(site:prothomalo.com OR site:thedailystar.net OR site:kalerkantho.com OR site:jugantor.com OR site:bdnews24.com OR site:samakal.com OR site:ittefaq.com.bd)';
-  const intlSites = '(site:bbc.com OR site:reuters.com OR site:aljazeera.com OR site:cnn.com OR site:theguardian.com)';
-
   switch (category) {
     case 'politics':
       return {
-        bdQuery: `বাংলাদেশ রাজনীতি সরকার ${bdSites}`,
-        intlQuery: `world politics government election ${intlSites}`,
+        bdQuery: 'বাংলাদেশ রাজনীতি সরকার',
+        intlQuery: 'world politics government breaking news',
       };
     case 'economy':
       return {
-        bdQuery: `অর্থনীতি বাজার ডলার ব্যাংক ${bdSites}`,
-        intlQuery: `global economy finance market inflation ${intlSites}`,
+        bdQuery: 'বাংলাদেশ অর্থনীতি বাজার ডলার ব্যাংক',
+        intlQuery: 'global economy finance market inflation news',
       };
     case 'entertainment':
       return {
-        bdQuery: `বিনোদন সিনেমা নাটক তারকা ${bdSites}`,
-        intlQuery: `entertainment movie music celebrity ${intlSites}`,
+        bdQuery: 'বাংলাদেশ বিনোদন সিনেমা নাটক তারকা',
+        intlQuery: 'entertainment movie music celebrity news',
       };
     case 'sports':
       return {
-        bdQuery: `খেলাধুলা ক্রিকেট ফুটবল বাংলাদেশ ${bdSites}`,
-        intlQuery: `sports cricket football breaking ${intlSites}`,
+        bdQuery: 'বাংলাদেশ খেলাধুলা ক্রিকেট ফুটবল',
+        intlQuery: 'sports cricket football breaking news',
       };
     case 'tech':
       return {
-        bdQuery: `প্রযুক্তি AI সফটওয়্যার ${bdSites}`,
-        intlQuery: `technology AI software startup ${intlSites}`,
+        bdQuery: 'প্রযুক্তি AI সফটওয়্যার খবর',
+        intlQuery: 'technology AI software startup news',
       };
     case 'cyber':
       return {
-        bdQuery: `সাইবার ব্যাংক ওয়েবসাইট নিরাপত্তা হ্যাক ${bdSites}`,
-        intlQuery: `cybersecurity bank website outage breach ${intlSites}`,
+        bdQuery: 'বাংলাদেশ সাইবার ব্যাংক ওয়েবসাইট নিরাপত্তা',
+        intlQuery: 'cybersecurity bank website outage breach news',
       };
     case 'social':
       return {
-        bdQuery: 'Bangladesh trending Facebook OR TikTok OR Instagram OR LinkedIn OR Twitter',
-        intlQuery: 'trending today TikTok OR Instagram OR Facebook OR "Twitter" OR LinkedIn',
+        bdQuery: 'Bangladesh trending Facebook TikTok Instagram',
+        intlQuery: 'trending today TikTok Instagram Facebook Twitter LinkedIn',
       };
     default:
       return {
-        bdQuery: `বাংলাদেশ সর্বশেষ খবর ${bdSites}`,
-        intlQuery: `top world news today ${intlSites}`,
+        bdQuery: 'বাংলাদেশ সর্বশেষ খবর',
+        intlQuery: 'top world news today',
       };
   }
 }
@@ -401,7 +414,7 @@ async function fetchGoogleNewsItems(
   fallbackPlatform: TrendPlatform,
   fallbackEdition: TrendEdition,
   category: TrendCategory,
-  limit = 6
+  limit = 8
 ): Promise<TrendItem[]> {
   const rssUrl = buildGoogleNewsRssUrl(query, useBangla);
   const data = (await fetchJsonWithTimeout(
@@ -410,10 +423,8 @@ async function fetchGoogleNewsItems(
   if (!Array.isArray(data?.items)) return [];
 
   return data.items.slice(0, limit).map((item, idx) => {
-    const rawTitle = stripHtml(item.title || 'Headline');
-    // Google News titles often end with " - Source Name"
-    const cleanTitle = rawTitle;
-    const cleanDesc = stripHtml(item.description || '').slice(0, 150);
+    const cleanTitle = stripHtml(item.title || 'Headline');
+    const cleanDesc = stripHtml(item.description || '').slice(0, 160);
     const platform = inferPlatformFromText(`${cleanTitle} ${cleanDesc}`, fallbackPlatform);
     const edition = inferEditionFromPlatform(platform, fallbackEdition);
     const resolvedCategory =
@@ -453,7 +464,7 @@ async function fetchHackerNewsItems(limit = 4): Promise<TrendItem[]> {
     }));
 }
 
-function dedupeItems(items: TrendItem[]): TrendItem[] {
+function dedupeAndSortNewest(items: TrendItem[]): TrendItem[] {
   const seen = new Set<string>();
   const out: TrendItem[] = [];
   for (const item of items) {
@@ -462,7 +473,11 @@ function dedupeItems(items: TrendItem[]): TrendItem[] {
     seen.add(key);
     out.push(item);
   }
-  return out;
+  return out.sort((a, b) => {
+    const ta = a.publishedAt ? Date.parse(a.publishedAt) : 0;
+    const tb = b.publishedAt ? Date.parse(b.publishedAt) : 0;
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
 }
 
 export async function fetchLiveNewsAndTrends(
@@ -481,13 +496,9 @@ export async function fetchLiveNewsAndTrends(
         : detectResearchIntent(prompt);
 
   const { bdQuery, intlQuery } = buildCategoryQueries(category);
-  const cleanedCustom = prompt
-    .replace(
-      /\b(give me|tell me|read|show|fetch|latest|today'?s?|news|headlines?|about|ajker|khobor|dao|bolo|newspaper|paper|all|সর্বশেষ|আজকের|খবর|দাও|বলো|পত্রিকা|সব)\b/gi,
-      ' '
-    )
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleanedTopic = extractCleanSearchTopic(prompt);
+  const hasSpecificTopic = cleanedTopic.length >= 4 && forcedCategory === 'auto';
+  const topicHasBangla = /[\u0980-\u09FF]/.test(cleanedTopic);
 
   const tasks: Array<Promise<TrendItem[]>> = [];
 
@@ -495,16 +506,23 @@ export async function fetchLiveNewsAndTrends(
     tasks.push(fetchGoogleNewsItems(bdQuery, false, 'Web', 'Social', 'social', 5).catch(() => []));
     tasks.push(fetchGoogleNewsItems(intlQuery, false, 'Web', 'Social', 'social', 6).catch(() => []));
     tasks.push(fetchHackerNewsItems(3).catch(() => []));
-  } else {
-    const isSpecificQuestion = category === 'all' && cleanedCustom.length >= 10;
-    const bdSearch = isSpecificQuestion ? `${cleanedCustom} বাংলাদেশ` : bdQuery;
-    const intlSearch = isSpecificQuestion ? cleanedCustom : intlQuery;
-
+  } else if (hasSpecificTopic) {
+    // Search the user's ACTUAL question directly without losing it to a generic category query!
     tasks.push(
-      fetchGoogleNewsItems(bdSearch, true, 'Google News', 'BD', category, 6).catch(() => [])
+      fetchGoogleNewsItems(cleanedTopic, topicHasBangla, 'Google News', topicHasBangla ? 'BD' : 'International', category, 8).catch(() => [])
     );
     tasks.push(
-      fetchGoogleNewsItems(intlSearch, false, 'Google News', 'International', category, 6).catch(
+      fetchGoogleNewsItems(bdQuery, true, 'Google News', 'BD', category, 4).catch(() => [])
+    );
+    if (category === 'cyber' || category === 'tech') {
+      tasks.push(fetchHackerNewsItems(3).catch(() => []));
+    }
+  } else {
+    tasks.push(
+      fetchGoogleNewsItems(bdQuery, true, 'Google News', 'BD', category, 7).catch(() => [])
+    );
+    tasks.push(
+      fetchGoogleNewsItems(intlQuery, false, 'Google News', 'International', category, 6).catch(
         () => []
       )
     );
@@ -514,7 +532,7 @@ export async function fetchLiveNewsAndTrends(
   }
 
   const settled = await Promise.all(tasks);
-  let items: TrendItem[] = dedupeItems(settled.flat());
+  let items: TrendItem[] = dedupeAndSortNewest(settled.flat());
 
   if (intent === 'social' || category === 'social') {
     const existingPlatforms = new Set(items.map((i) => i.platform));
@@ -522,42 +540,34 @@ export async function fetchLiveNewsAndTrends(
       (link) => !existingPlatforms.has(link.platform)
     );
     items = [...items, ...exploreFallback].slice(0, 12);
-  } else if (items.length === 0) {
-    items = buildSocialTrendExploreLinks();
   } else {
     items = items.slice(0, 12);
   }
 
-  const bdItems = items.filter((i) => i.edition === 'BD');
-  const intlItems = items.filter((i) => i.edition === 'International');
-  const socialItems = items.filter((i) => i.edition === 'Social');
-
   const spokenLimit = Math.min(items.length, 10);
   const spokenHeadlines = items
     .slice(0, spokenLimit)
-    .map((item, i) => `${i + 1}. [${item.platform}] ${item.title}`)
+    .map(
+      (item, i) =>
+        `${i + 1}. [${item.publishedAt ? `${item.publishedAt} · ` : ''}${item.platform}] ${item.title}`
+    )
     .join('. ');
 
   const sectionLabel =
     TREND_CATEGORIES.find((c) => c.id === category)?.labelBn ?? 'সর্বশেষ';
 
-  const confirmationPrompt =
-    intent === 'social' || category === 'social'
-      ? 'আপনি কি নির্দিষ্ট কোনো প্ল্যাটফর্ম (যেমন Facebook, X, LinkedIn, TikTok বা Instagram) অথবা কোনো বিভাগ (রাজনীতি, অর্থনীতি, বিনোদন, খেলাধুলা বা প্রযুক্তি) সম্পর্কে আরও বিস্তারিত শুনতে চান?'
-      : intlItems.length > 0 && bdItems.length > 0
-        ? `আমি বাংলাদেশ ও আন্তর্জাতিক পত্রিকার ${spokenLimit}টি প্রধান শিরোনাম পড়লাম। আপনি কি এখন আন্তর্জাতিক পত্রিকা (BBC, Reuters, Al Jazeera, CNN) থেকে আরও বিস্তারিত শুনবেন, নাকি রাজনীতি, অর্থনীতি, বিনোদন, খেলাধুলা, প্রযুক্তি বা সাইবার ও ব্যাংকিং বিভাগ পড়ব?`
-        : 'আপনি কি এখন অন্য কোনো পত্রিকা (যেমন Prothom Alo, The Daily Star, Kaler Kantho, BBC, Reuters) অথবা অন্য কোনো বিভাগের শিরোনাম শুনতে চান?';
-
   const summary =
-    intent === 'social' || category === 'social'
-      ? `সোশ্যাল মিডিয়া ট্রেন্ডস (${socialItems.length || items.length}টি আপডেট): ${spokenHeadlines}. ${confirmationPrompt}`
-      : `${sectionLabel} লাইভ হেডলাইন (${new Date().toISOString().slice(0, 10)}): ${spokenHeadlines}. ${confirmationPrompt}`;
+    items.length === 0
+      ? `দুঃখিত বস, "${cleanedTopic || prompt}" নিয়ে এই মুহূর্তে কোনো লাইভ হেডলাইন পাওয়া যায়নি। একটু পরে আবার চেষ্টা করুন অথবা অন্যভাবে প্রশ্ন করুন।`
+      : intent === 'social' || category === 'social'
+        ? `সোশ্যাল মিডিয়া ট্রেন্ডস (${items.length}টি আপডেট): ${spokenHeadlines}. আপনি কি নির্দিষ্ট কোনো প্ল্যাটফর্ম বা বিভাগ নিয়ে আরও জানতে চান?`
+        : `${sectionLabel} লাইভ হেডলাইন (${new Date().toISOString().slice(0, 10)}): ${spokenHeadlines}. আপনি কি আন্তর্জাতিক পত্রিকা (BBC, Reuters, Al Jazeera, CNN) অথবা অন্য কোনো বিভাগ পড়ব?`;
 
   return {
     intent,
     category,
     items,
     summary,
-    providerUsed: 'BD + Intl Live News & Social Feeds (No PC Needed)',
+    providerUsed: 'Live Google News RSS (BD + Intl)',
   };
 }

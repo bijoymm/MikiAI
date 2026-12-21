@@ -416,7 +416,7 @@ export async function dispatchAgentCommand(
     };
   }
 
-  // 3. RESEARCH AGENT (Cloud Search -> Live RSS & Social Media Trends fallback — NO PC NEEDED!)
+  // 3. RESEARCH AGENT (Live Google Search -> Live RSS Headlines + Gemini Synthesis fallback — ZERO 429 & NO PC NEEDED!)
   if (args.agent === 'research') {
     const todayIso = new Date().toISOString().slice(0, 10);
     const liveTrendsFetcher = deps.fetchLiveTrends ?? fetchLiveNewsAndTrends;
@@ -443,18 +443,43 @@ export async function dispatchAgentCommand(
       cloudError = err instanceof Error ? err.message : 'cloud unavailable';
     }
 
-    // Zero-PC fallback: direct live Google News, Hacker News, and Social Trend feeds
+    // Zero-429 fallback: direct live dated Google News RSS (BD + Intl) -> Gemini Synthesis (no search tool quota!)
     try {
       const live = await liveTrendsFetcher(args.prompt);
+      let finalSummary = live.summary;
+      let usedModel = live.providerUsed;
+
+      if (live.items.length > 0 && live.intent !== 'social') {
+        try {
+          const contextLines = live.items
+            .slice(0, 10)
+            .map(
+              (item, i) =>
+                `${i + 1}. [${item.publishedAt || todayIso} | ${item.platform}] ${item.title}${item.summary ? ` — ${item.summary}` : ''}`
+            )
+            .join('\n');
+          const synth = await deps.callCloudFallback(
+            `Today's date is ${todayIso}. CRITICAL: Rely ONLY on the verified LIVE news headlines fetched RIGHT NOW below (do NOT use outdated pre-2026 memory!). Answer the user's question in natural Bengali (calling the user "বস" occasionally with a warm human touch). If the headlines directly reveal a newer officeholder/fact (for example, who is currently Prime Minister or what happened with banks), state that clearly with the headline date. If asked for general headlines, share 6–10 crisp items and ask whether to read International newspapers or another category next.\n\nUser Question: ${args.prompt}\n\nVerified Live Headlines:\n${contextLines}`,
+            { useSearch: false, useUrlContext: false }
+          );
+          if (synth.reply?.trim()) {
+            finalSummary = synth.reply.trim();
+            usedModel = `${synth.providerUsed} + Live RSS`;
+          }
+        } catch {
+          // Keep raw live RSS headlines summary if synthesis call fails
+        }
+      }
+
       deps.onAgentActivity?.(
         'research',
-        `Live feeds (${live.items.length} items) — ${cloudError ? 'cloud fallback' : 'ready'}`
+        `Live news (${live.items.length} items) — ${cloudError ? 'RSS+AI synthesis' : 'ready'}`
       );
       return {
-        ok: true,
+        ok: live.items.length > 0,
         agent: 'research',
-        modelUsed: live.providerUsed,
-        summary: live.summary,
+        modelUsed: usedModel,
+        summary: finalSummary,
         items: live.items,
       };
     } catch (err) {
