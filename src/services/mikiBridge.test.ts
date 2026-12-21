@@ -29,7 +29,7 @@ const BASE_TELEMETRY: SystemTelemetry = {
 test('uses Cloudflare tunnel URL as default for Home PC and empty default for Office PC', () => {
   assert.equal(
     DEFAULT_MIKI_BRIDGE_URL,
-    'wss://kurt-mrna-automobile-potato.trycloudflare.com'
+    'wss://gmt-instances-labs-lift.trycloudflare.com'
   );
   assert.equal(RECONNECT_INTERVAL_MS, 5000);
   const defaults = getDefaultBridgeUrls({});

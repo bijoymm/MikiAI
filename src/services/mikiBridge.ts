@@ -27,7 +27,7 @@ export const PC_DEVICE_LABELS: Record<PcDeviceId, string> = {
 };
 
 export const DEFAULT_MIKI_BRIDGE_URL =
-  'wss://kurt-mrna-automobile-potato.trycloudflare.com';
+  'wss://gmt-instances-labs-lift.trycloudflare.com';
 export const DEFAULT_OFFICE_BRIDGE_URL = '';
 export const RECONNECT_INTERVAL_MS = 5000;
 
@@ -289,6 +289,7 @@ export interface TelemetrySubscriptionCallbacks {
   onUpdate: (next: SystemTelemetry, pcOnline: boolean) => void;
   onStatusChange?: (pcOnline: boolean) => void;
   onBridgeReady?: (handle: BridgeAgentHandle | null) => void;
+  onError?: (reason: string) => void;
 }
 
 /**
@@ -432,13 +433,20 @@ export function subscribeSystemTelemetry(
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event: CloseEvent) => {
       if (socket === ws) {
         socket = null;
       }
       rejectAllPending('PC WebSocket bridge disconnected.');
       callbacks.onBridgeReady?.(null);
       if (disposed) return;
+      const code = event?.code ?? 1006;
+      const reason =
+        event?.reason?.trim() ||
+        (code === 1006
+          ? 'Tunnel unreachable or local bridge on 127.0.0.1:8765 is offline (code 1006).'
+          : `WebSocket closed (code ${code}).`);
+      callbacks.onError?.(reason);
       emitStatus(false);
       scheduleReconnect();
     };

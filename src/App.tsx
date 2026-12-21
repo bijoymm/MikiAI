@@ -295,18 +295,26 @@ export default function App() {
       return;
     }
 
+    let lastLoggedErr = '';
     return subscribeSystemTelemetry(
       INITIAL_TELEMETRY,
       {
         onUpdate: (next, pcOnline) => {
+          lastLoggedErr = '';
           setTelemetry(next);
           applyBridgeStatus(pcOnline);
         },
         onStatusChange: (online) => {
+          if (online) lastLoggedErr = '';
           applyBridgeStatus(online);
         },
         onBridgeReady: (handle) => {
           bridgeHandleRef.current = handle;
+        },
+        onError: (reason) => {
+          if (reason === lastLoggedErr) return;
+          lastLoggedErr = reason;
+          pushLog('WARN', deviceLabel, `${activeBridgeUrl} — ${reason}`);
         },
       },
       activeBridgeUrl

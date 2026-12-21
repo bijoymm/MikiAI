@@ -131,6 +131,27 @@
   46%, 96% { transform: scaleY(0.12); }
 }
 
+@keyframes miki-lip-glow {
+  0%, 100% { transform: translate(-50%, -50%) scaleY(0.28) scaleX(0.92); opacity: 0.45; }
+  16% { transform: translate(-50%, -50%) scaleY(1.15) scaleX(1.04); opacity: 0.95; }
+  32% { transform: translate(-50%, -50%) scaleY(0.42) scaleX(0.88); opacity: 0.6; }
+  48% { transform: translate(-50%, -50%) scaleY(1.38) scaleX(1.08); opacity: 1; }
+  66% { transform: translate(-50%, -50%) scaleY(0.35) scaleX(0.94); opacity: 0.52; }
+  82% { transform: translate(-50%, -50%) scaleY(0.96) scaleX(1.02); opacity: 0.9; }
+}
+
+@keyframes miki-eye-glow {
+  0%, 100% { opacity: 0.25; transform: scale(0.92); }
+  50% { opacity: 0.72; transform: scale(1.18); }
+}
+
+@keyframes miki-scan-sweep {
+  0% { transform: translateY(-100%); opacity: 0; }
+  18% { opacity: 0.28; }
+  82% { opacity: 0.22; }
+  100% { transform: translateY(100%); opacity: 0; }
+}
+
 .animate-miki-spin {
   animation: miki-spin-slow 24s linear infinite;
 }
@@ -175,6 +196,19 @@
   transform-origin: center center;
 }
 
+.animate-miki-lip-glow {
+  animation: miki-lip-glow 0.52s ease-in-out infinite;
+  transform-origin: center center;
+}
+
+.animate-miki-eye-glow {
+  animation: miki-eye-glow 2.4s ease-in-out infinite;
+}
+
+.animate-miki-scan {
+  animation: miki-scan-sweep 4.6s linear infinite;
+}
+
 .animate-miki-blink {
   animation: miki-eye-blink 4.8s ease-in-out infinite;
   transform-origin: center center;
@@ -191,6 +225,9 @@
   .animate-miki-head-idle,
   .animate-miki-head-talk,
   .animate-miki-mouth-talk,
+  .animate-miki-lip-glow,
+  .animate-miki-eye-glow,
+  .animate-miki-scan,
   .animate-miki-blink {
     animation: none !important;
   }

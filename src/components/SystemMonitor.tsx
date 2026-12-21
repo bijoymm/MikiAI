@@ -44,17 +44,24 @@ export function SystemMonitor({
     setSettingsOpen(true);
   };
 
+  const normalizeInputUrl = (raw: string): string => {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (trimmed.startsWith('https://')) return `wss://${trimmed.slice(8)}`;
+    if (trimmed.startsWith('http://')) return `ws://${trimmed.slice(7)}`;
+    return trimmed;
+  };
+
   const handleSave = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const trimmedHome = homeDraft.trim();
-    const trimmedOffice = officeDraft.trim();
+    const trimmedHome = normalizeInputUrl(homeDraft);
+    const trimmedOffice = normalizeInputUrl(officeDraft);
 
     if (trimmedHome && !isValidWsUrl(trimmedHome)) {
-      setFormError('Home PC URL must start with ws:// or wss://');
+      setFormError('Home PC URL must start with ws://, wss://, or https://');
       return;
     }
     if (trimmedOffice && !isValidWsUrl(trimmedOffice)) {
-      setFormError('Office PC URL must start with ws:// or wss://');
+      setFormError('Office PC URL must start with ws://, wss://, or https://');
       return;
     }
 
