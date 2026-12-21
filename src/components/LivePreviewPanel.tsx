@@ -140,10 +140,10 @@ export function LivePreviewPanel({
   return (
     <section
       data-testid="live-preview-panel"
-      className="miki-panel rounded-2xl p-3.5 flex flex-col flex-1 min-h-[380px] overflow-hidden"
+      className="miki-panel rounded-2xl p-3.5 flex flex-col flex-1 min-h-0 overflow-hidden"
     >
       {/* Top Header */}
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/15 pb-2">
+      <div className="mb-2 shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/15 pb-2">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             {isWorking ? (
@@ -257,7 +257,7 @@ export function LivePreviewPanel({
 
       {/* Newspaper & Social Category Quick-Fetch Chips */}
       {onQuickFetchCategory ? (
-        <div className="mb-2 flex items-center gap-1 overflow-x-auto pb-0.5">
+        <div className="mb-2 shrink-0 flex items-center gap-1 overflow-x-auto pb-0.5">
           {TREND_CATEGORIES.map((cat) => {
             const active = item?.category === cat.id;
             return (
@@ -281,7 +281,7 @@ export function LivePreviewPanel({
 
       {/* Recent Multi-Agent Preview History Switcher */}
       {history.length > 1 && onSelectHistoryItem ? (
-        <div className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+        <div className="mb-2 shrink-0 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {history.slice(0, 6).map((h) => {
             const selected = item?.id === h.id;
             return (
@@ -366,7 +366,7 @@ export function LivePreviewPanel({
             </span>
           </div>
         ) : item.items && item.items.length > 0 ? (
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
             {item.items.map((trend) => (
               <a
                 key={trend.id}
@@ -410,8 +410,8 @@ export function LivePreviewPanel({
             ))}
           </div>
         ) : item.kind === 'browser' && item.url ? (
-          <div className="flex-1 flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between gap-2 border-b border-sky-400/15 bg-[#0B1528] px-3 py-2">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-sky-400/15 bg-[#0B1528] px-3 py-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Globe className="h-3.5 w-3.5 text-sky-300 shrink-0" />
                 <span className="font-mono text-[11px] text-slate-200 truncate">
@@ -428,7 +428,7 @@ export function LivePreviewPanel({
                 <ExternalLink className="h-2.5 w-2.5" />
               </a>
             </div>
-            <div className="flex-1 overflow-y-auto p-3.5 text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
               {item.content}
             </div>
           </div>
@@ -437,14 +437,14 @@ export function LivePreviewPanel({
             title="MIKI Command Center Live Preview"
             srcDoc={codeBlock.content}
             sandbox="allow-forms allow-scripts"
-            className="flex-1 w-full h-full bg-white"
+            className="flex-1 min-h-0 w-full h-full bg-white"
           />
         ) : codeBlock ? (
-          <pre className="flex-1 overflow-auto p-3 text-[11.5px] font-mono text-slate-200 leading-relaxed">
+          <pre className="flex-1 min-h-0 overflow-auto p-3 text-[11.5px] font-mono text-slate-200 leading-relaxed">
             <code>{codeBlock.content}</code>
           </pre>
         ) : (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-2 text-xs text-slate-200 leading-relaxed">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2 text-xs text-slate-200 leading-relaxed">
             {segments.map((seg, idx) => (
               <p key={idx} className="whitespace-pre-wrap">
                 {seg.content}

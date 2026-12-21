@@ -129,7 +129,7 @@ export function AiCoreVisualizer({
       className={
         isFullscreen
           ? 'fixed inset-0 z-[80] flex flex-col items-center justify-center overflow-hidden bg-[#040914] p-6'
-          : 'miki-panel relative flex flex-col items-center justify-center overflow-hidden rounded-2xl p-4 min-h-[344px] shrink-0'
+          : 'miki-panel relative flex flex-col items-center justify-center overflow-hidden rounded-2xl p-3 h-[260px] lg:h-[285px] xl:h-[310px] shrink-0'
       }
     >
       {/* Subtle Fullscreen Ambient Grid when expanded */}
@@ -185,7 +185,7 @@ export function AiCoreVisualizer({
         onClick={onActivateVoice}
         aria-label={`MIKI avatar (${isLive ? 'live' : 'idle'}). Click to toggle voice.`}
         className={`group relative flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
-          isFullscreen ? 'h-[min(74vw,520px)] w-[min(74vw,520px)]' : 'h-72 w-72'
+          isFullscreen ? 'h-[min(74vw,520px)] w-[min(74vw,520px)]' : 'h-56 w-56 lg:h-60 lg:w-60 xl:h-64 xl:w-64'
         }`}
       >
         {/* Ambient radial bloom */}

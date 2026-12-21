@@ -1415,7 +1415,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen w-full miki-grid-bg text-slate-100 flex">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
       {/* Left Sidebar Navigation */}
       <Sidebar
         activeSection={activeSection}
@@ -1446,7 +1446,7 @@ export default function App() {
       />
 
       {/* Right Main Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 lg:min-h-0 lg:overflow-hidden">
         <TopHeader
           activeSectionLabel={activeSectionLabel}
           systemHealth={systemHealth}
@@ -1468,7 +1468,13 @@ export default function App() {
           }}
         />
 
-        <main className="flex-1 px-4 py-4 lg:px-5 lg:py-3.5 pb-24 lg:pb-3.5 max-w-[2000px] w-full mx-auto">
+        <main
+          className={`flex-1 min-h-0 px-4 py-4 lg:px-5 lg:py-3 pb-24 lg:pb-3 max-w-[2000px] w-full mx-auto ${
+            activeSection === 'command-center'
+              ? 'lg:flex lg:flex-col lg:overflow-hidden'
+              : 'lg:overflow-y-auto'
+          }`}
+        >
           {activeSection === 'command-center' ? (
             <>
               {/* Mobile Command Center Layout */}
@@ -1486,11 +1492,11 @@ export default function App() {
                 onNavigate={setActiveSection}
               />
 
-              {/* Desktop / 2K Widescreen Command Center Layout — Center Hero Avatar + Live Preview */}
-              <div className="hidden lg:flex flex-col gap-3">
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
+              {/* Desktop / 2K Widescreen Command Center Layout — Frozen 100vh Cockpit with Internal Scroll */}
+              <div className="hidden lg:flex flex-col gap-3 flex-1 min-h-0 overflow-hidden">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch flex-1 min-h-0 overflow-hidden">
                   {/* Left Compact Rail: Overview | System Monitor | Compact Memory Insights */}
-                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0">
+                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0 min-h-0 overflow-y-auto pr-0.5">
                     <AiCoreOverview
                       memoryCount={totalMemories}
                       activeAgentsCount={activeAgentsCount}
@@ -1525,8 +1531,8 @@ export default function App() {
                     />
                   </div>
 
-                  {/* Center Hero Column: BIG Clean AI Avatar Card (Fullscreen capable) + Multi-Agent Live Preview */}
-                  <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0">
+                  {/* Center Hero Column: BIG Clean AI Avatar Card (Fullscreen capable) + Frozen Scrollable Live Preview */}
+                  <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0 overflow-hidden">
                     <AiCoreVisualizer
                       voiceState={voiceState}
                       onActivateVoice={handleToggleVoice}
@@ -1556,7 +1562,7 @@ export default function App() {
                   </div>
 
                   {/* Right Compact Rail: Intelligence Feed | Compact Active Agents | Mission Timeline */}
-                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0">
+                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0 min-h-0 overflow-y-auto pr-0.5">
                     <LiveIntelligenceFeed logs={logs} />
                     <ActiveAgentsGrid
                       agents={agents}
