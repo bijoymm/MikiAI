@@ -204,7 +204,7 @@ export interface AgentDispatchDeps {
   addMemory: (content: string) => MemoryEntry;
   callCloudFallback: (
     prompt: string,
-    options?: { useSearch?: boolean; preferredModel?: string }
+    options?: { useSearch?: boolean; useUrlContext?: boolean; preferredModel?: string }
   ) => Promise<{ reply: string; providerUsed: string }>;
   fetchLiveTrends?: (prompt: string) => Promise<LiveTrendsResult>;
   callAntigravity?: (
@@ -423,8 +423,8 @@ export async function dispatchAgentCommand(
     let cloudError = '';
     try {
       const cloud = await deps.callCloudFallback(
-        `Today's date is ${todayIso}. You are MIKI's Research Agent. Use live web search to answer with up-to-date facts, news headlines, and social media trends (Facebook, X/Twitter, LinkedIn, TikTok, Instagram) from today. Summarize concisely in 3-5 sentences so it sounds natural when read aloud:\n\n${args.prompt}`,
-        { useSearch: true }
+        `Today's date is ${todayIso}. You are MIKI's live Research Agent. Use Google Search and URL Context to read live pages and answer accurately with verified real-time facts from today — never guess from old memory. Occasionally call the user "বস" (Boss) naturally with a warm human touch. For news/headlines, cover popular Bangladeshi (Prothom Alo, The Daily Star, Kaler Kantho, Jugantor, BDNews24) and International (BBC, Reuters, Al Jazeera, CNN, The Guardian) newspapers across politics, economy, entertainment, sports, tech, cybersecurity/banking, and social media (Facebook, X/Twitter, LinkedIn, TikTok, Instagram). Share 6–10 crisp headlines instead of stopping at 1–2, then briefly ask if they want International papers or another specific newspaper/category next:\n\n${args.prompt}`,
+        { useSearch: true, useUrlContext: true }
       );
       const reply = cloud.reply.trim();
       const seemsOldOrRefusal =

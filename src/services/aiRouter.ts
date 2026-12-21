@@ -105,13 +105,15 @@ export interface CloudFallbackResponse {
 
 export interface CloudFallbackOptions {
   useSearch?: boolean;
+  useUrlContext?: boolean;
   preferredModel?: string;
 }
 
 /**
  * Calls the cloud fallback Worker endpoint with POST { prompt: userCommand }
- * (plus optional useSearch: true for live Google Search grounding and
- * preferredModel such as "gemini-4-hydrogen" for Coding Agent)
+ * (plus optional useSearch: true for live Google Search grounding,
+ * useUrlContext: true for full-page reading, and preferredModel such as
+ * "gemini-4-hydrogen" for Coding Agent)
  * and reads { reply, providerUsed } from the JSON response.
  */
 export async function callCloudFallback(
@@ -125,6 +127,9 @@ export async function callCloudFallback(
   const bodyPayload: Record<string, unknown> = { prompt: userCommand };
   if (options?.useSearch) {
     bodyPayload.useSearch = true;
+  }
+  if (options?.useUrlContext) {
+    bodyPayload.useUrlContext = true;
   }
   if (options?.preferredModel) {
     bodyPayload.preferredModel = options.preferredModel;

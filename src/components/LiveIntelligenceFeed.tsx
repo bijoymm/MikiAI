@@ -20,7 +20,7 @@ export function LiveIntelligenceFeed({ logs }: LiveIntelligenceFeedProps) {
   const visibleLogs = filterLogs(logs, severityFilter);
 
   return (
-    <section className="miki-panel rounded-2xl p-3 flex flex-col h-[270px] shrink-0">
+    <section className="miki-panel rounded-2xl p-3 flex flex-col h-[290px] shrink-0">
       <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100 whitespace-nowrap">
           Intelligence Feed
@@ -62,7 +62,7 @@ export function LiveIntelligenceFeed({ logs }: LiveIntelligenceFeedProps) {
                     {entry.severity}
                   </span>
                   <span className="text-xs font-medium text-slate-200 truncate">
-                    {entry.source}
+                    MIKI
                   </span>
                 </div>
                 <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">

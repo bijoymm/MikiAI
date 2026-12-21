@@ -14,7 +14,13 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { MikiAgentId } from '../services/agentDispatcher';
-import type { TrendItem, TrendPlatform } from '../services/liveTrends';
+import {
+  TREND_CATEGORIES,
+  type TrendCategory,
+  type TrendEdition,
+  type TrendItem,
+  type TrendPlatform,
+} from '../services/liveTrends';
 import {
   downloadCodeSnippet,
   extractLatestCodeBlock,
@@ -32,6 +38,7 @@ export interface PreviewItem {
   status?: 'working' | 'done' | 'error';
   url?: string;
   items?: TrendItem[];
+  category?: TrendCategory;
 }
 
 interface LivePreviewPanelProps {
@@ -40,6 +47,7 @@ interface LivePreviewPanelProps {
   onSelectHistoryItem?: (item: PreviewItem) => void;
   onQuickFetchNews?: () => void;
   onQuickFetchSocial?: () => void;
+  onQuickFetchCategory?: (category: TrendCategory) => void;
   onOpenConversations?: () => void;
 }
 
@@ -50,8 +58,24 @@ const PLATFORM_STYLE: Record<TrendPlatform, string> = {
   TikTok: 'border-pink-400/35 bg-pink-500/15 text-pink-200',
   Instagram: 'border-fuchsia-400/35 bg-fuchsia-500/15 text-fuchsia-200',
   'Google News': 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200',
+  'Prothom Alo': 'border-rose-400/35 bg-rose-500/15 text-rose-200',
+  'The Daily Star': 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200',
+  'Kaler Kantho': 'border-orange-400/35 bg-orange-500/15 text-orange-200',
+  Jugantor: 'border-amber-400/35 bg-amber-500/15 text-amber-200',
+  BDNews24: 'border-teal-400/35 bg-teal-500/15 text-teal-200',
+  BBC: 'border-red-400/35 bg-red-500/15 text-red-200',
+  Reuters: 'border-amber-300/35 bg-amber-500/15 text-amber-100',
+  'Al Jazeera': 'border-yellow-400/35 bg-yellow-500/15 text-yellow-200',
+  CNN: 'border-rose-500/35 bg-rose-600/15 text-rose-100',
+  'The Guardian': 'border-indigo-400/35 bg-indigo-500/15 text-indigo-200',
   'Hacker News': 'border-amber-400/35 bg-amber-500/15 text-amber-200',
   Web: 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200',
+};
+
+const EDITION_STYLE: Record<TrendEdition, string> = {
+  BD: 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200',
+  International: 'border-sky-400/30 bg-sky-500/10 text-sky-200',
+  Social: 'border-fuchsia-400/30 bg-fuchsia-500/10 text-fuchsia-200',
 };
 
 const AGENT_BADGE: Record<MikiAgentId, string> = {
@@ -70,6 +94,7 @@ export function LivePreviewPanel({
   onSelectHistoryItem,
   onQuickFetchNews,
   onQuickFetchSocial,
+  onQuickFetchCategory,
   onOpenConversations,
 }: LivePreviewPanelProps) {
   const codeBlock = item ? extractLatestCodeBlock(item.content) : null;
@@ -142,7 +167,7 @@ export function LivePreviewPanel({
             <button
               type="button"
               onClick={onQuickFetchNews}
-              title="Fetch today's live news (no PC needed)"
+              title="Fetch today's BD & International newspaper headlines (no PC needed)"
               className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/22 transition-colors whitespace-nowrap"
             >
               <Newspaper className="h-3 w-3" />
@@ -213,6 +238,30 @@ export function LivePreviewPanel({
         </div>
       </div>
 
+      {/* Newspaper & Social Category Quick-Fetch Chips */}
+      {onQuickFetchCategory ? (
+        <div className="mb-2 flex items-center gap-1 overflow-x-auto pb-0.5">
+          {TREND_CATEGORIES.map((cat) => {
+            const active = item?.category === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => onQuickFetchCategory(cat.id)}
+                title={`${cat.label} (${cat.labelBn})`}
+                className={`shrink-0 rounded-md border px-2 py-0.5 font-mono text-[9.5px] font-semibold transition-colors whitespace-nowrap ${
+                  active
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
+                    : 'border-sky-400/18 bg-[#0A1324]/75 text-slate-300 hover:border-sky-400/40 hover:text-sky-100'
+                }`}
+              >
+                {cat.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
       {/* Recent Multi-Agent Preview History Switcher */}
       {history.length > 1 && onSelectHistoryItem ? (
         <div className="mb-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
@@ -247,8 +296,8 @@ export function LivePreviewPanel({
             <p className="text-xs font-semibold text-slate-200">
               All Agents Stream Their Work Here
             </p>
-            <p className="text-[11px] text-slate-400 max-w-[360px] leading-relaxed">
-              Ask MIKI to write a login page (Gemini 4 Hydrogen), search live news &amp; FB / X / LinkedIn / TikTok / Instagram trends (works even without PC), or browse/run tasks — every live preview appears right below the avatar.
+            <p className="text-[11px] text-slate-400 max-w-[390px] leading-relaxed">
+              Live BD &amp; International newspapers (Prothom Alo, Daily Star, Kaler Kantho, Jugantor, BBC, Reuters, Al Jazeera, CNN, Guardian) across Politics, Economy, Sports, Tech, Entertainment, Cyber &amp; Social Trends — plus live code previews.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
               {onQuickFetchNews ? (
@@ -258,7 +307,7 @@ export function LivePreviewPanel({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
                 >
                   <Newspaper className="h-3.5 w-3.5" />
-                  Load Today&apos;s News
+                  Load BD &amp; Intl News
                 </button>
               ) : null}
               {onQuickFetchSocial ? (
@@ -310,12 +359,26 @@ export function LivePreviewPanel({
                 className="group block rounded-xl border border-sky-400/16 bg-[#0B1528]/85 p-3 hover:border-sky-400/40 transition-colors"
               >
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${PLATFORM_STYLE[trend.platform]}`}
-                  >
-                    {trend.platform}
-                  </span>
-                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${PLATFORM_STYLE[trend.platform]}`}
+                    >
+                      {trend.platform}
+                    </span>
+                    {trend.edition ? (
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${EDITION_STYLE[trend.edition]}`}
+                      >
+                        {trend.edition === 'International' ? 'INTL' : trend.edition.toUpperCase()}
+                      </span>
+                    ) : null}
+                    {trend.category && trend.category !== 'all' ? (
+                      <span className="rounded border border-slate-500/30 bg-slate-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-300">
+                        {trend.category}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 shrink-0">
                     {trend.publishedAt ? <span>{trend.publishedAt}</span> : null}
                     <ExternalLink className="h-3 w-3 opacity-60 group-hover:opacity-100 group-hover:text-sky-300" />
                   </div>

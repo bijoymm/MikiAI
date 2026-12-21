@@ -7,6 +7,7 @@ interface MemoryInsightsProps {
   sessionTurns: number;
   openTasks: number;
   onOpenMemory: () => void;
+  compact?: boolean;
 }
 
 export function MemoryInsights({
@@ -15,32 +16,33 @@ export function MemoryInsights({
   sessionTurns,
   openTasks,
   onOpenMemory,
+  compact = false,
 }: MemoryInsightsProps) {
   const width = 320;
-  const height = 66;
+  const height = compact ? 38 : 54;
   const values = growth.map((g) => g.memories);
-  const { linePath, areaPath, coords } = buildLineChartPaths(values, width, height, 8);
+  const { linePath, areaPath, coords } = buildLineChartPaths(values, width, height, 6);
 
   return (
-    <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between h-full">
-      <div className="mb-2 flex items-center justify-between gap-2">
+    <section className={`miki-panel rounded-2xl flex flex-col justify-between ${compact ? 'p-3' : 'p-3.5 h-full'}`}>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100">
           Memory Insights
         </h2>
         <button
           type="button"
           onClick={onOpenMemory}
-          className="text-xs font-medium text-sky-300 hover:text-sky-200 transition-colors whitespace-nowrap"
+          className="text-[11px] font-medium text-sky-300 hover:text-sky-200 transition-colors whitespace-nowrap"
         >
           Inspect
         </button>
       </div>
 
-      {/* Mini Line Chart */}
-      <div className="rounded-xl border border-sky-400/14 bg-[#060D1A]/70 p-2">
+      {/* Compact Mini Line Chart */}
+      <div className="rounded-lg border border-sky-400/14 bg-[#060D1A]/70 px-2 py-1">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="h-[66px] w-full overflow-visible"
+          className={`${compact ? 'h-[38px]' : 'h-[50px]'} w-full overflow-visible`}
           role="img"
           aria-label={`Memory growth chart ending at ${totalMemories} memories`}
         >
@@ -50,13 +52,13 @@ export function MemoryInsights({
               <stop offset="100%" stopColor="rgba(56, 189, 248, 0.0)" />
             </linearGradient>
           </defs>
-          <line x1="8" y1={height - 8} x2={width - 8} y2={height - 8} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
+          <line x1="6" y1={height - 6} x2={width - 6} y2={height - 6} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
           <path d={areaPath} fill="url(#mikiMemoryGrad)" />
           <path
             d={linePath}
             fill="none"
             stroke="#38BDF8"
-            strokeWidth="2.2"
+            strokeWidth="2"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
@@ -65,37 +67,37 @@ export function MemoryInsights({
               key={idx}
               cx={pt.x}
               cy={pt.y}
-              r={idx === coords.length - 1 ? 3.5 : 2}
+              r={idx === coords.length - 1 ? 3 : 1.8}
               fill={idx === coords.length - 1 ? '#10B981' : '#38BDF8'}
             />
           ))}
         </svg>
-        <div className="mt-1 flex items-center justify-between px-1 font-mono text-[10px] text-slate-400">
+        <div className="flex items-center justify-between px-0.5 font-mono text-[9px] text-slate-500 leading-none">
           {growth.map((pt) => (
             <span key={pt.label}>{pt.label}</span>
           ))}
         </div>
       </div>
 
-      {/* Summary Stats */}
-      <div className="mt-2.5 grid grid-cols-3 gap-2 pt-2 border-t border-sky-400/12 text-center">
+      {/* Compact Single-Row Summary Stats */}
+      <div className="mt-2 grid grid-cols-3 gap-1.5 pt-1.5 border-t border-sky-400/12 text-center">
         <div>
-          <div className="font-mono text-base font-semibold tabular-nums text-sky-200">
+          <div className="font-mono text-sm font-semibold tabular-nums text-sky-200 leading-tight">
             {totalMemories.toLocaleString()}
           </div>
-          <div className="text-[11px] text-slate-400">Total Memories</div>
+          <div className="text-[10px] text-slate-400 leading-tight">Memories</div>
         </div>
         <div>
-          <div className="font-mono text-base font-semibold tabular-nums text-emerald-300">
+          <div className="font-mono text-sm font-semibold tabular-nums text-emerald-300 leading-tight">
             {sessionTurns}
           </div>
-          <div className="text-[11px] text-slate-400">Session Turns</div>
+          <div className="text-[10px] text-slate-400 leading-tight">Turns</div>
         </div>
         <div>
-          <div className="font-mono text-base font-semibold tabular-nums text-slate-100">
+          <div className="font-mono text-sm font-semibold tabular-nums text-slate-100 leading-tight">
             {openTasks}
           </div>
-          <div className="text-[11px] text-slate-400">Tasks</div>
+          <div className="text-[10px] text-slate-400 leading-tight">Tasks</div>
         </div>
       </div>
     </section>

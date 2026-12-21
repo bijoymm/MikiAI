@@ -1,49 +1,44 @@
-import maleAvatarImg from '../assets/images/miki_avatar_male_1797830553948.jpg';
+import { Maximize2, Mic, MicOff, Minimize2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import femaleAvatarImg from '../assets/images/miki_avatar_female_1797830553279.jpg';
+import maleAvatarImg from '../assets/images/miki_avatar_male_1797830553948.jpg';
 import type { VoiceState } from '../types/miki';
 
 interface AiCoreVisualizerProps {
   voiceState: VoiceState;
-  primaryModel: string;
+  primaryModel?: string;
   onActivateVoice: () => void;
   isMutedByVoice?: boolean;
   voiceGender?: 'female' | 'male';
+  onSelectVoiceGender?: (gender: 'female' | 'male') => void;
 }
 
-const STATE_META: Record<
+const STATE_RING: Record<
   VoiceState,
-  { badge: string; hint: string; ringColor: string; coreGlow: string; animClass: string }
+  { ringColor: string; coreGlow: string; animClass: string }
 > = {
   idle: {
-    badge: 'Ready',
-    hint: 'Click avatar or press Talk to Miki to start a session',
     ringColor: 'rgba(56, 189, 248, 0.45)',
     coreGlow:
       'radial-gradient(circle, rgba(56,189,248,0.42) 0%, rgba(14,165,233,0.18) 48%, rgba(6,13,26,0) 74%)',
     animClass: 'animate-miki-breathe',
   },
   listening: {
-    badge: 'Listening',
-    hint: 'Capturing audio stream via live mic...',
-    ringColor: 'rgba(56, 189, 248, 0.88)',
+    ringColor: 'rgba(56, 189, 248, 0.9)',
     coreGlow:
-      'radial-gradient(circle, rgba(56,189,248,0.68) 0%, rgba(14,165,233,0.28) 50%, rgba(6,13,26,0) 76%)',
+      'radial-gradient(circle, rgba(56,189,248,0.7) 0%, rgba(14,165,233,0.28) 50%, rgba(6,13,26,0) 76%)',
     animClass: 'animate-miki-listen',
   },
   thinking: {
-    badge: 'Thinking',
-    hint: 'Routing context across active agents & memory...',
-    ringColor: 'rgba(125, 211, 252, 0.88)',
+    ringColor: 'rgba(125, 211, 252, 0.9)',
     coreGlow:
-      'radial-gradient(circle, rgba(125,211,252,0.62) 0%, rgba(56,189,248,0.24) 50%, rgba(6,13,26,0) 76%)',
+      'radial-gradient(circle, rgba(125,211,252,0.65) 0%, rgba(56,189,248,0.26) 50%, rgba(6,13,26,0) 76%)',
     animClass: 'animate-miki-listen',
   },
   speaking: {
-    badge: 'Speaking',
-    hint: 'Streaming synthesized voice response...',
-    ringColor: 'rgba(16, 185, 129, 0.9)',
+    ringColor: 'rgba(16, 185, 129, 0.92)',
     coreGlow:
-      'radial-gradient(circle, rgba(16,185,129,0.58) 0%, rgba(56,189,248,0.26) 52%, rgba(6,13,26,0) 76%)',
+      'radial-gradient(circle, rgba(16,185,129,0.6) 0%, rgba(56,189,248,0.28) 52%, rgba(6,13,26,0) 76%)',
     animClass: 'animate-miki-listen',
   },
 };
@@ -52,7 +47,6 @@ const AVATAR_CONFIG = {
   male: {
     src: maleAvatarImg,
     alt: 'MIKI Male holographic wireframe avatar',
-    label: 'Male · Charon',
     leftEye: { left: '40%', top: '37.2%' },
     rightEye: { left: '59.8%', top: '37.2%' },
     mouth: { left: '50%', top: '58.6%', width: '21%' },
@@ -61,7 +55,6 @@ const AVATAR_CONFIG = {
   female: {
     src: femaleAvatarImg,
     alt: 'MIKI Female holographic wireframe avatar',
-    label: 'Female · Aoede',
     leftEye: { left: '40.6%', top: '38.4%' },
     rightEye: { left: '59.2%', top: '38.4%' },
     mouth: { left: '50%', top: '54.2%', width: '18%' },
@@ -71,64 +64,134 @@ const AVATAR_CONFIG = {
 
 export function AiCoreVisualizer({
   voiceState,
-  primaryModel,
   onActivateVoice,
   isMutedByVoice = false,
   voiceGender = 'female',
+  onSelectVoiceGender,
 }: AiCoreVisualizerProps) {
-  const meta = STATE_META[voiceState];
-  const isMutedActive = voiceState !== 'idle' && isMutedByVoice;
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const containerRef = useRef<HTMLElement | null>(null);
+
+  const meta = STATE_RING[voiceState];
+  const isLive = voiceState !== 'idle';
+  const isMutedActive = isLive && isMutedByVoice;
   const isSpeaking = voiceState === 'speaking' && !isMutedActive;
   const isListening = voiceState === 'listening' && !isMutedActive;
-  const isFast = voiceState !== 'idle' && !isMutedActive;
+  const isFast = isLive && !isMutedActive;
   const avatar = AVATAR_CONFIG[voiceGender];
 
-  const badgeText = isMutedActive
-    ? "MUTED (Say 'Miki speak')"
-    : isListening
-      ? 'LISTENING'
-      : meta.badge;
-  const hintText = isMutedActive
-    ? "Audio output muted — microphone stays open. Say 'Miki speak' to resume."
-    : meta.hint;
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreen) {
+        setIsFullscreen(false);
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        }
+      }
+    };
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [isFullscreen]);
+
+  const toggleFullscreen = () => {
+    if (isFullscreen) {
+      setIsFullscreen(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+      return;
+    }
+    setIsFullscreen(true);
+    const el = containerRef.current;
+    if (el && el.requestFullscreen) {
+      void el.requestFullscreen().catch(() => {
+        // Fallback fixed viewport overlay already active inside iframe
+      });
+    }
+  };
 
   return (
     <section
+      ref={containerRef}
       data-testid="ai-core-visualizer"
       data-voice-state={isMutedActive ? 'muted' : voiceState}
       data-voice-gender={voiceGender}
-      className="miki-panel relative flex flex-col items-center justify-between overflow-hidden rounded-2xl p-4 min-h-[344px] shrink-0"
+      data-fullscreen={isFullscreen ? 'true' : 'false'}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[80] flex flex-col items-center justify-center overflow-hidden bg-[#040914] p-6'
+          : 'miki-panel relative flex flex-col items-center justify-center overflow-hidden rounded-2xl p-4 min-h-[344px] shrink-0'
+      }
     >
-      {/* Top Quiet Context Row */}
-      <div className="relative z-10 flex w-full items-center justify-between gap-2 text-xs">
-        <span className="font-medium text-slate-300 truncate">
-          {primaryModel}{' '}
-          <span className="font-mono text-[10.5px] text-slate-500">· {avatar.label}</span>
-        </span>
-        <span
-          className={`font-mono text-[11px] font-semibold tracking-wider whitespace-nowrap ${
+      {/* Subtle Fullscreen Ambient Grid when expanded */}
+      {isFullscreen ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 miki-grid-bg opacity-65"
+        />
+      ) : null}
+
+      {/* Minimal LIVE indicator — ONLY shown when MIKI is live (zero text when idle!) */}
+      {isLive ? (
+        <div
+          className={`absolute top-4 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 rounded-full border px-3 py-1 font-mono text-[10.5px] font-semibold uppercase tracking-[0.18em] backdrop-blur-md ${
             isMutedActive
-              ? 'text-amber-300'
+              ? 'border-amber-400/45 bg-amber-500/15 text-amber-200'
               : isSpeaking
-                ? 'text-emerald-300 uppercase'
-                : 'text-sky-300 uppercase'
+                ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_20px_rgba(16,185,129,0.28)]'
+                : 'border-sky-400/50 bg-sky-500/15 text-sky-100 shadow-[0_0_20px_rgba(56,189,248,0.28)]'
           }`}
         >
-          {badgeText}
-        </span>
-      </div>
+          <span
+            className={`h-2 w-2 rounded-full ${
+              isMutedActive
+                ? 'bg-amber-300'
+                : isSpeaking
+                  ? 'bg-emerald-400 animate-pulse'
+                  : 'bg-sky-300 animate-pulse'
+            }`}
+          />
+          {isMutedActive ? 'MIKI · MUTED' : 'MIKI · LIVE'}
+        </div>
+      ) : null}
 
-      {/* Central Animated Orbital Sphere + 3D Wireframe Human Avatar (Enlarged Hero) */}
+      {/* Subtle Fullscreen Toggle Icon (top-right corner only) */}
+      <button
+        type="button"
+        onClick={toggleFullscreen}
+        aria-label={isFullscreen ? 'Exit fullscreen avatar' : 'Fullscreen avatar'}
+        title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen avatar'}
+        className={`absolute top-3.5 right-3.5 z-20 flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+          isFullscreen
+            ? 'border-sky-400/40 bg-[#0A1324]/85 text-sky-200 hover:bg-sky-500/20'
+            : 'border-sky-400/20 bg-[#060D1A]/60 text-slate-400 hover:border-sky-400/45 hover:text-sky-200'
+        }`}
+      >
+        {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+      </button>
+
+      {/* Pure Centered Holographic Orbital Sphere + 3D Wireframe Avatar (NO extra text!) */}
       <button
         type="button"
         onClick={onActivateVoice}
-        aria-label={`MIKI AI Core ${voiceGender} wireframe avatar, state: ${meta.badge}. Click to toggle voice session.`}
-        className="group relative my-1.5 flex h-64 w-64 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
+        aria-label={`MIKI avatar (${isLive ? 'live' : 'idle'}). Click to toggle voice.`}
+        className={`group relative flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
+          isFullscreen ? 'h-[min(74vw,520px)] w-[min(74vw,520px)]' : 'h-72 w-72'
+        }`}
       >
         {/* Ambient radial bloom */}
         <div
           aria-hidden="true"
-          className={`pointer-events-none absolute -inset-5 rounded-full transition-all duration-500 ${meta.animClass}`}
+          className={`pointer-events-none absolute -inset-8 rounded-full transition-all duration-500 ${meta.animClass}`}
           style={{ background: meta.coreGlow }}
         />
 
@@ -143,7 +206,7 @@ export function AiCoreVisualizer({
             cy="120"
             r="114"
             fill="none"
-            stroke="rgba(56,189,248,0.18)"
+            stroke="rgba(56,189,248,0.2)"
             strokeWidth="1"
             strokeDasharray="3 6"
           />
@@ -171,7 +234,7 @@ export function AiCoreVisualizer({
               cy="120"
               r="95"
               fill="none"
-              stroke={isSpeaking ? 'rgba(16,185,129,0.58)' : 'rgba(56,189,248,0.42)'}
+              stroke={isSpeaking ? 'rgba(16,185,129,0.58)' : 'rgba(56,189,248,0.44)'}
               strokeWidth="1.4"
               strokeDasharray="18 14 54 18"
             />
@@ -182,7 +245,7 @@ export function AiCoreVisualizer({
             rx="111"
             ry="34"
             fill="none"
-            stroke="rgba(56,189,248,0.22)"
+            stroke="rgba(56,189,248,0.24)"
             strokeWidth="1"
             transform="rotate(-22 120 120)"
           />
@@ -192,7 +255,7 @@ export function AiCoreVisualizer({
             rx="108"
             ry="32"
             fill="none"
-            stroke={isSpeaking ? 'rgba(16,185,129,0.3)' : 'rgba(125,211,252,0.22)'}
+            stroke={isSpeaking ? 'rgba(16,185,129,0.34)' : 'rgba(125,211,252,0.24)'}
             strokeWidth="1"
             transform="rotate(28 120 120)"
           />
@@ -200,12 +263,14 @@ export function AiCoreVisualizer({
 
         {/* Inner Holographic Portrait Disc */}
         <div
-          className={`relative z-10 h-48 w-48 overflow-hidden rounded-full border-2 bg-[#060D1A] transition-all duration-300 group-hover:scale-[1.03] ${
+          className={`relative z-10 overflow-hidden rounded-full border-2 bg-[#060D1A] transition-all duration-300 group-hover:scale-[1.02] ${
+            isFullscreen ? 'h-[76%] w-[76%]' : 'h-56 w-56'
+          } ${
             isSpeaking
-              ? 'border-emerald-300/80 shadow-[inset_0_0_28px_rgba(16,185,129,0.35),0_0_36px_rgba(16,185,129,0.36)]'
+              ? 'border-emerald-300/85 shadow-[inset_0_0_28px_rgba(16,185,129,0.35),0_0_44px_rgba(16,185,129,0.38)]'
               : isFast
-                ? 'border-sky-200/80 shadow-[inset_0_0_28px_rgba(56,189,248,0.38),0_0_32px_rgba(56,189,248,0.34)]'
-                : 'border-sky-300/55 shadow-[inset_0_0_24px_rgba(56,189,248,0.25),0_0_26px_rgba(56,189,248,0.22)]'
+                ? 'border-sky-200/85 shadow-[inset_0_0_28px_rgba(56,189,248,0.38),0_0_38px_rgba(56,189,248,0.36)]'
+                : 'border-sky-300/55 shadow-[inset_0_0_24px_rgba(56,189,248,0.25),0_0_28px_rgba(56,189,248,0.22)]'
           }`}
         >
           {/* Head & Portrait Motion Layer */}
@@ -288,7 +353,7 @@ export function AiCoreVisualizer({
             {isListening ? (
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 rounded-full ring-2 ring-inset ring-sky-300/50 animate-pulse"
+                className="pointer-events-none absolute inset-0 rounded-full ring-2 ring-inset ring-sky-300/55 animate-pulse"
               />
             ) : null}
 
@@ -300,7 +365,7 @@ export function AiCoreVisualizer({
               <div className="h-1/2 w-full bg-gradient-to-b from-transparent via-cyan-300/18 to-transparent animate-miki-scan" />
             </div>
 
-            {/* Inner Edge Vignette to Blend Seamlessly into Orb */}
+            {/* Inner Edge Vignette */}
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-0 rounded-full"
@@ -313,10 +378,41 @@ export function AiCoreVisualizer({
         </div>
       </button>
 
-      {/* Bottom hint line */}
-      <p className="relative z-10 text-center text-xs text-slate-400">
-        {hintText}
-      </p>
+      {/* Minimal Floating Bottom Controls ONLY while in Fullscreen */}
+      {isFullscreen ? (
+        <div className="absolute bottom-6 z-20 flex items-center gap-2.5 rounded-full border border-sky-400/25 bg-[#0A1324]/85 px-3 py-1.5 backdrop-blur-md">
+          <button
+            type="button"
+            onClick={onActivateVoice}
+            aria-label={isLive ? 'Stop voice session' : 'Start voice session'}
+            className={`flex h-9 w-9 items-center justify-center rounded-full border transition-colors ${
+              isLive
+                ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100'
+                : 'border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+            }`}
+          >
+            {isMutedActive ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          </button>
+          {onSelectVoiceGender ? (
+            <div className="inline-flex items-center rounded-full border border-sky-400/20 bg-[#060D1A]/80 p-0.5">
+              {(['female', 'male'] as const).map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => onSelectVoiceGender(g)}
+                  className={`rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold uppercase transition-colors ${
+                    voiceGender === g
+                      ? 'bg-sky-400/25 text-sky-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {g === 'female' ? 'F' : 'M'}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

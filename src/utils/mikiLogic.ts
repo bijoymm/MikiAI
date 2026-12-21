@@ -291,16 +291,16 @@ export function formatLogTime(date: Date): string {
 export function generateMikiReply(input: string, contextSummary: { activeAgents: number; openTasks: number; primaryModel: string }): string {
   const lower = input.toLowerCase();
   if (lower.includes('security') || lower.includes('audit')) {
-    return `Security sweep complete across primary endpoints. No critical vulnerabilities detected; two HTTP header recommendations are queued in your Intel Feed.`;
+    return `জি বস, security sweep complete! No critical vulnerabilities detected; two HTTP header recommendations are queued in your Intel Feed.`;
   }
   if (lower.includes('task') || lower.includes('todo') || lower.includes('schedule')) {
-    return `You currently have ${contextSummary.openTasks} open tasks on your docket with ${contextSummary.activeAgents} agents running in parallel. I recommend prioritizing the SSL renewal check first.`;
+    return `বস, You currently have ${contextSummary.openTasks} open tasks on your docket with ${contextSummary.activeAgents} agents running in parallel. একটু আগে SSL renewal check টা শেষ করলে শান্তিতে চা খেতে পারবেন!`;
   }
   if (lower.includes('memory') || lower.includes('remember')) {
-    return `Memory context is synced and indexed locally. I have preserved your architecture preferences and recent workspace milestones via ${contextSummary.primaryModel}.`;
+    return `সব মনে রেখেছি বস — আমার মেমোরি খুব একটা দুর্বল না! Memory context is synced via ${contextSummary.primaryModel}.`;
   }
   if (lower.includes('summary') || lower.includes('brief')) {
-    return `Daily briefing: System health is optimal, ${contextSummary.activeAgents} specialized agents are active, and ${contextSummary.openTasks} tasks remain open today. No unread critical alerts.`;
+    return `Daily briefing ready, Boss! System health is optimal, ${contextSummary.activeAgents} specialized agents are active, and ${contextSummary.openTasks} tasks remain open today. কোনো ক্রিটিক্যাল অ্যালার্ট নেই।`;
   }
-  return `Acknowledged. Routing your request through ${contextSummary.primaryModel} with ${contextSummary.activeAgents} active agents standing by. All local telemetry remains nominal.`;
+  return `হয়ে যাবে বস! Routing your request through ${contextSummary.primaryModel} with ${contextSummary.activeAgents} active agents standing by. All local telemetry remains nominal.`;
 }

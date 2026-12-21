@@ -278,6 +278,7 @@ test('research falls back to zero-PC live RSS/social trend feeds when cloud sear
     },
     fetchLiveTrends: async () => ({
       intent: 'social',
+      category: 'social',
       items: [
         {
           id: 't1',

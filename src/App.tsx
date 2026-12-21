@@ -7,12 +7,10 @@ import { AiCoreVisualizer } from './components/AiCoreVisualizer';
 import { FloatingVoiceBar } from './components/FloatingVoiceBar';
 import { LiveIntelligenceFeed } from './components/LiveIntelligenceFeed';
 import { LivePreviewPanel, type PreviewItem } from './components/LivePreviewPanel';
-import { LlmStatusPanel } from './components/LlmStatusPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { MemoryInsights } from './components/MemoryInsights';
 import { MissionTimeline } from './components/MissionTimeline';
 import { MobileBottomNav, MobileCommandCenter } from './components/MobileCommandCenter';
-import { QuickCommandsPanel } from './components/QuickCommandsPanel';
 import { Sidebar } from './components/Sidebar';
 import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
@@ -58,11 +56,14 @@ import {
   saveVoiceGender,
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
-import { fetchLiveNewsAndTrends } from './services/liveTrends';
+import {
+  fetchLiveNewsAndTrends,
+  TREND_CATEGORIES,
+  type TrendCategory,
+} from './services/liveTrends';
 import {
   type BridgeAgentHandle,
   DEFAULT_BRIDGE_URLS,
-  getEffectiveBridgeUrl,
   loadActivePcDevice,
   loadBridgeUrlOverrides,
   PC_DEVICE_LABELS,
@@ -72,6 +73,14 @@ import {
   saveBridgeUrlOverrides,
   subscribeSystemTelemetry,
 } from './services/mikiBridge';
+import {
+  fetchRemotePcUrls,
+  loadPcSelectionMode,
+  mergePcBridgeUrls,
+  type PcSelectionMode,
+  type RemotePcRegistry,
+  savePcSelectionMode,
+} from './services/pcRegistry';
 import type {
   AgentInfo,
   CalendarEvent,
@@ -156,7 +165,9 @@ export default function App() {
   const [workflows, setWorkflows] = useState<WorkflowPipeline[]>(INITIAL_WORKFLOWS);
   const [lastCommandId, setLastCommandId] = useState<string | null>(null);
   const [sessionTurns, setSessionTurns] = useState(28);
+  const [pcMode, setPcMode] = useState<PcSelectionMode>(() => loadPcSelectionMode());
   const [activePc, setActivePc] = useState<PcDeviceId>(() => loadActivePcDevice());
+  const [remotePcUrls, setRemotePcUrls] = useState<RemotePcRegistry>({});
   const [bridgeUrlOverrides, setBridgeUrlOverrides] = useState<Partial<PcBridgeUrls>>(() =>
     loadBridgeUrlOverrides()
   );
@@ -208,11 +219,8 @@ export default function App() {
   }, [memories]);
 
   const bridgeUrls = useMemo<PcBridgeUrls>(
-    () => ({
-      home: getEffectiveBridgeUrl('home', bridgeUrlOverrides, DEFAULT_BRIDGE_URLS),
-      office: getEffectiveBridgeUrl('office', bridgeUrlOverrides, DEFAULT_BRIDGE_URLS),
-    }),
-    [bridgeUrlOverrides]
+    () => mergePcBridgeUrls(DEFAULT_BRIDGE_URLS, remotePcUrls, bridgeUrlOverrides),
+    [remotePcUrls, bridgeUrlOverrides]
   );
   const activeBridgeUrl = bridgeUrls[activePc];
 
@@ -273,18 +281,64 @@ export default function App() {
     });
   }, []);
 
-  // Subscribe to the selected PC's WebSocket telemetry bridge (auto-reconnects every 5s)
+  // Periodically sync auto-registered Home & Office PC URLs from the Cloudflare Worker
+  const refreshRemotePcUrls = useCallback(async (manual = false) => {
+    const fetched = await fetchRemotePcUrls();
+    if (fetched.home || fetched.office) {
+      setRemotePcUrls(fetched);
+      if (manual) {
+        pushLog('OK', 'MIKI', 'Synced latest Home & Office PC URLs.');
+      }
+    } else if (manual) {
+      pushLog('INFO', 'MIKI', 'No auto-registered PC URLs found yet.');
+    }
+  }, [pushLog]);
+
+  useEffect(() => {
+    if (!session) return;
+    void refreshRemotePcUrls(false);
+    const id = window.setInterval(() => {
+      void refreshRemotePcUrls(false);
+    }, 60000);
+    return () => window.clearInterval(id);
+  }, [session, refreshRemotePcUrls]);
+
+  // Subscribe to Home & Office PC bridges (in 'auto' mode, connects to whichever PC is live!)
   useEffect(() => {
     if (!session) return;
 
-    const deviceLabel = PC_DEVICE_LABELS[activePc];
+    const targetDevices: PcDeviceId[] =
+      pcMode === 'auto' ? ['home', 'office'] : [pcMode];
 
-    const applyBridgeStatus = (online: boolean) => {
-      setLocalPcOnline(online);
+    const deviceOnline: Record<PcDeviceId, boolean> = { home: false, office: false };
+    const deviceHandles: Partial<Record<PcDeviceId, BridgeAgentHandle | null>> = {};
+    const lastErrors: Partial<Record<PcDeviceId, string>> = {};
+    let currentConnectedDevice: PcDeviceId | null = null;
+
+    const syncAggregateStatus = () => {
+      const nextOnlineDevice: PcDeviceId | null =
+        deviceOnline.home && deviceOnline.office
+          ? activePcRef.current
+          : deviceOnline.office
+            ? 'office'
+            : deviceOnline.home
+              ? 'home'
+              : null;
+
+      const isAnyOnline = nextOnlineDevice !== null;
+      setLocalPcOnline(isAnyOnline);
+      if (nextOnlineDevice) {
+        setActivePc(nextOnlineDevice);
+        activePcRef.current = nextOnlineDevice;
+        bridgeHandleRef.current = deviceHandles[nextOnlineDevice] ?? null;
+      } else {
+        bridgeHandleRef.current = null;
+      }
+
       setProviders((list) =>
         list.map((p) => {
           if (p.id === 'ollama-14b') {
-            return { ...p, status: online ? 'connected' : 'offline' };
+            return { ...p, status: isAnyOnline ? 'connected' : 'offline' };
           }
           if (p.id === 'gemma-4-26b') {
             return { ...p, status: 'connected' };
@@ -292,50 +346,81 @@ export default function App() {
           return p;
         })
       );
-      if (prevPcOnlineRef.current !== online) {
-        prevPcOnlineRef.current = online;
-        pushLog(
-          online ? 'OK' : 'WARN',
-          deviceLabel,
-          online
-            ? `${deviceLabel} Online (Live) — receiving real-time WebSocket telemetry.`
-            : activeBridgeUrl
-              ? `PC Offline — Cloud Mode Active (${deviceLabel}). Retrying every 5s.`
-              : `PC Offline — Cloud Mode Active (${deviceLabel} URL not configured yet).`
-        );
+
+      if (prevPcOnlineRef.current !== isAnyOnline || currentConnectedDevice !== nextOnlineDevice) {
+        prevPcOnlineRef.current = isAnyOnline;
+        currentConnectedDevice = nextOnlineDevice;
+        if (nextOnlineDevice) {
+          pushLog(
+            'OK',
+            'MIKI',
+            `${PC_DEVICE_LABELS[nextOnlineDevice]} Online (Live) — auto-connected.`
+          );
+        } else {
+          pushLog(
+            'WARN',
+            'MIKI',
+            pcMode === 'auto'
+              ? 'Home & Office PC Offline — Cloud Mode Active. Auto-scanning every 5s.'
+              : `${PC_DEVICE_LABELS[pcMode]} Offline — Cloud Mode Active.`
+          );
+        }
       }
     };
 
-    if (!activeBridgeUrl) {
-      applyBridgeStatus(false);
-      return;
+    const unsubs: Array<() => void> = [];
+    let anyUrl = false;
+
+    for (const dev of targetDevices) {
+      const url = bridgeUrls[dev];
+      if (!url) continue;
+      anyUrl = true;
+
+      unsubs.push(
+        subscribeSystemTelemetry(
+          INITIAL_TELEMETRY,
+          {
+            onUpdate: (next, pcOnline) => {
+              lastErrors[dev] = '';
+              deviceOnline[dev] = pcOnline;
+              // Only update visible telemetry from the active/connected device
+              if (!currentConnectedDevice || currentConnectedDevice === dev || !deviceOnline[currentConnectedDevice]) {
+                setTelemetry(next);
+              }
+              syncAggregateStatus();
+            },
+            onStatusChange: (online) => {
+              if (online) lastErrors[dev] = '';
+              deviceOnline[dev] = online;
+              syncAggregateStatus();
+            },
+            onBridgeReady: (handle) => {
+              deviceHandles[dev] = handle;
+              if (currentConnectedDevice === dev || deviceOnline[dev]) {
+                bridgeHandleRef.current = handle;
+              }
+            },
+            onError: (reason) => {
+              if (lastErrors[dev] === reason) return;
+              lastErrors[dev] = reason;
+              if (pcMode !== 'auto') {
+                pushLog('WARN', 'MIKI', `${PC_DEVICE_LABELS[dev]}: ${reason}`);
+              }
+            },
+          },
+          url
+        )
+      );
     }
 
-    let lastLoggedErr = '';
-    return subscribeSystemTelemetry(
-      INITIAL_TELEMETRY,
-      {
-        onUpdate: (next, pcOnline) => {
-          lastLoggedErr = '';
-          setTelemetry(next);
-          applyBridgeStatus(pcOnline);
-        },
-        onStatusChange: (online) => {
-          if (online) lastLoggedErr = '';
-          applyBridgeStatus(online);
-        },
-        onBridgeReady: (handle) => {
-          bridgeHandleRef.current = handle;
-        },
-        onError: (reason) => {
-          if (reason === lastLoggedErr) return;
-          lastLoggedErr = reason;
-          pushLog('WARN', deviceLabel, `${activeBridgeUrl} — ${reason}`);
-        },
-      },
-      activeBridgeUrl
-    );
-  }, [session, activePc, activeBridgeUrl, bridgeReconnectNonce, pushLog]);
+    if (!anyUrl) {
+      syncAggregateStatus();
+    }
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [session, pcMode, bridgeUrls, bridgeReconnectNonce, pushLog]);
 
   const clearVoiceTimers = useCallback(() => {
     voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -421,11 +506,7 @@ export default function App() {
       const sessionId = voiceSessionIdRef.current;
       const voiceName = VOICE_NAME_BY_GENDER[gender];
       setLastTranscript(`Connecting to Gemini 4 Live (${voiceName})...`);
-      pushLog(
-        'INFO',
-        'Voice Core',
-        `Opening Gemini 4 Live audio session (${voiceName} voice).`
-      );
+      pushLog('INFO', 'MIKI', 'Opening live voice session.');
 
       const client = new GeminiLiveAudioClient({
         voiceGender: gender,
@@ -484,9 +565,7 @@ export default function App() {
             if (role === 'miki') {
               setLogs((prev) =>
                 prev.map((l) =>
-                  l.id === existing.logId
-                    ? { ...l, message: `${merged} (Gemini 4 Live · ${voiceName})` }
-                    : l
+                  l.id === existing.logId ? { ...l, message: merged } : l
                 )
               );
             }
@@ -519,8 +598,8 @@ export default function App() {
                 id: logId,
                 timestamp: stamp,
                 severity: 'OK' as const,
-                source: 'Voice Core',
-                message: `${chunk} (Gemini 4 Live · ${voiceName})`,
+                source: 'MIKI',
+                message: chunk,
                 read: false,
               },
               ...prev,
@@ -533,7 +612,7 @@ export default function App() {
         },
         onStatusLog: (severity, message) => {
           if (sessionId !== voiceSessionIdRef.current) return;
-          pushLog(severity, 'Voice Core', message);
+          pushLog(severity, 'MIKI', message);
         },
         onToolCall: async (call) => {
           if (call.name !== 'run_agent') {
@@ -854,19 +933,27 @@ export default function App() {
   );
 
   const handleQuickLiveFeed = useCallback(
-    async (intent: 'news' | 'social') => {
-      const id = `prev-live-${intent}-${Date.now()}`;
+    async (intent: 'news' | 'social', category: TrendCategory = 'all') => {
+      const resolvedCategory: TrendCategory = intent === 'social' ? 'social' : category;
+      const catMeta = TREND_CATEGORIES.find((c) => c.id === resolvedCategory);
+      const id = `prev-live-${intent}-${resolvedCategory}-${Date.now()}`;
       const stamp = formatLogTime(new Date());
-      const label = intent === 'social' ? 'Social Trends (FB/X/LI/TT/IG)' : "Today's Top News";
+      const label =
+        resolvedCategory === 'social'
+          ? 'Social Trends (FB/X/LI/TT/IG)'
+          : resolvedCategory === 'all'
+            ? 'BD & Intl Newspapers'
+            : `${catMeta?.label ?? resolvedCategory} · BD & Intl`;
       upsertPreviewItem({
         id,
         title: label,
         agent: 'research',
         modelUsed: 'Live Feeds (No PC Needed)',
         timestamp: stamp,
-        content: `Fetching live ${intent === 'social' ? 'social media trends' : 'news headlines'}...`,
+        content: `Fetching live ${label} headlines...`,
         kind: 'research',
         status: 'working',
+        category: resolvedCategory,
       });
       setAgents((prev) =>
         prev.map((a) =>
@@ -877,10 +964,11 @@ export default function App() {
       );
       try {
         const res = await fetchLiveNewsAndTrends(
-          intent === 'social'
+          resolvedCategory === 'social'
             ? 'Facebook X Twitter LinkedIn TikTok Instagram trending today'
-            : 'top latest news headlines today',
-          intent
+            : `${catMeta?.label ?? 'top'} news headlines today`,
+          resolvedCategory === 'social' ? 'social' : 'news',
+          resolvedCategory
         );
         upsertPreviewItem({
           id,
@@ -892,8 +980,9 @@ export default function App() {
           kind: 'research',
           status: 'done',
           items: res.items,
+          category: resolvedCategory,
         });
-        pushLog('OK', 'Research Agent', `Loaded ${res.items.length} live ${intent} items (No PC required).`);
+        pushLog('OK', 'MIKI', `Loaded ${res.items.length} live ${label} items.`);
       } catch (err) {
         upsertPreviewItem({
           id,
@@ -904,6 +993,7 @@ export default function App() {
           content: `Could not load live feeds: ${err instanceof Error ? err.message : 'network error'}.`,
           kind: 'research',
           status: 'error',
+          category: resolvedCategory,
         });
       } finally {
         window.setTimeout(() => {
@@ -923,7 +1013,7 @@ export default function App() {
   const handleToggleVoice = useCallback(() => {
     if (liveClientRef.current || voiceState !== 'idle') {
       stopVoiceSession();
-      pushLog('INFO', 'Voice Core', 'Gemini 4 Live session stopped by Operator.');
+      pushLog('INFO', 'MIKI', 'Voice session stopped.');
       return;
     }
     startLiveAudioSession(voiceGender);
@@ -934,11 +1024,7 @@ export default function App() {
       if (gender === voiceGender) return;
       setVoiceGender(gender);
       saveVoiceGender(gender);
-      pushLog(
-        'INFO',
-        'Voice Core',
-        `Voice persona set to ${gender === 'male' ? 'Male' : 'Female'} (${VOICE_NAME_BY_GENDER[gender]}).`
-      );
+      pushLog('INFO', 'MIKI', `Voice switched to ${gender === 'male' ? 'Male' : 'Female'}.`);
       if (liveClientRef.current) {
         startLiveAudioSession(gender);
       }
@@ -984,16 +1070,32 @@ export default function App() {
     );
   };
 
-  const handleSelectPc = useCallback(
-    (device: PcDeviceId) => {
-      if (device === activePc) return;
+  const handleSelectPcMode = useCallback(
+    (mode: PcSelectionMode) => {
       prevPcOnlineRef.current = null;
       setLocalPcOnline(false);
-      setActivePc(device);
-      saveActivePcDevice(device);
-      pushLog('INFO', 'Local Bridge', `Switched telemetry target to ${PC_DEVICE_LABELS[device]}.`);
+      setPcMode(mode);
+      savePcSelectionMode(mode);
+      if (mode !== 'auto') {
+        setActivePc(mode);
+        saveActivePcDevice(mode);
+      }
+      pushLog(
+        'INFO',
+        'MIKI',
+        mode === 'auto'
+          ? 'PC Bridge set to Auto (connects whichever PC is online: Home or Office).'
+          : `Switched PC target to ${PC_DEVICE_LABELS[mode]}.`
+      );
     },
-    [activePc, pushLog]
+    [pushLog]
+  );
+
+  const handleSelectPc = useCallback(
+    (device: PcDeviceId) => {
+      handleSelectPcMode(device);
+    },
+    [handleSelectPcMode]
   );
 
   useEffect(() => {
@@ -1010,7 +1112,7 @@ export default function App() {
     setBridgeUrlOverrides(next);
     saveBridgeUrlOverrides(next);
     setBridgeReconnectNonce((n) => n + 1);
-    pushLog('INFO', 'Local Bridge', 'Updated PC WebSocket bridge URLs and reconnecting...');
+    pushLog('INFO', 'MIKI', 'Updated PC WebSocket bridge URLs and reconnecting...');
   };
 
   const handleResetBridgeUrls = () => {
@@ -1019,18 +1121,13 @@ export default function App() {
     setBridgeUrlOverrides({});
     saveBridgeUrlOverrides({});
     setBridgeReconnectNonce((n) => n + 1);
-    pushLog('INFO', 'Local Bridge', 'Reset PC WebSocket bridge URLs to defaults.');
+    pushLog('INFO', 'MIKI', 'Cleared manual PC URL overrides — using auto-registry.');
   };
 
   const handleRetryBridge = () => {
-    if (!localPcOnline && activeBridgeUrl) {
-      pushLog(
-        'INFO',
-        PC_DEVICE_LABELS[activePc],
-        `Retrying ${PC_DEVICE_LABELS[activePc]} WebSocket bridge connection...`
-      );
-      setBridgeReconnectNonce((n) => n + 1);
-    }
+    void refreshRemotePcUrls(false);
+    setBridgeReconnectNonce((n) => n + 1);
+    pushLog('INFO', 'MIKI', 'Checking Home & Office PC connections...');
   };
 
   const handleRunCommand = (cmd: MikiQuickCommand) => {
@@ -1124,8 +1221,8 @@ export default function App() {
       }
       pushLog(
         routed.usedFallback ? 'WARN' : 'INFO',
-        'AI Router',
-        `Response served by ${routed.providerUsed}.`
+        'MIKI',
+        routed.reply.length > 140 ? `${routed.reply.slice(0, 140)}...` : routed.reply
       );
     });
   };
@@ -1168,7 +1265,7 @@ export default function App() {
             const next = !prev;
             pushLog(
               'INFO',
-              'Focus Mode',
+              'MIKI',
               next ? 'Quiet wake enabled for deep work.' : 'Standard voice alerts restored.'
             );
             return next;
@@ -1178,6 +1275,11 @@ export default function App() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         isMutedByVoice={isMutedByVoice}
+        providers={providers}
+        onSelectPrimaryProvider={handleSelectPrimaryProvider}
+        onRunQuickCommand={handleRunCommand}
+        lastQuickCommandId={lastCommandId}
+        localPcOnline={localPcOnline}
       />
 
       {/* Right Main Area */}
@@ -1224,7 +1326,7 @@ export default function App() {
               {/* Desktop / 2K Widescreen Command Center Layout — Center Hero Avatar + Live Preview */}
               <div className="hidden lg:flex flex-col gap-3">
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                  {/* Left Compact Rail: Overview | System Monitor | LLM Status */}
+                  {/* Left Compact Rail: Overview | System Monitor | Compact Memory Insights */}
                   <div className="xl:col-span-3 flex flex-col gap-3 min-w-0">
                     <AiCoreOverview
                       memoryCount={totalMemories}
@@ -1240,35 +1342,47 @@ export default function App() {
                       localPcOnline={localPcOnline}
                       onToggleLocalPc={handleRetryBridge}
                       activePc={activePc}
+                      pcMode={pcMode}
                       onSelectPc={handleSelectPc}
+                      onSelectPcMode={handleSelectPcMode}
                       bridgeUrls={bridgeUrls}
                       onSaveBridgeUrls={handleSaveBridgeUrls}
                       onResetBridgeUrls={handleResetBridgeUrls}
+                      onSyncRemoteUrls={() => {
+                        void refreshRemotePcUrls(true);
+                      }}
                     />
-                    <LlmStatusPanel
-                      providers={providers}
-                      onSelectPrimary={handleSelectPrimaryProvider}
+                    <MemoryInsights
+                      growth={memoryGrowth}
+                      totalMemories={totalMemories}
+                      sessionTurns={sessionTurns}
+                      openTasks={openTaskCount}
+                      onOpenMemory={() => setActiveSection('memory')}
+                      compact
                     />
                   </div>
 
-                  {/* Center Hero Column: BIG AI Avatar Card + Multi-Agent Live Preview directly below */}
+                  {/* Center Hero Column: BIG Clean AI Avatar Card (Fullscreen capable) + Multi-Agent Live Preview */}
                   <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0">
                     <AiCoreVisualizer
                       voiceState={voiceState}
-                      primaryModel={primaryProvider.name}
                       onActivateVoice={handleToggleVoice}
                       isMutedByVoice={isMutedByVoice}
                       voiceGender={voiceGender}
+                      onSelectVoiceGender={handleSelectVoiceGender}
                     />
                     <LivePreviewPanel
                       item={latestPreviewItem}
                       history={previewHistory}
                       onSelectHistoryItem={setLatestPreviewItem}
                       onQuickFetchNews={() => {
-                        void handleQuickLiveFeed('news');
+                        void handleQuickLiveFeed('news', 'all');
                       }}
                       onQuickFetchSocial={() => {
-                        void handleQuickLiveFeed('social');
+                        void handleQuickLiveFeed('social', 'social');
+                      }}
+                      onQuickFetchCategory={(cat) => {
+                        void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat);
                       }}
                       onOpenConversations={() => setActiveSection('conversations')}
                     />
@@ -1286,26 +1400,6 @@ export default function App() {
                     <MissionTimeline
                       missions={missions}
                       onToggleMission={handleToggleMission}
-                    />
-                  </div>
-                </div>
-
-                {/* Compact Bottom Strip: Memory Insights | Quick Commands */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-                  <div className="xl:col-span-6">
-                    <MemoryInsights
-                      growth={memoryGrowth}
-                      totalMemories={totalMemories}
-                      sessionTurns={sessionTurns}
-                      openTasks={openTaskCount}
-                      onOpenMemory={() => setActiveSection('memory')}
-                    />
-                  </div>
-                  <div className="xl:col-span-6">
-                    <QuickCommandsPanel
-                      onRunCommand={handleRunCommand}
-                      lastRunId={lastCommandId}
-                      localPcOnline={localPcOnline}
                     />
                   </div>
                 </div>

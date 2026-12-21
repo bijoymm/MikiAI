@@ -1,4 +1,4 @@
-import { Cloud, Cpu, Settings2, X } from 'lucide-react';
+import { Cloud, Cpu, Download, RefreshCw, Settings2, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import {
   isValidWsUrl,
@@ -6,6 +6,12 @@ import {
   type PcBridgeUrls,
   type PcDeviceId,
 } from '../services/mikiBridge';
+import {
+  buildMikiBridgePythonScript,
+  buildWindowsLauncherBat,
+  type PcSelectionMode,
+  triggerTextDownload,
+} from '../services/pcRegistry';
 import type { SystemTelemetry } from '../types/miki';
 import { RadialGauge } from './RadialGauge';
 
@@ -14,10 +20,13 @@ interface SystemMonitorProps {
   localPcOnline?: boolean;
   onToggleLocalPc?: () => void;
   activePc?: PcDeviceId;
+  pcMode?: PcSelectionMode;
   onSelectPc?: (device: PcDeviceId) => void;
+  onSelectPcMode?: (mode: PcSelectionMode) => void;
   bridgeUrls?: PcBridgeUrls;
   onSaveBridgeUrls?: (next: Partial<PcBridgeUrls>) => void;
   onResetBridgeUrls?: () => void;
+  onSyncRemoteUrls?: () => void;
 }
 
 export function SystemMonitor({
@@ -25,17 +34,24 @@ export function SystemMonitor({
   localPcOnline = true,
   onToggleLocalPc,
   activePc = 'home',
+  pcMode = 'auto',
   onSelectPc,
+  onSelectPcMode,
   bridgeUrls,
   onSaveBridgeUrls,
   onResetBridgeUrls,
+  onSyncRemoteUrls,
 }: SystemMonitorProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [homeDraft, setHomeDraft] = useState('');
   const [officeDraft, setOfficeDraft] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
-  const activeUrlConfigured = bridgeUrls ? Boolean(bridgeUrls[activePc]) : true;
+  const activeUrlConfigured = bridgeUrls
+    ? pcMode === 'auto'
+      ? Boolean(bridgeUrls.home || bridgeUrls.office)
+      : Boolean(bridgeUrls[activePc])
+    : true;
 
   const openSettings = () => {
     setHomeDraft(bridgeUrls?.home ?? '');
@@ -73,6 +89,14 @@ export function SystemMonitor({
     setSettingsOpen(false);
   };
 
+  const handleModeClick = (mode: PcSelectionMode) => {
+    if (onSelectPcMode) {
+      onSelectPcMode(mode);
+    } else if (mode !== 'auto') {
+      onSelectPc?.(mode);
+    }
+  };
+
   return (
     <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between h-full">
       <div className="mb-2 space-y-2">
@@ -89,10 +113,10 @@ export function SystemMonitor({
                 aria-pressed={!localPcOnline}
                 aria-label={
                   localPcOnline
-                    ? 'Local PC live telemetry connected'
+                    ? `${PC_DEVICE_LABELS[activePc]} live telemetry connected`
                     : activeUrlConfigured
                       ? `Retry ${PC_DEVICE_LABELS[activePc]} bridge connection`
-                      : `Configure ${PC_DEVICE_LABELS[activePc]} bridge URL`
+                      : `Configure PC bridge URLs`
                 }
                 className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
                   localPcOnline
@@ -101,7 +125,7 @@ export function SystemMonitor({
                 }`}
               >
                 {localPcOnline
-                  ? 'PC Online (Live)'
+                  ? `${activePc === 'office' ? 'Office' : 'Home'} Live`
                   : activeUrlConfigured
                     ? 'Retry'
                     : 'Set URL'}
@@ -114,7 +138,7 @@ export function SystemMonitor({
                     : 'border-amber-400/40 bg-amber-500/15 text-amber-200'
                 }`}
               >
-                {localPcOnline ? 'PC Online (Live)' : 'PC Offline'}
+                {localPcOnline ? `${activePc === 'office' ? 'Office' : 'Home'} Live` : 'PC Offline'}
               </span>
             )}
           </div>
@@ -123,21 +147,22 @@ export function SystemMonitor({
           </span>
         </div>
 
-        {/* Compact Multi-PC Switcher Row: Home PC | Office PC + Bridge URL Settings */}
-        {onSelectPc ? (
+        {/* Multi-PC Switcher Row: Auto | Home | Office + Launcher & URL Settings */}
+        {onSelectPc || onSelectPcMode ? (
           <div className="flex items-center justify-between gap-2">
             <div
               role="group"
-              aria-label="Select monitored PC"
+              aria-label="Select monitored PC mode"
               className="inline-flex items-center rounded-full border border-sky-400/25 bg-[#060D1A]/75 p-0.5"
             >
-              {(['home', 'office'] as PcDeviceId[]).map((device) => {
-                const isActive = activePc === device;
+              {(['auto', 'home', 'office'] as PcSelectionMode[]).map((mode) => {
+                const isActive = (onSelectPcMode ? pcMode : activePc) === mode;
+                const label = mode === 'auto' ? 'Auto' : mode === 'home' ? 'Home' : 'Office';
                 return (
                   <button
-                    key={device}
+                    key={mode}
                     type="button"
-                    onClick={() => onSelectPc(device)}
+                    onClick={() => handleModeClick(mode)}
                     aria-pressed={isActive}
                     className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold leading-tight transition-all whitespace-nowrap ${
                       isActive
@@ -145,7 +170,7 @@ export function SystemMonitor({
                         : 'text-slate-400 border border-transparent hover:text-slate-200'
                     }`}
                   >
-                    {PC_DEVICE_LABELS[device]}
+                    {label}
                   </button>
                 );
               })}
@@ -155,8 +180,8 @@ export function SystemMonitor({
               <button
                 type="button"
                 onClick={openSettings}
-                aria-label="Configure PC bridge URLs"
-                title="Configure WebSocket URLs"
+                aria-label="PC Auto-Launcher and WebSocket Settings"
+                title="Double-click launchers & bridge URLs"
                 className="flex h-6 w-6 items-center justify-center rounded-lg border border-sky-400/20 bg-[#0A1324]/80 text-slate-400 transition-colors hover:border-sky-400/45 hover:text-sky-200"
               >
                 <Settings2 className="h-3 w-3" />
@@ -174,7 +199,9 @@ export function SystemMonitor({
         >
           <Cloud className="h-3.5 w-3.5 shrink-0 text-amber-300" />
           <span className="truncate">
-            PC Offline — Cloud Mode Active
+            {pcMode === 'auto'
+              ? 'Auto-scanning Home & Office PC'
+              : `${PC_DEVICE_LABELS[activePc]} Offline — Cloud Mode`}
           </span>
         </div>
       ) : null}
@@ -236,7 +263,7 @@ export function SystemMonitor({
         </div>
       </div>
 
-      {/* Compact WebSocket URL Settings Modal */}
+      {/* Bridge URLs & One-Click Double-Click Launcher Kit Modal */}
       {settingsOpen ? (
         <div
           role="dialog"
@@ -244,17 +271,17 @@ export function SystemMonitor({
           aria-labelledby="miki-bridge-settings-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#020617]/75 p-4 backdrop-blur-sm"
         >
-          <div className="w-full max-w-md miki-panel rounded-2xl border border-sky-400/30 p-5 shadow-2xl">
-            <div className="mb-4 flex items-center justify-between gap-2">
+          <div className="w-full max-w-lg miki-panel rounded-2xl border border-sky-400/30 p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <h3
                   id="miki-bridge-settings-title"
                   className="text-sm font-semibold text-slate-100"
                 >
-                  PC WebSocket Bridge URLs
+                  Home &amp; Office PC Auto-Connect Setup
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Saved locally in your browser. Use <span className="font-mono text-sky-300">wss://</span> or <span className="font-mono text-sky-300">ws://</span>.
+                  Download once, drop into a folder on each PC, and double-click — URL auto-syncs to MIKI!
                 </p>
               </div>
               <button
@@ -267,13 +294,61 @@ export function SystemMonitor({
               </button>
             </div>
 
+            {/* Download Double-Click Launcher Kit */}
+            <div className="rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-emerald-200">
+                  Double-Click Launcher Kit (Browser Use + Ollama)
+                </span>
+                {onSyncRemoteUrls ? (
+                  <button
+                    type="button"
+                    onClick={onSyncRemoteUrls}
+                    className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <RefreshCw className="h-2.5 w-2.5" />
+                    Sync Now
+                  </button>
+                ) : null}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => triggerTextDownload('miki_bridge.py', buildMikiBridgePythonScript())}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-sky-200 hover:bg-sky-500/20 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  miki_bridge.py
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerTextDownload('START_MIKI_HOME.bat', buildWindowsLauncherBat('home'))}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Home .bat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerTextDownload('START_MIKI_OFFICE.bat', buildWindowsLauncherBat('office'))}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-[#0A1324] px-2.5 py-2 font-mono text-[10.5px] font-semibold text-amber-200 hover:bg-amber-500/20 transition-colors"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Office .bat
+                </button>
+              </div>
+              <p className="text-[10.5px] text-slate-400 leading-relaxed">
+                Keep <span className="font-mono text-slate-200">miki_bridge.py</span> in the same folder as the <span className="font-mono text-slate-200">.bat</span> file. When you double-click, it starts Ollama, the Python bridge, Browser Use support, and auto-registers the live URL with MIKI.
+              </p>
+            </div>
+
             <form onSubmit={handleSave} className="space-y-3">
               <div>
                 <label
                   htmlFor="miki-home-ws-url"
                   className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-slate-300"
                 >
-                  Home PC WebSocket URL
+                  Home PC WebSocket URL (optional manual override)
                 </label>
                 <input
                   id="miki-home-ws-url"
@@ -290,7 +365,7 @@ export function SystemMonitor({
                   htmlFor="miki-office-ws-url"
                   className="mb-1 block font-mono text-[10px] uppercase tracking-wider text-slate-300"
                 >
-                  Office PC WebSocket URL
+                  Office PC WebSocket URL (optional manual override)
                 </label>
                 <input
                   id="miki-office-ws-url"
@@ -308,7 +383,7 @@ export function SystemMonitor({
                 </p>
               ) : null}
 
-              <div className="flex items-center justify-between gap-2 pt-2">
+              <div className="flex items-center justify-between gap-2 pt-1">
                 {onResetBridgeUrls ? (
                   <button
                     type="button"
@@ -318,7 +393,7 @@ export function SystemMonitor({
                     }}
                     className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-slate-400 transition-colors hover:text-slate-200"
                   >
-                    Reset defaults
+                    Clear overrides
                   </button>
                 ) : (
                   <span />

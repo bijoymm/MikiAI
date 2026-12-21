@@ -477,19 +477,45 @@ export function ConversationsView({
   };
 
   return (
-    <section className="miki-panel rounded-2xl flex flex-col h-[calc(100vh-12rem)] min-h-[460px] overflow-hidden relative">
-      <div className="flex items-center justify-between border-b border-sky-400/18 px-5 py-3.5">
+    <section className="miki-panel rounded-2xl flex flex-col h-[calc(100vh-11rem)] min-h-[460px] overflow-hidden relative">
+      <div className="flex items-center justify-between border-b border-sky-400/18 px-5 py-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Conversations with MIKI</h2>
           <p className="text-xs text-slate-400">
-            Voice, text, research results & generated code with Preview / Download.
+            Recent chats stay at top · scroll down for past history · exact model shown per reply.
           </p>
         </div>
         <span className="font-mono text-xs text-emerald-300">{primaryModel}</span>
       </div>
 
+      {/* Composer pinned at top alongside newest replies */}
+      <form
+        onSubmit={handleSubmit}
+        className="border-b border-sky-400/15 bg-[#0A1324]/85 px-4 py-3 flex items-center gap-3 shrink-0"
+      >
+        <label htmlFor="miki-chat-input" className="sr-only">
+          Send message to MIKI
+        </label>
+        <input
+          id="miki-chat-input"
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="Message MIKI (e.g. 'Give me a daily summary' or 'Build a login page')..."
+          className="flex-1 rounded-xl border border-sky-400/22 bg-[#060D1A]/85 px-4 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+        />
+        <button
+          type="submit"
+          className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-4 py-2 text-sm font-semibold text-[#060D1A] hover:bg-sky-300 transition-colors"
+        >
+          <Send className="h-4 w-4" />
+          Send
+        </button>
+      </form>
+
+      {/* Newest messages first — zero scrolling to read latest turn */}
       <div className="flex-1 overflow-y-auto p-5 space-y-3.5">
-        {messages.map((msg) => {
+        {[...messages].reverse().map((msg) => {
           const isMiki = msg.sender === 'miki';
           const segments = parseMessageSegments(msg.text);
           const hasCode = segments.some((s) => s.type === 'code');
@@ -597,30 +623,6 @@ export function ConversationsView({
           );
         })}
       </div>
-
-      <form
-        onSubmit={handleSubmit}
-        className="border-t border-sky-400/18 bg-[#0A1324]/80 p-3.5 flex items-center gap-3"
-      >
-        <label htmlFor="miki-chat-input" className="sr-only">
-          Send message to MIKI
-        </label>
-        <input
-          id="miki-chat-input"
-          type="text"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="Message MIKI (e.g. 'Give me a daily summary' or 'Run security status')..."
-          className="flex-1 rounded-xl border border-sky-400/22 bg-[#060D1A]/85 px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
-        />
-        <button
-          type="submit"
-          className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-[#060D1A] hover:bg-sky-300 transition-colors"
-        >
-          <Send className="h-4 w-4" />
-          Send
-        </button>
-      </form>
 
       {previewHtml !== null ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
