@@ -1,5 +1,6 @@
 import { Cloud, Cpu, Download, RefreshCw, Settings2, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   isValidWsUrl,
   PC_DEVICE_LABELS,
@@ -263,15 +264,19 @@ export function SystemMonitor({
         </div>
       </div>
 
-      {/* Bridge URLs & One-Click Double-Click Launcher Kit Modal */}
-      {settingsOpen ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="miki-bridge-settings-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#020617]/75 p-4 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-lg miki-panel rounded-2xl border border-sky-400/30 p-5 shadow-2xl space-y-4">
+      {/* Bridge URLs & One-Click Double-Click Launcher Kit Modal (portaled above all cards) */}
+      {settingsOpen && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="miki-bridge-settings-title"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setSettingsOpen(false);
+              }}
+              className="fixed inset-0 z-[120] flex items-center justify-center bg-[#020617]/80 p-4 backdrop-blur-sm"
+            >
+              <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto miki-panel rounded-2xl border border-sky-400/35 bg-[#0A1324] p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3
@@ -429,8 +434,10 @@ export function SystemMonitor({
               </div>
             </form>
           </div>
-        </div>
-      ) : null}
+        </div>,
+            document.body
+          )
+        : null}
     </section>
   );
 }
