@@ -355,7 +355,7 @@ export function buildWindowsLauncherBat(
 title MIKI ${label} Auto-Launcher
 color 0B
 echo ====================================================
-echo   MIKI ${label} - One-Click Auto-Start & Sync
+echo   MIKI ${label} - One-Click Auto-Start ^& Sync
 echo ====================================================
 echo.
 

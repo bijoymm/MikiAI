@@ -382,11 +382,18 @@ export default function App() {
 
     const unsubs: Array<() => void> = [];
     let anyUrl = false;
+    let lastAutoSyncAt = 0;
 
     for (const dev of targetDevices) {
       const url = urlByDevice[dev];
       if (!url) continue;
       anyUrl = true;
+      let hostLabel = url;
+      try {
+        hostLabel = new URL(url).host;
+      } catch {
+        // Keep raw URL string if invalid
+      }
 
       unsubs.push(
         subscribeSystemTelemetry(
@@ -413,10 +420,15 @@ export default function App() {
               }
             },
             onError: (reason) => {
+              const now = Date.now();
+              if (now - lastAutoSyncAt > 10000) {
+                lastAutoSyncAt = now;
+                void refreshRemotePcUrls(false);
+              }
               if (lastErrors[dev] === reason) return;
               lastErrors[dev] = reason;
               if (pcMode !== 'auto') {
-                pushLog('WARN', 'MIKI', `${PC_DEVICE_LABELS[dev]}: ${reason}`);
+                pushLog('WARN', 'MIKI', `${PC_DEVICE_LABELS[dev]} (${hostLabel}): ${reason}`);
               }
             },
           },
@@ -432,7 +444,7 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [session, pcMode, homeBridgeUrl, officeBridgeUrl, bridgeReconnectNonce, pushLog]);
+  }, [session, pcMode, homeBridgeUrl, officeBridgeUrl, bridgeReconnectNonce, pushLog, refreshRemotePcUrls]);
 
   const clearVoiceTimers = useCallback(() => {
     voiceTimersRef.current.forEach((id) => window.clearTimeout(id));

@@ -98,7 +98,7 @@ export function SystemMonitor({
   };
 
   return (
-    <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between h-full">
+    <section className="miki-panel rounded-2xl p-3.5 flex flex-col shrink-0">
       <div className="mb-2 space-y-2">
         {/* Top Header Row: Title + Live Status Badge + Speed */}
         <div className="flex items-center justify-between gap-2">
@@ -376,6 +376,19 @@ export function SystemMonitor({
                   className="w-full rounded-xl border border-sky-400/25 bg-[#060D1A]/80 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/70 focus:outline-none"
                 />
               </div>
+
+              {bridgeUrls ? (
+                <div className="rounded-lg border border-sky-400/18 bg-[#060D1A]/80 px-3 py-2 font-mono text-[10px] text-slate-300 space-y-0.5 break-all">
+                  <div>
+                    <span className="text-slate-500">Active Home:</span>{' '}
+                    <span className="text-sky-200">{bridgeUrls.home || 'Not set'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Active Office:</span>{' '}
+                    <span className="text-emerald-200">{bridgeUrls.office || 'Not set'}</span>
+                  </div>
+                </div>
+              ) : null}
 
               {formError ? (
                 <p role="alert" className="text-xs text-rose-300">

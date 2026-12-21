@@ -24,7 +24,7 @@ export function MemoryInsights({
   const { linePath, areaPath, coords } = buildLineChartPaths(values, width, height, 6);
 
   return (
-    <section className={`miki-panel rounded-2xl flex flex-col justify-between ${compact ? 'p-3' : 'p-3.5 h-full'}`}>
+    <section className={`miki-panel rounded-2xl flex flex-col justify-between shrink-0 ${compact ? 'p-3' : 'p-3.5'}`}>
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100">
           Memory Insights

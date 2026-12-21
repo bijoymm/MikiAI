@@ -49,8 +49,8 @@ export function AiCoreOverview({
   ];
 
   return (
-    <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between h-full">
-      <div className="mb-2 flex items-baseline justify-between gap-2">
+    <section className="miki-panel rounded-2xl p-3.5 flex flex-col shrink-0">
+      <div className="mb-1.5 flex items-baseline justify-between gap-2">
         <h2 className="text-sm font-semibold tracking-wide text-slate-100">
           AI Core Overview
         </h2>
@@ -59,7 +59,7 @@ export function AiCoreOverview({
         </span>
       </div>
 
-      <div className="divide-y divide-sky-400/12 flex-1 flex flex-col justify-between">
+      <div className="divide-y divide-sky-400/12 flex flex-col">
         {rows.map((row) => (
           <button
             key={row.label}
