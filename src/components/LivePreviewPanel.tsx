@@ -9,6 +9,7 @@ import {
   Globe,
   Loader2,
   Newspaper,
+  RefreshCw,
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
@@ -48,6 +49,7 @@ interface LivePreviewPanelProps {
   onQuickFetchNews?: () => void;
   onQuickFetchSocial?: () => void;
   onQuickFetchCategory?: (category: TrendCategory) => void;
+  onRefreshCurrent?: () => void;
   onOpenConversations?: () => void;
 }
 
@@ -68,6 +70,9 @@ const PLATFORM_STYLE: Record<TrendPlatform, string> = {
   'Al Jazeera': 'border-yellow-400/35 bg-yellow-500/15 text-yellow-200',
   CNN: 'border-rose-500/35 bg-rose-600/15 text-rose-100',
   'The Guardian': 'border-indigo-400/35 bg-indigo-500/15 text-indigo-200',
+  BleepingComputer: 'border-red-400/35 bg-red-500/15 text-red-200',
+  'The Hacker News': 'border-amber-400/35 bg-amber-500/15 text-amber-200',
+  KrebsOnSecurity: 'border-purple-400/35 bg-purple-500/15 text-purple-200',
   'Hacker News': 'border-amber-400/35 bg-amber-500/15 text-amber-200',
   Web: 'border-cyan-400/35 bg-cyan-500/15 text-cyan-200',
 };
@@ -95,6 +100,7 @@ export function LivePreviewPanel({
   onQuickFetchNews,
   onQuickFetchSocial,
   onQuickFetchCategory,
+  onRefreshCurrent,
   onOpenConversations,
 }: LivePreviewPanelProps) {
   const codeBlock = item ? extractLatestCodeBlock(item.content) : null;
@@ -183,6 +189,17 @@ export function LivePreviewPanel({
             >
               <TrendingUp className="h-3 w-3" />
               Social
+            </button>
+          ) : null}
+
+          {onRefreshCurrent && !isWorking ? (
+            <button
+              type="button"
+              onClick={onRefreshCurrent}
+              title="Refresh live headlines"
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20 transition-colors"
+            >
+              <RefreshCw className="h-3 w-3" />
             </button>
           ) : null}
 
@@ -433,6 +450,18 @@ export function LivePreviewPanel({
                 {seg.content}
               </p>
             ))}
+            {item.kind === 'research' && (onRefreshCurrent || onQuickFetchNews) ? (
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={onRefreshCurrent ?? onQuickFetchNews}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry Live Headlines
+                </button>
+              </div>
+            ) : null}
           </div>
         )}
       </div>

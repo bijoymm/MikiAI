@@ -57,6 +57,7 @@ import {
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
 import {
+  clearLiveTrendsCache,
   fetchLiveNewsAndTrends,
   TREND_CATEGORIES,
   type TrendCategory,
@@ -957,7 +958,10 @@ export default function App() {
   );
 
   const handleQuickLiveFeed = useCallback(
-    async (intent: 'news' | 'social', category: TrendCategory = 'all') => {
+    async (intent: 'news' | 'social', category: TrendCategory = 'all', forceRefresh = false) => {
+      if (forceRefresh) {
+        clearLiveTrendsCache();
+      }
       const resolvedCategory: TrendCategory = intent === 'social' ? 'social' : category;
       const catMeta = TREND_CATEGORIES.find((c) => c.id === resolvedCategory);
       const id = `prev-live-${intent}-${resolvedCategory}-${Date.now()}`;
@@ -992,7 +996,8 @@ export default function App() {
             ? 'Facebook X Twitter LinkedIn TikTok Instagram trending today'
             : `${catMeta?.label ?? 'top'} news headlines today`,
           resolvedCategory === 'social' ? 'social' : 'news',
-          resolvedCategory
+          resolvedCategory,
+          { skipCache: forceRefresh }
         );
         upsertPreviewItem({
           id,
@@ -1002,7 +1007,7 @@ export default function App() {
           timestamp: formatLogTime(new Date()),
           content: res.summary,
           kind: 'research',
-          status: 'done',
+          status: res.items.length > 0 ? 'done' : 'error',
           items: res.items,
           category: resolvedCategory,
         });
@@ -1033,6 +1038,14 @@ export default function App() {
     },
     [pushLog, upsertPreviewItem]
   );
+
+  const autoNewsBootedRef = useRef(false);
+  useEffect(() => {
+    if (autoNewsBootedRef.current) return;
+    if (isSupabaseConfigured && !session) return;
+    autoNewsBootedRef.current = true;
+    void handleQuickLiveFeed('news', 'all', false);
+  }, [handleQuickLiveFeed, session]);
 
   const handleToggleVoice = useCallback(() => {
     if (liveClientRef.current || voiceState !== 'idle') {
@@ -1407,6 +1420,10 @@ export default function App() {
                       }}
                       onQuickFetchCategory={(cat) => {
                         void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat);
+                      }}
+                      onRefreshCurrent={() => {
+                        const cat = latestPreviewItem?.category ?? 'all';
+                        void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat, true);
                       }}
                       onOpenConversations={() => setActiveSection('conversations')}
                     />
