@@ -23,6 +23,11 @@ export function MissionTimeline({
         </span>
       </div>
 
+      {missions.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-sky-400/18 bg-[#060D1A]/55 px-3 py-5 text-center text-[11px] text-slate-400">
+          No scheduled missions yet.
+        </div>
+      ) : (
       <ol className="relative space-y-1 flex flex-col">
         {missions.map((mission, idx) => {
           const isCompleted = mission.status === 'completed';
@@ -90,6 +95,7 @@ export function MissionTimeline({
           );
         })}
       </ol>
+      )}
     </section>
   );
 }

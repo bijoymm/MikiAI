@@ -153,65 +153,28 @@
 }
 
 .animate-miki-spin {
-  animation: miki-spin-slow 24s linear infinite;
+  animation: miki-spin-slow 48s linear infinite;
 }
 
 .animate-miki-spin-fast {
-  animation: miki-spin-slow 9s linear infinite;
+  animation: miki-spin-slow 36s linear infinite;
 }
 
 .animate-miki-spin-reverse {
-  animation: miki-spin-reverse 18s linear infinite;
+  animation: miki-spin-reverse 64s linear infinite;
 }
 
 .animate-miki-breathe {
-  animation: miki-core-breathe 4.4s ease-in-out infinite;
+  animation: miki-core-breathe 8s ease-in-out infinite;
 }
 
 .animate-miki-listen {
-  animation: miki-core-listen 1.6s ease-in-out infinite;
+  animation: miki-core-breathe 6s ease-in-out infinite;
 }
 
 .animate-miki-wave {
-  animation: miki-wave-bar 1.15s ease-in-out infinite;
+  animation: miki-wave-bar 1.8s ease-in-out infinite;
   transform-origin: bottom center;
-}
-
-.animate-miki-ping-soft {
-  animation: miki-ring-pulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-}
-
-.animate-miki-head-idle {
-  animation: miki-head-idle 4.2s ease-in-out infinite;
-  transform-origin: center bottom;
-}
-
-.animate-miki-head-talk {
-  animation: miki-head-talk 2.1s ease-in-out infinite;
-  transform-origin: center bottom;
-}
-
-.animate-miki-mouth-talk {
-  animation: miki-mouth-talk 0.62s ease-in-out infinite;
-  transform-origin: center center;
-}
-
-.animate-miki-lip-glow {
-  animation: miki-lip-glow 0.52s ease-in-out infinite;
-  transform-origin: center center;
-}
-
-.animate-miki-eye-glow {
-  animation: miki-eye-glow 2.4s ease-in-out infinite;
-}
-
-.animate-miki-scan {
-  animation: miki-scan-sweep 4.6s linear infinite;
-}
-
-.animate-miki-blink {
-  animation: miki-eye-blink 4.8s ease-in-out infinite;
-  transform-origin: center center;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -220,15 +183,7 @@
   .animate-miki-spin-reverse,
   .animate-miki-breathe,
   .animate-miki-listen,
-  .animate-miki-wave,
-  .animate-miki-ping-soft,
-  .animate-miki-head-idle,
-  .animate-miki-head-talk,
-  .animate-miki-mouth-talk,
-  .animate-miki-lip-glow,
-  .animate-miki-eye-glow,
-  .animate-miki-scan,
-  .animate-miki-blink {
+  .animate-miki-wave {
     animation: none !important;
   }
 }

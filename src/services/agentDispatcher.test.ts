@@ -5,7 +5,9 @@ import {
   detectBrowserCloseIntent,
   detectDirectAppControlIntent,
   detectMemoryAction,
+  detectSaveFileIntent,
   dispatchAgentCommand,
+  inferArtifactSpec,
   normalizeAgentId,
   parseAgentResultMessage,
   parseAgentToolCallArgs,
@@ -553,3 +555,70 @@ test('memory agent searches Agency/Project Knowledge Vault entries during recall
   assert.ok(res.summary.includes('Mavxon Retainer Pricing'));
   assert.ok(res.summary.includes('$1200/month'));
 });
+
+test('handles voice_gender underscore action and Banglish male/female transitions', () => {
+  assert.deepEqual(detectDirectAppControlIntent('voice_gender female'), {
+    type: 'voice_gender',
+    gender: 'female',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('voice_gender male'), {
+    type: 'voice_gender',
+    gender: 'male',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('male theke female e jao'), {
+    type: 'voice_gender',
+    gender: 'female',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('female theke male koro'), {
+    type: 'voice_gender',
+    gender: 'male',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('meye voice dao'), {
+    type: 'voice_gender',
+    gender: 'female',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('chele koro'), {
+    type: 'voice_gender',
+    gender: 'male',
+  });
+  assert.deepEqual(detectDirectAppControlIntent('ছেলে থেকে মেয়ে করো'), {
+    type: 'voice_gender',
+    gender: 'female',
+  });
+});
+
+test('detects Download Card save requests and saves generated content via saveFileArtifact', async () => {
+  assert.equal(detectSaveFileIntent('ekta report likhe download card a rakho'), true);
+  assert.equal(detectSaveFileIntent('একটা নোট লিখে ডাউনলোড কার্ডে রাখো'), true);
+  assert.equal(detectSaveFileIntent('save as file in downloads'), true);
+  assert.equal(detectSaveFileIntent('আজকের আবহাওয়া কেমন'), false);
+
+  const htmlSpec = inferArtifactSpec('write landing page html download card', '```html\n<h1>Hi</h1>\n```');
+  assert.equal(htmlSpec.fileExt, 'html');
+
+  const savedFiles: Array<{ title: string; contentText: string; fileExt: string }> = [];
+  const depsObj = makeDeps({
+    callCloudFallback: async () => ({
+      reply: '# Weekly Report\nAll systems ready.',
+      providerUsed: 'Gemini Test',
+    }),
+    saveFileArtifact: (input) => {
+      savedFiles.push({
+        title: input.title,
+        contentText: input.contentText,
+        fileExt: input.fileExt,
+      });
+      return { id: 'file-1', filename: 'weekly-report.md' };
+    },
+  });
+
+  const res = await dispatchAgentCommand(
+    { agent: 'app', action: 'save_file', prompt: 'write a weekly report and save to download card' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.equal(savedFiles.length, 1);
+  assert.ok(savedFiles[0].contentText.includes('# Weekly Report'));
+  assert.ok(res.summary.includes('weekly-report.md'));
+});
+

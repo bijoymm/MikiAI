@@ -11,6 +11,7 @@ import { LivePreviewPanel, type PreviewItem } from './components/LivePreviewPane
 import { LoginScreen } from './components/LoginScreen';
 import { MemoryInsights } from './components/MemoryInsights';
 import { MissionTimeline } from './components/MissionTimeline';
+import { SavedDownloadsMiniCard } from './components/SavedDownloadsMiniCard';
 import { MobileBottomNav, MobileCommandCenter } from './components/MobileCommandCenter';
 import { OperatorProfileModal } from './components/OperatorProfileModal';
 import { Sidebar } from './components/Sidebar';
@@ -149,10 +150,21 @@ import { runWorkflowPipeline } from './services/workflowRunner';
 import {
   AGENT_DISPLAY_NAMES,
   detectDirectAppControlIntent,
+  detectSaveFileIntent,
   dispatchAgentCommand,
+  inferArtifactSpec,
   type MikiAgentId,
   parseAgentToolCallArgs,
 } from './services/agentDispatcher';
+import {
+  loadMultiAiRouting,
+  type MultiAiProviderId,
+  type MultiAiRoutingMap,
+  type MultiAiTaskRole,
+  normalizeRoutingMap,
+  sanitizeProxyEndpoint,
+  saveMultiAiRouting,
+} from './services/multiAiConfig';
 import {
   bytesToBase64,
   float32ToInt16Pcm,
@@ -241,7 +253,10 @@ export default function App() {
   // Voice & focus state
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [isMutedByVoice, setIsMutedByVoice] = useState(false);
+  const [voiceOutputLevel, setVoiceOutputLevel] = useState(0);
   const [voiceGender, setVoiceGender] = useState<MikiVoiceGender>(() => loadVoiceGender());
+  const voiceGenderRef = useRef<MikiVoiceGender>(voiceGender);
+  const voiceSwitchTimerRef = useRef<number | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   const [lastTranscript, setLastTranscript] = useState('');
   const voiceTimersRef = useRef<number[]>([]);
@@ -324,6 +339,13 @@ export default function App() {
     autoApproveSafeRef.current = autoApproveSafe;
   }, [autoApproveSafe]);
   const [modelUsage, setModelUsage] = useState<ModelUsageEntry[]>(() => loadLocalModelUsage());
+  const [multiAiRouting, setMultiAiRouting] = useState<MultiAiRoutingMap>(() =>
+    loadMultiAiRouting()
+  );
+  const multiAiRoutingRef = useRef<MultiAiRoutingMap>(multiAiRouting);
+  useEffect(() => {
+    multiAiRoutingRef.current = multiAiRouting;
+  }, [multiAiRouting]);
   const [probeResults, setProbeResults] = useState<ProviderProbeResult[]>([]);
   const [isProbingProviders, setIsProbingProviders] = useState(false);
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledJob[]>(() => loadLocalScheduledJobs());
@@ -336,7 +358,7 @@ export default function App() {
   const [tools, setTools] = useState<ToolSkill[]>(INITIAL_TOOLS);
   const [workflows, setWorkflows] = useState<WorkflowPipeline[]>(INITIAL_WORKFLOWS);
   const [lastCommandId, setLastCommandId] = useState<string | null>(null);
-  const [sessionTurns, setSessionTurns] = useState(28);
+  const [sessionTurns, setSessionTurns] = useState(0);
   const [pcMode, setPcMode] = useState<PcSelectionMode>(() => loadPcSelectionMode());
   const [activePc, setActivePc] = useState<PcDeviceId>(() => loadActivePcDevice());
   const [remotePcUrls, setRemotePcUrls] = useState<RemotePcRegistry>({});
@@ -382,6 +404,10 @@ export default function App() {
   useEffect(() => {
     neuralVoiceStatusRef.current = neuralVoiceStatus;
   }, [neuralVoiceStatus]);
+
+  useEffect(() => {
+    voiceGenderRef.current = voiceGender;
+  }, [voiceGender]);
 
   useEffect(() => {
     localPcOnlineRef.current = localPcOnline;
@@ -1144,6 +1170,10 @@ export default function App() {
 
   const stopVoiceSession = useCallback(() => {
     voiceSessionIdRef.current += 1;
+    if (voiceSwitchTimerRef.current !== null) {
+      window.clearTimeout(voiceSwitchTimerRef.current);
+      voiceSwitchTimerRef.current = null;
+    }
     clearVoiceTimers();
     activeVoiceTurnRef.current = null;
     if (liveClientRef.current) {
@@ -1151,6 +1181,7 @@ export default function App() {
       liveClientRef.current = null;
     }
     setIsMutedByVoice(false);
+    setVoiceOutputLevel(0);
     setVoiceState('idle');
     setLastTranscript('');
   }, [clearVoiceTimers]);
@@ -1159,6 +1190,10 @@ export default function App() {
   useEffect(() => {
     return () => {
       voiceSessionIdRef.current += 1;
+      if (voiceSwitchTimerRef.current !== null) {
+        window.clearTimeout(voiceSwitchTimerRef.current);
+        voiceSwitchTimerRef.current = null;
+      }
       voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
       if (liveClientRef.current) {
         liveClientRef.current.stop();
@@ -1194,7 +1229,11 @@ export default function App() {
   const systemHealth = useMemo(() => calculateSystemHealth(telemetry), [telemetry]);
 
   const memoryGrowth = useMemo(() => {
+    if (totalMemories === 0) return [];
     const base = [...INITIAL_MEMORY_GROWTH];
+    if (base.length === 0) {
+      return [{ label: 'Now', memories: totalMemories, contextTokensK: 0 }];
+    }
     base[base.length - 1] = {
       ...base[base.length - 1],
       memories: totalMemories,
@@ -1246,7 +1285,9 @@ export default function App() {
             `- Save or recall any personal fact/memory or agency/project vault info (agent="memory", action="save" or "recall").`,
             `- Look up any person, news, newspaper, or current fact (agent="research" or "browser"). Never guess old facts from pre-2026 memory.`,
             `- Open/close browser or control PC apps/volume/lock (agent="browser" or "system").`,
-            `- Clear Agent Live Preview or switch Male/Female voice (agent="app").`,
+            `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
+            `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
+            `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
             savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
             vaultNotes ? `Agency & Project Knowledge Vault:\n${vaultNotes}` : '',
           ]
@@ -1285,6 +1326,10 @@ export default function App() {
             );
           }
         },
+        onOutputLevel: (level) => {
+          if (sessionId !== voiceSessionIdRef.current) return;
+          setVoiceOutputLevel(level);
+        },
         onTranscript: (text, role) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           const chunk = text.trim();
@@ -1305,13 +1350,11 @@ export default function App() {
             setMessages((prev) =>
               prev.map((m) => (m.id === existing.msgId ? { ...m, text: merged } : m))
             );
-            if (role === 'miki') {
-              setLogs((prev) =>
-                prev.map((l) =>
-                  l.id === existing.logId ? { ...l, message: merged } : l
-                )
-              );
-            }
+            setLogs((prev) =>
+              prev.map((l) =>
+                l.id === existing.logId ? { ...l, message: merged } : l
+              )
+            );
             return;
           }
 
@@ -1335,19 +1378,17 @@ export default function App() {
               modelUsed: role === 'miki' ? `Gemini 4 Live (${voiceName})` : undefined,
             },
           ]);
-          if (role === 'miki') {
-            setLogs((prev) => [
-              {
-                id: logId,
-                timestamp: stamp,
-                severity: 'OK' as const,
-                source: 'MIKI',
-                message: chunk,
-                read: false,
-              },
-              ...prev,
-            ].slice(0, 30));
-          }
+          setLogs((prev) => [
+            {
+              id: logId,
+              timestamp: stamp,
+              severity: (role === 'miki' ? 'OK' : 'INFO') as 'OK' | 'INFO',
+              source: role === 'miki' ? 'MIKI (Voice)' : 'You (Voice)',
+              message: chunk,
+              read: false,
+            },
+            ...prev,
+          ].slice(0, 40));
         },
         onTurnComplete: () => {
           if (sessionId !== voiceSessionIdRef.current) return;
@@ -1558,9 +1599,37 @@ export default function App() {
               }
               return created;
             },
-            callCloudFallback: (prompt, options) =>
-              callCloudFallback(prompt, undefined, undefined, options),
+            callCloudFallback: (prompt, options) => {
+              const role = (options?.taskRole as MultiAiTaskRole | undefined) ?? 'general';
+              const route = multiAiRoutingRef.current[role] ?? multiAiRoutingRef.current.general;
+              return callCloudFallback(prompt, undefined, route.proxyEndpoint || undefined, {
+                ...options,
+                taskRole: role,
+                preferredProvider: options?.preferredProvider ?? route.providerId,
+                preferredModel: options?.preferredModel ?? route.modelId,
+              });
+            },
+            saveFileArtifact: (input) => {
+              const saved = saveCustomArtifact(input);
+              return { id: saved.id, filename: saved.filename };
+            },
             onAppControl: (action, prompt) => {
+              const normAction = action.toLowerCase().trim();
+              if (normAction === 'voice_gender' || normAction === 'switch_voice') {
+                const pLow = prompt.toLowerCase();
+                const targetGender: MikiVoiceGender =
+                  pLow.includes('female') || pLow.includes('aoede') || pLow.includes('meye') || pLow.includes('মেয়ে') || pLow.includes('মেয়ে') || pLow.includes('নারী')
+                    ? 'female'
+                    : 'male';
+                voiceGenderActionRef.current?.(targetGender);
+                return {
+                  ok: true,
+                  summary:
+                    targetGender === 'male'
+                      ? 'Switched voice to Male (Charon).'
+                      : 'Switched voice to Female (Aoede).',
+                };
+              }
               const directIntent = detectDirectAppControlIntent(`${action} ${prompt}`);
               if (directIntent?.type === 'clear_preview') {
                 handleClearPreview();
@@ -1804,6 +1873,7 @@ export default function App() {
           activeVoiceTurnRef.current = null;
           liveClientRef.current = null;
           setIsMutedByVoice(false);
+          setVoiceOutputLevel(0);
           setVoiceState('idle');
           setLastTranscript('');
         },
@@ -1925,15 +1995,25 @@ export default function App() {
 
   const handleSelectVoiceGender = useCallback(
     (gender: MikiVoiceGender) => {
-      if (gender === voiceGender) return;
+      if (gender === voiceGenderRef.current) return;
+      const wasLive = Boolean(liveClientRef.current);
+      voiceGenderRef.current = gender;
       setVoiceGender(gender);
       saveVoiceGender(gender);
-      pushLog('INFO', 'MIKI', `Voice switched to ${gender === 'male' ? 'Male' : 'Female'}.`);
-      if (liveClientRef.current) {
-        startLiveAudioSession(gender);
+      pushLog(
+        'INFO',
+        'MIKI',
+        `Voice switched to ${gender === 'male' ? 'Male (Charon)' : 'Female (Aoede)'}.`
+      );
+      if (wasLive) {
+        stopVoiceSession();
+        voiceSwitchTimerRef.current = window.setTimeout(() => {
+          voiceSwitchTimerRef.current = null;
+          startLiveAudioSession(gender);
+        }, 180);
       }
     },
-    [pushLog, startLiveAudioSession, voiceGender]
+    [pushLog, startLiveAudioSession, stopVoiceSession]
   );
 
   const handleToggleAgent = (id: string) => {
@@ -2095,6 +2175,28 @@ export default function App() {
     pushLog('INFO', 'LLM Router', `Primary model preference switched to ${chosen.name}.`);
   };
 
+  const handleUpdateMultiAiRoute = useCallback(
+    (
+      role: MultiAiTaskRole,
+      patch: { providerId?: MultiAiProviderId; modelId?: string; proxyEndpoint?: string }
+    ) => {
+      setMultiAiRouting((prev) => {
+        const nextEntry = {
+          ...prev[role],
+          ...(patch.providerId ? { providerId: patch.providerId } : {}),
+          ...(patch.modelId !== undefined ? { modelId: patch.modelId } : {}),
+          ...(patch.proxyEndpoint !== undefined
+            ? { proxyEndpoint: sanitizeProxyEndpoint(patch.proxyEndpoint) ?? undefined }
+            : {}),
+        };
+        const updated = normalizeRoutingMap({ ...prev, [role]: nextEntry });
+        saveMultiAiRouting(updated);
+        return updated;
+      });
+    },
+    []
+  );
+
   const handleSendMessage = (text: string) => {
     const stamp = formatLogTime(new Date());
     const callStart = Date.now();
@@ -2109,6 +2211,7 @@ export default function App() {
         mode: 'text',
       },
     ]);
+    pushLog('INFO', 'You', text.length > 140 ? `${text.slice(0, 140)}...` : text);
     const uid = userIdRef.current;
     if (uid && syncStateRef.current === 'synced') {
       void insertConversationMessageDb(uid, {
@@ -2118,13 +2221,58 @@ export default function App() {
       });
     }
 
+    const wantsFileSave = detectSaveFileIntent(text);
+    const directVoice = detectDirectAppControlIntent(text);
+    if (directVoice?.type === 'voice_gender') {
+      handleSelectVoiceGender(directVoice.gender);
+      const replyText =
+        directVoice.gender === 'male'
+          ? 'জি বস, ভয়েস Male (Charon) এ পরিবর্তন করা হয়েছে।'
+          : 'জি বস, ভয়েস Female (Aoede) এ পরিবর্তন করা হয়েছে।';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: replyText,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI UI Controller',
+        },
+      ]);
+      pushLog('OK', 'MIKI', replyText);
+      return;
+    }
+
+    const generalRoute = multiAiRoutingRef.current.general;
+    const isCodeReq = /\b(code|html|css|js|ts|python|script|component|function|api)\b/i.test(text);
+    const activeRole: MultiAiTaskRole = isCodeReq ? 'coding' : 'general';
+    const route = multiAiRoutingRef.current[activeRole] ?? generalRoute;
+
     void routeGeneralCommand(
       text,
       {
         activeAgents: activeAgentsCount,
         openTasks: openTaskCount,
       },
-      { localPcOnline }
+      {
+        localPcOnline,
+        adapters: {
+          callGemma26b: async (prompt) => {
+            const res = await callCloudFallback(
+              prompt,
+              undefined,
+              route.proxyEndpoint || undefined,
+              {
+                taskRole: activeRole,
+                preferredProvider: route.providerId,
+                preferredModel: route.modelId,
+              }
+            );
+            return res.reply;
+          },
+        },
+      }
     ).then((routed) => {
       const latencyMs = Math.max(1, Date.now() - callStart);
       setModelUsage((prev) =>
@@ -2164,6 +2312,17 @@ export default function App() {
           text: routed.reply,
           mode: 'text',
           modelUsed: routed.providerUsed,
+        });
+      }
+      if (wantsFileSave) {
+        const fenced = routed.reply.match(/```(?:[a-z0-9_+-]*)\n([\s\S]*?)```/i);
+        const spec = inferArtifactSpec(text, routed.reply);
+        saveCustomArtifact({
+          title: spec.title,
+          contentText: fenced ? fenced[1].trim() : routed.reply.trim(),
+          fileExt: spec.fileExt,
+          sourceAgent: routed.providerUsed,
+          summary: `Saved from chat: ${text.slice(0, 72)}`,
         });
       }
       if (routed.reply.includes('```')) {
@@ -2501,7 +2660,7 @@ export default function App() {
     (e) => e.day === 'Today' && e.type === 'meeting'
   ).length;
   const remindersCount = calendarEvents.filter((e) => e.type === 'reminder').length;
-  const unreadEmails = logs.filter((l) => l.source === 'Email Monitor' && !l.read).length + 2;
+  const unreadEmails = logs.filter((l) => l.source === 'Email Monitor' && !l.read).length;
 
   if (authLoading) {
     return (
@@ -2617,6 +2776,7 @@ export default function App() {
                       connectedLlmsCount={connectedLlmsCount}
                       voiceState={voiceState}
                       systemHealth={systemHealth}
+                      localPcOnline={localPcOnline}
                       onNavigate={setActiveSection}
                     />
                     <SystemMonitor
@@ -2643,6 +2803,11 @@ export default function App() {
                       onOpenMemory={() => setActiveSection('memory')}
                       compact
                     />
+                    <SavedDownloadsMiniCard
+                      files={generatedFiles}
+                      onDownloadFile={(file) => triggerArtifactDownload(file)}
+                      onOpenAll={() => setDownloadsModalOpen(true)}
+                    />
                   </div>
 
                   {/* Center Hero Column: BIG Clean AI Avatar Card (Fullscreen capable) + Frozen Scrollable Live Preview */}
@@ -2653,6 +2818,7 @@ export default function App() {
                       isMutedByVoice={isMutedByVoice}
                       voiceGender={voiceGender}
                       onSelectVoiceGender={handleSelectVoiceGender}
+                      outputLevel={voiceOutputLevel}
                     />
                     <LivePreviewPanel
                       item={latestPreviewItem}
@@ -2724,6 +2890,9 @@ export default function App() {
               isProbingProviders={isProbingProviders}
               probeResults={probeResults}
               usageEntries={modelUsage}
+              outputLevel={voiceOutputLevel}
+              multiAiRouting={multiAiRouting}
+              onUpdateMultiAiRoute={handleUpdateMultiAiRoute}
             />
           ) : null}
 

@@ -546,6 +546,7 @@ export interface GeminiLiveSessionCallbacks {
   onStateChange: (state: VoiceState) => void;
   onMuteChange?: (muted: boolean) => void;
   onMicLevel?: (label: string, rms: number, active: boolean) => void;
+  onOutputLevel?: (level: number) => void;
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
   onTurnComplete?: () => void;
   onToolCall?: (call: ParsedLiveToolCall) => Promise<Record<string, unknown>>;
@@ -571,6 +572,10 @@ export class GeminiLiveAudioClient {
   private processor: ScriptProcessorNode | null = null;
   private silentGain: GainNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
+  private outputAnalyser: AnalyserNode | null = null;
+  private outputMeterData: Uint8Array<ArrayBuffer> | null = null;
+  private outputMeterRaf: number | null = null;
+  private currentOutputLevel = 0;
   private nextPlayTime = 0;
   private stopped = false;
   private isMutedByVoice = false;
@@ -614,6 +619,61 @@ export class GeminiLiveAudioClient {
 
   public getMutedByVoice(): boolean {
     return this.isMutedByVoice;
+  }
+
+  public getOutputLevel(): number {
+    return this.currentOutputLevel;
+  }
+
+  private ensureOutputAnalyser(): AnalyserNode | null {
+    if (!this.outputCtx) return null;
+    if (!this.outputAnalyser) {
+      const analyser = this.outputCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+      analyser.connect(this.outputCtx.destination);
+      this.outputAnalyser = analyser;
+      this.outputMeterData = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+    }
+    return this.outputAnalyser;
+  }
+
+  private startOutputMeter() {
+    if (this.outputMeterRaf !== null || typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      if (this.stopped || this.activeSources.size === 0 || !this.outputAnalyser || !this.outputMeterData) {
+        this.outputMeterRaf = null;
+        if (this.currentOutputLevel !== 0) {
+          this.currentOutputLevel = 0;
+          this.callbacks.onOutputLevel?.(0);
+        }
+        return;
+      }
+      this.outputAnalyser.getByteTimeDomainData(this.outputMeterData);
+      let sumSq = 0;
+      for (let i = 0; i < this.outputMeterData.length; i += 1) {
+        const centered = (this.outputMeterData[i] - 128) / 128;
+        sumSq += centered * centered;
+      }
+      const rms = Math.sqrt(sumSq / this.outputMeterData.length);
+      const normalized = Math.min(1, Math.max(0, (rms - 0.01) * 4.5));
+      // Smooth attack/release to prevent jittery motion
+      this.currentOutputLevel = this.currentOutputLevel * 0.65 + normalized * 0.35;
+      this.callbacks.onOutputLevel?.(this.currentOutputLevel);
+      this.outputMeterRaf = requestAnimationFrame(tick);
+    };
+    this.outputMeterRaf = requestAnimationFrame(tick);
+  }
+
+  private stopOutputMeter() {
+    if (this.outputMeterRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.outputMeterRaf);
+      this.outputMeterRaf = null;
+    }
+    if (this.currentOutputLevel !== 0) {
+      this.currentOutputLevel = 0;
+      this.callbacks.onOutputLevel?.(0);
+    }
   }
 
   private setMutedByVoice(muted: boolean) {
@@ -1109,7 +1169,12 @@ export class GeminiLiveAudioClient {
 
     const source = this.outputCtx.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.outputCtx.destination);
+    const analyser = this.ensureOutputAnalyser();
+    if (analyser) {
+      source.connect(analyser);
+    } else {
+      source.connect(this.outputCtx.destination);
+    }
 
     const now = this.outputCtx.currentTime;
     // Start cleanly from `now` at the beginning of each new turn
@@ -1119,11 +1184,13 @@ export class GeminiLiveAudioClient {
 
     this.activeSources.add(source);
     this.setState('speaking');
+    this.startOutputMeter();
 
     source.onended = () => {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0 && !this.stopped) {
         this.nextPlayTime = 0;
+        this.stopOutputMeter();
         this.setState('listening');
       }
     };
@@ -1134,6 +1201,7 @@ export class GeminiLiveAudioClient {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0) {
         this.nextPlayTime = 0;
+        this.stopOutputMeter();
       }
     }
   }
@@ -1149,6 +1217,7 @@ export class GeminiLiveAudioClient {
     }
     this.activeSources.clear();
     this.nextPlayTime = 0;
+    this.stopOutputMeter();
   }
 
   private cleanup() {
@@ -1198,6 +1267,16 @@ export class GeminiLiveAudioClient {
       const ctx = this.inputCtx;
       this.inputCtx = null;
       void ctx.close().catch(() => {});
+    }
+
+    if (this.outputAnalyser) {
+      try {
+        this.outputAnalyser.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.outputAnalyser = null;
+      this.outputMeterData = null;
     }
 
     if (this.outputCtx) {

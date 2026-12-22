@@ -1,4 +1,4 @@
-import { Activity, Bot, Plug, Power, RefreshCw, Sparkles } from 'lucide-react';
+import { Activity, Bot, Layers, Plug, Power, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   BRIDGE_CONNECTIONS,
   PC_DEVICE_LABELS,
@@ -13,6 +13,15 @@ import {
   type ProviderProbeResult,
   summarizeModelUsage,
 } from '../../services/modelHealth';
+import {
+  DEFAULT_MULTI_AI_ROUTING,
+  MULTI_AI_PROVIDERS,
+  MULTI_AI_TASK_ROLES,
+  type MultiAiProviderId,
+  type MultiAiRoutingMap,
+  type MultiAiTaskRole,
+  getProviderMeta,
+} from '../../services/multiAiConfig';
 import type { AgentInfo, LlmProvider, ModelUsageEntry, VoiceState } from '../../types/miki';
 import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
@@ -33,6 +42,12 @@ interface AiCoreViewProps {
   isProbingProviders?: boolean;
   probeResults?: ProviderProbeResult[];
   usageEntries?: ModelUsageEntry[];
+  outputLevel?: number;
+  multiAiRouting?: MultiAiRoutingMap;
+  onUpdateMultiAiRoute?: (
+    role: MultiAiTaskRole,
+    patch: { providerId?: MultiAiProviderId; modelId?: string; proxyEndpoint?: string }
+  ) => void;
 }
 
 const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking'];
@@ -54,6 +69,9 @@ export function AiCoreView({
   isProbingProviders = false,
   probeResults = [],
   usageEntries = [],
+  outputLevel = 0,
+  multiAiRouting = DEFAULT_MULTI_AI_ROUTING,
+  onUpdateMultiAiRoute,
 }: AiCoreViewProps) {
   const primary = providers.find((p) => p.isPrimary) ?? providers[0];
   const usageSummary = summarizeModelUsage(usageEntries);
@@ -66,6 +84,9 @@ export function AiCoreView({
             voiceState={voiceState}
             primaryModel={primary.name}
             isMutedByVoice={isMutedByVoice}
+            voiceGender={voiceGender}
+            onSelectVoiceGender={onSelectVoiceGender}
+            outputLevel={outputLevel}
             onActivateVoice={() => {
               const idx = VOICE_STATES.indexOf(voiceState);
               onSetVoiceState(VOICE_STATES[(idx + 1) % VOICE_STATES.length]);
@@ -183,6 +204,117 @@ export function AiCoreView({
           </div>
         </section>
       </div>
+
+      {/* Multi-AI Task Routing Config (Non-Secret Provider/Model Assignment) */}
+      {onUpdateMultiAiRoute ? (
+        <section className="miki-panel rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-sky-300" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Multi-AI Task Routing (GPT · Claude · DeepSeek · Gemini · Ollama)
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Assign a provider, model ID, and optional HTTPS proxy URL for each agent role.
+                </p>
+              </div>
+            </div>
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-mono text-emerald-200">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              Keys stay server-side
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-amber-400/25 bg-amber-500/8 px-4 py-3 text-xs text-amber-100/90 leading-relaxed">
+            For security, API keys are never entered in the browser or stored in localStorage.
+            Configure secrets such as{' '}
+            <code className="font-mono text-amber-200">OPENAI_API_KEY</code>,{' '}
+            <code className="font-mono text-amber-200">ANTHROPIC_API_KEY</code>,{' '}
+            <code className="font-mono text-amber-200">DEEPSEEK_API_KEY</code>,{' '}
+            <code className="font-mono text-amber-200">GROQ_API_KEY</code>, or{' '}
+            <code className="font-mono text-amber-200">OPENROUTER_API_KEY</code> on your
+            Cloudflare Worker / backend server, then pick the provider &amp; model below.
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+            {MULTI_AI_TASK_ROLES.map((role) => {
+              const current = multiAiRouting[role.id];
+              const meta = getProviderMeta(current.providerId);
+              return (
+                <div
+                  key={role.id}
+                  className="rounded-xl border border-sky-400/16 bg-[#0A1324]/75 p-4 space-y-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-100">{role.label}</div>
+                      <div className="text-[11px] text-slate-400">{role.description}</div>
+                    </div>
+                    <span className="font-mono text-[10px] text-sky-300 shrink-0">
+                      {meta.serverEnvVar}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span className="font-mono text-[10px] uppercase text-slate-400">
+                        Provider
+                      </span>
+                      <select
+                        value={current.providerId}
+                        onChange={(e) => {
+                          const nextProvider = e.target.value as MultiAiProviderId;
+                          onUpdateMultiAiRoute(role.id, {
+                            providerId: nextProvider,
+                            modelId: getProviderMeta(nextProvider).defaultModels[role.id],
+                          });
+                        }}
+                        className="w-full rounded-lg border border-sky-400/25 bg-[#060D1A] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                      >
+                        {MULTI_AI_PROVIDERS.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="font-mono text-[10px] uppercase text-slate-400">
+                        Model ID
+                      </span>
+                      <input
+                        type="text"
+                        value={current.modelId}
+                        onChange={(e) =>
+                          onUpdateMultiAiRoute(role.id, { modelId: e.target.value })
+                        }
+                        placeholder={meta.defaultModels[role.id]}
+                        className="w-full rounded-lg border border-sky-400/25 bg-[#060D1A] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="font-mono text-[10px] uppercase text-slate-400">
+                      Optional Proxy Endpoint (HTTPS or localhost)
+                    </span>
+                    <input
+                      type="url"
+                      value={current.proxyEndpoint ?? ''}
+                      onChange={(e) =>
+                        onUpdateMultiAiRoute(role.id, { proxyEndpoint: e.target.value })
+                      }
+                      placeholder="Leave empty to use default MIKI Cloud Worker"
+                      className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A] px-2.5 py-1.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                    />
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       {/* Future Backend Integration Points */}
       <section className="miki-panel rounded-2xl p-6">

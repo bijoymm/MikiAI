@@ -108,13 +108,16 @@ export interface CloudFallbackOptions {
   useSearch?: boolean;
   useUrlContext?: boolean;
   preferredModel?: string;
+  preferredProvider?: string;
+  taskRole?: string;
 }
 
 /**
  * Calls the cloud fallback Worker endpoint with POST { prompt: userCommand }
  * (plus optional useSearch: true for live Google Search grounding,
- * useUrlContext: true for full-page reading, and preferredModel such as
- * "gemini-4-hydrogen" for Coding Agent)
+ * useUrlContext: true for full-page reading, preferredModel, preferredProvider,
+ * and taskRole so a configured backend/Worker can dispatch to Gemini, OpenAI,
+ * Anthropic, DeepSeek, Groq, or OpenRouter using server-side secrets)
  * and reads { reply, providerUsed } from the JSON response.
  */
 export async function callCloudFallback(
@@ -135,6 +138,12 @@ export async function callCloudFallback(
   }
   if (options?.preferredModel) {
     bodyPayload.preferredModel = options.preferredModel;
+  }
+  if (options?.preferredProvider) {
+    bodyPayload.preferredProvider = options.preferredProvider;
+  }
+  if (options?.taskRole) {
+    bodyPayload.taskRole = options.taskRole;
   }
   try {
     const res = await fetch(endpoint, {

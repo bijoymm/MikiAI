@@ -16,17 +16,17 @@ import type {
 } from '../types/miki';
 
 export const INITIAL_TELEMETRY: SystemTelemetry = {
-  cpuPercent: 34,
-  ramPercent: 56,
-  ramUsedGb: 17.9,
-  ramTotalGb: 32,
-  diskPercent: 48,
-  diskUsedGb: 240,
-  diskTotalGb: 500,
-  gpuName: 'RTX 4060',
-  gpuTempC: 57,
-  gpuUtilPercent: 41,
-  networkMbps: 118,
+  cpuPercent: 0,
+  ramPercent: 0,
+  ramUsedGb: 0,
+  ramTotalGb: 0,
+  diskPercent: 0,
+  diskUsedGb: 0,
+  diskTotalGb: 0,
+  gpuName: 'Not connected',
+  gpuTempC: 0,
+  gpuUtilPercent: 0,
+  networkMbps: 0,
 };
 
 export const INITIAL_AGENTS: AgentInfo[] = [
@@ -37,7 +37,7 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 18,
+    tasksCompleted: 0,
     waveSeed: 1,
   },
   {
@@ -47,7 +47,7 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 12,
+    tasksCompleted: 0,
     waveSeed: 2,
   },
   {
@@ -57,7 +57,7 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 9,
+    tasksCompleted: 0,
     waveSeed: 3,
   },
   {
@@ -67,7 +67,7 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 27,
+    tasksCompleted: 0,
     waveSeed: 4,
   },
   {
@@ -77,7 +77,7 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 41,
+    tasksCompleted: 0,
     waveSeed: 5,
   },
   {
@@ -87,109 +87,16 @@ export const INITIAL_AGENTS: AgentInfo[] = [
     status: 'standby',
     currentTask: 'Idle — awaiting command',
     latencyMs: 0,
-    tasksCompleted: 64,
+    tasksCompleted: 0,
     waveSeed: 6,
   },
 ];
 
-export const INITIAL_LOGS: IntelligenceLog[] = [
-  {
-    id: 'log-1',
-    timestamp: '08:44',
-    severity: 'OK',
-    source: 'Security Audit',
-    message: 'TLS certificates verified across 4 monitored web domains.',
-    read: false,
-  },
-  {
-    id: 'log-2',
-    timestamp: '08:41',
-    severity: 'INFO',
-    source: 'Email Monitor',
-    message: '3 priority threads triaged from product & engineering inbox.',
-    read: false,
-  },
-  {
-    id: 'log-3',
-    timestamp: '08:36',
-    severity: 'WARN',
-    source: 'Web Monitor',
-    message: 'Elevated TTFB (612ms) detected on staging API gateway.',
-    read: false,
-  },
-  {
-    id: 'log-4',
-    timestamp: '08:29',
-    severity: 'OK',
-    source: 'Drive Sync',
-    message: 'Synced 14 content drafts into Knowledge Base index.',
-    read: true,
-  },
-  {
-    id: 'log-5',
-    timestamp: '08:18',
-    severity: 'INFO',
-    source: 'Task Agent',
-    message: 'Morning automation sequence completed with zero retries.',
-    read: true,
-  },
-  {
-    id: 'log-6',
-    timestamp: '08:02',
-    severity: 'OK',
-    source: 'Ollama 14B',
-    message: 'Local model weights warmed in RTX 4060 VRAM (7.9 GB).',
-    read: true,
-  },
-];
+export const INITIAL_LOGS: IntelligenceLog[] = [];
 
-export const INITIAL_MISSIONS: MissionItem[] = [
-  {
-    id: 'm1',
-    time: '08:00',
-    title: 'Morning Briefing & Inbox Triage',
-    agent: 'Task Agent',
-    status: 'completed',
-  },
-  {
-    id: 'm2',
-    time: '09:30',
-    title: 'Automated Website Security Audit',
-    agent: 'System Agent',
-    status: 'completed',
-  },
-  {
-    id: 'm3',
-    time: '11:00',
-    title: 'Sync Google Drive Posts & Index',
-    agent: 'Memory Agent',
-    status: 'in-progress',
-  },
-  {
-    id: 'm4',
-    time: '13:30',
-    title: 'Competitor Release Notes Digest',
-    agent: 'Research Agent',
-    status: 'scheduled',
-  },
-  {
-    id: 'm5',
-    time: '16:00',
-    title: 'Nightly Repo Health Check & Snapshot',
-    agent: 'Coding Agent',
-    status: 'scheduled',
-  },
-];
+export const INITIAL_MISSIONS: MissionItem[] = [];
 
-export const INITIAL_MEMORY_GROWTH: MemoryGrowthPoint[] = [
-  { label: 'Mon', memories: 1180, contextTokensK: 84 },
-  { label: 'Tue', memories: 1214, contextTokensK: 92 },
-  { label: 'Wed', memories: 1268, contextTokensK: 101 },
-  { label: 'Thu', memories: 1309, contextTokensK: 114 },
-  { label: 'Fri', memories: 1364, contextTokensK: 126 },
-  { label: 'Sat', memories: 1402, contextTokensK: 131 },
-  { label: 'Sun', memories: 1428, contextTokensK: 138 },
-];
+export const INITIAL_MEMORY_GROWTH: MemoryGrowthPoint[] = [];
 
 export const INITIAL_LLM_PROVIDERS: LlmProvider[] = [
   {
@@ -268,13 +175,13 @@ export const QUICK_COMMANDS: MikiQuickCommand[] = [
   {
     id: 'security-audit',
     label: 'Run Security Audit',
-    subtitle: 'Not connected yet (Phase 3)',
+    subtitle: 'Requires PC bridge connection',
     severity: 'WARN',
   },
   {
     id: 'sync-drive',
     label: 'Sync Drive Posts',
-    subtitle: 'Needs Google Drive OAuth (Phase 6)',
+    subtitle: 'Requires Google Drive OAuth',
     severity: 'WARN',
   },
   {
@@ -292,215 +199,15 @@ export const QUICK_COMMANDS: MikiQuickCommand[] = [
   },
 ];
 
-export const INITIAL_TASKS: TaskItem[] = [
-  {
-    id: 'task-1',
-    title: 'Review staging API TTFB spike',
-    category: 'Security',
-    priority: 'high',
-    dueTime: '11:30',
-    completed: false,
-    assignedAgent: 'System Agent',
-  },
-  {
-    id: 'task-2',
-    title: 'Wire local Python WebSocket bridge spec',
-    category: 'Engineering',
-    priority: 'high',
-    dueTime: '13:00',
-    completed: false,
-    assignedAgent: 'Coding Agent',
-  },
-  {
-    id: 'task-3',
-    title: 'Approve Q4 product update newsletter',
-    category: 'Content',
-    priority: 'medium',
-    dueTime: '14:45',
-    completed: false,
-    assignedAgent: 'Research Agent',
-  },
-  {
-    id: 'task-4',
-    title: 'Re-index Drive marketing playbooks',
-    category: 'Memory',
-    priority: 'low',
-    dueTime: '16:15',
-    completed: true,
-    assignedAgent: 'Memory Agent',
-  },
-  {
-    id: 'task-5',
-    title: 'Archive resolved morning inbox threads',
-    category: 'Ops',
-    priority: 'low',
-    dueTime: '10:00',
-    completed: true,
-    assignedAgent: 'Task Agent',
-  },
-];
+export const INITIAL_TASKS: TaskItem[] = [];
 
-export const INITIAL_CALENDAR_EVENTS: CalendarEvent[] = [
-  {
-    id: 'ev-1',
-    day: 'Today',
-    time: '09:30',
-    title: 'Security & Uptime Review',
-    type: 'meeting',
-    notes: 'Walk through SSL renewal schedule and staging TTFB metrics.',
-  },
-  {
-    id: 'ev-2',
-    day: 'Today',
-    time: '11:00',
-    title: 'Deep Focus: Bridge Architecture',
-    type: 'focus',
-    notes: 'Draft WebSocket message envelope for CPU/RAM/Disk & app control.',
-  },
-  {
-    id: 'ev-3',
-    day: 'Today',
-    time: '13:30',
-    title: 'Auto-Sync Drive Drafts',
-    type: 'automation',
-    notes: 'Pull revised Markdown posts and embed into local vector store.',
-  },
-  {
-    id: 'ev-4',
-    day: 'Today',
-    time: '15:15',
-    title: 'Product Architecture Sync',
-    type: 'meeting',
-    notes: 'Review Gemini Live audio latency and fallback routing to Ollama 14B.',
-  },
-  {
-    id: 'ev-5',
-    day: 'Tomorrow',
-    time: '08:30',
-    title: 'Weekly Dependency Audit',
-    type: 'reminder',
-    notes: 'Verify npm & Python virtual environment security advisories.',
-  },
-  {
-    id: 'ev-6',
-    day: 'Tomorrow',
-    time: '14:00',
-    title: 'Backup Supabase Snapshot',
-    type: 'automation',
-    notes: 'Export encrypted memories and workflow definitions.',
-  },
-];
+export const INITIAL_CALENDAR_EVENTS: CalendarEvent[] = [];
 
-export const INITIAL_MEMORIES: MemoryEntry[] = [
-  {
-    id: 'mem-1',
-    title: 'Hardware Workstation Profile',
-    category: 'System',
-    content: 'Primary desk setup uses a 27-inch 2K monitor, 32GB RAM, 500GB NVMe SSD, and NVIDIA RTX 4060 GPU.',
-    updatedAt: 'Today, 08:12',
-    relevance: 98,
-  },
-  {
-    id: 'mem-2',
-    title: 'Local Model Fallback Rule',
-    category: 'Preference',
-    content: 'Route private filesystem tasks to Ollama 14B (Local) and real-time voice conversations to Gemini 4 Live.',
-    updatedAt: 'Yesterday',
-    relevance: 96,
-  },
-  {
-    id: 'mem-3',
-    title: 'MIKI Bridge Transport Plan',
-    category: 'Project',
-    content: 'Python WebSocket bridge will expose telemetry JSON frames every 2 seconds on localhost:8765.',
-    updatedAt: 'Dec 18',
-    relevance: 94,
-  },
-  {
-    id: 'mem-4',
-    title: 'Weekly Security Checklist',
-    category: 'System',
-    content: 'Verify TLS expiry, CSP headers, and DMARC status on production domains every Monday morning.',
-    updatedAt: 'Dec 17',
-    relevance: 91,
-  },
-  {
-    id: 'mem-5',
-    title: 'Release Communication Style',
-    category: 'Preference',
-    content: 'Keep executive briefings concise: 3 crisp bullets with blockers surfaced first.',
-    updatedAt: 'Dec 15',
-    relevance: 89,
-  },
-];
+export const INITIAL_MEMORIES: MemoryEntry[] = [];
 
-export const INITIAL_CONVERSATIONS: ConversationMessage[] = [
-  {
-    id: 'msg-1',
-    sender: 'operator',
-    text: 'Miki, give me the morning health status across local hardware and connected models.',
-    timestamp: '08:30',
-    mode: 'voice',
-  },
-  {
-    id: 'msg-2',
-    sender: 'miki',
-    text: 'Good morning. System health is optimal—CPU is resting near 34%, RAM is at 56% of 32GB, and RTX 4060 thermals are steady at 57°C. Ollama 14B and Gemini 4 Live are both online.',
-    timestamp: '08:30',
-    mode: 'voice',
-    modelUsed: 'Gemini 4 Live',
-  },
-  {
-    id: 'msg-3',
-    sender: 'operator',
-    text: 'Flag anything that needs attention before noon.',
-    timestamp: '08:35',
-    mode: 'text',
-  },
-  {
-    id: 'msg-4',
-    sender: 'miki',
-    text: 'Two items: your staging API gateway showed a 612ms TTFB spike, and the Drive draft sync mission is currently in progress. I queued the high-priority items inside Tasks.',
-    timestamp: '08:35',
-    mode: 'text',
-    modelUsed: 'Gemini 4 Live',
-  },
-];
+export const INITIAL_CONVERSATIONS: ConversationMessage[] = [];
 
-export const INITIAL_DOCS: KnowledgeDoc[] = [
-  {
-    id: 'doc-1',
-    title: 'MIKI WebSocket Bridge Protocol Spec',
-    source: 'Local MD',
-    chunks: 42,
-    lastIndexed: 'Today, 08:15',
-    status: 'indexed',
-  },
-  {
-    id: 'doc-2',
-    title: '2026 Product Content Calendar',
-    source: 'Drive',
-    chunks: 68,
-    lastIndexed: 'Today, 08:29',
-    status: 'indexed',
-  },
-  {
-    id: 'doc-3',
-    title: 'Domain Security Baseline Playbook',
-    source: 'PDF',
-    chunks: 114,
-    lastIndexed: 'Dec 18',
-    status: 'indexed',
-  },
-  {
-    id: 'doc-4',
-    title: 'Ollama 14B Quantization Benchmarks',
-    source: 'Web',
-    chunks: 29,
-    lastIndexed: 'Dec 16',
-    status: 'indexed',
-  },
-];
+export const INITIAL_DOCS: KnowledgeDoc[] = [];
 
 export const INITIAL_TOOLS: ToolSkill[] = [
   {
@@ -508,7 +215,7 @@ export const INITIAL_TOOLS: ToolSkill[] = [
     name: 'Website Security Scanner',
     category: 'Security',
     description: 'Checks TLS expiry, HSTS/CSP headers, and endpoint response latency.',
-    enabled: true,
+    enabled: false,
     endpointHint: 'bridge.local/security/audit',
   },
   {
@@ -516,7 +223,7 @@ export const INITIAL_TOOLS: ToolSkill[] = [
     name: 'Google Drive Post Sync',
     category: 'Automation',
     description: 'Pulls approved drafts and markdown assets into the local Knowledge Base.',
-    enabled: true,
+    enabled: false,
     endpointHint: 'supabase.functions/sync-drive',
   },
   {
@@ -524,7 +231,7 @@ export const INITIAL_TOOLS: ToolSkill[] = [
     name: 'Local Project Bridge',
     category: 'System',
     description: 'Opens IDE workspaces and monitors local NVMe project folders.',
-    enabled: true,
+    enabled: false,
     endpointHint: 'ws://localhost:8765/fs',
   },
   {
@@ -532,7 +239,7 @@ export const INITIAL_TOOLS: ToolSkill[] = [
     name: 'Priority Email Monitor',
     category: 'Comms',
     description: 'Triages unread threads and surfaces urgent follow-ups in the Intel Feed.',
-    enabled: true,
+    enabled: false,
     endpointHint: 'oauth.gmail/watch',
   },
   {
@@ -548,7 +255,7 @@ export const INITIAL_TOOLS: ToolSkill[] = [
     name: 'Wake-Word Audio Engine',
     category: 'Voice',
     description: 'Local low-power listener for "Hey Miki" before streaming to Gemini Live.',
-    enabled: true,
+    enabled: false,
     endpointHint: 'ws://localhost:8765/audio',
   },
 ];
@@ -559,27 +266,27 @@ export const INITIAL_WORKFLOWS: WorkflowPipeline[] = [
     name: 'Morning Command Briefing',
     trigger: 'Daily at 08:00',
     steps: ['Scan Priority Emails', 'Fetch Calendar', 'Synthesize Voice Brief'],
-    active: true,
-    lastRun: 'Today, 08:00',
-    runsToday: 1,
+    active: false,
+    lastRun: 'Never',
+    runsToday: 0,
   },
   {
     id: 'wf-2',
     name: 'Website Security Guard',
     trigger: 'Every 4 hours',
     steps: ['Probe Endpoints', 'Check TLS & Headers', 'Push Intel Alerts'],
-    active: true,
-    lastRun: 'Today, 08:44',
-    runsToday: 2,
+    active: false,
+    lastRun: 'Never',
+    runsToday: 0,
   },
   {
     id: 'wf-3',
     name: 'Drive Drafts to Memory',
     trigger: 'On Drive webhook',
     steps: ['Fetch Changed Docs', 'Chunk & Embed', 'Update Knowledge Index'],
-    active: true,
-    lastRun: 'Today, 08:29',
-    runsToday: 3,
+    active: false,
+    lastRun: 'Never',
+    runsToday: 0,
   },
   {
     id: 'wf-4',
@@ -587,7 +294,7 @@ export const INITIAL_WORKFLOWS: WorkflowPipeline[] = [
     trigger: 'Weekdays at 22:00',
     steps: ['Check Lint & Build', 'Summarize Open PRs', 'Store Memory Snapshot'],
     active: false,
-    lastRun: 'Dec 18, 22:00',
+    lastRun: 'Never',
     runsToday: 0,
   },
 ];

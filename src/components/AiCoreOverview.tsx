@@ -7,6 +7,7 @@ interface AiCoreOverviewProps {
   connectedLlmsCount: number;
   voiceState: VoiceState;
   systemHealth: number;
+  localPcOnline?: boolean;
   onNavigate: (section: NavSection) => void;
 }
 
@@ -17,6 +18,7 @@ export function AiCoreOverview({
   connectedLlmsCount,
   voiceState,
   systemHealth,
+  localPcOnline = false,
   onNavigate,
 }: AiCoreOverviewProps) {
   const rows: Array<{
@@ -25,25 +27,25 @@ export function AiCoreOverview({
     tone: 'emerald' | 'cyan' | 'slate';
     target: NavSection;
   }> = [
-    { label: 'AI Core', value: 'Online', tone: 'emerald', target: 'ai-core' },
+    { label: 'AI Core', value: 'Ready', tone: 'emerald', target: 'ai-core' },
     { label: 'Memory', value: `${memoryCount.toLocaleString()} items`, tone: 'cyan', target: 'memory' },
     {
       label: 'Voice',
-      value: voiceState === 'idle' ? 'Online' : voiceState.charAt(0).toUpperCase() + voiceState.slice(1),
-      tone: voiceState === 'idle' ? 'emerald' : 'cyan',
+      value: voiceState === 'idle' ? 'Standby' : voiceState.charAt(0).toUpperCase() + voiceState.slice(1),
+      tone: voiceState === 'idle' ? 'slate' : 'emerald',
       target: 'conversations',
     },
     {
       label: 'Agents',
       value: `${activeAgentsCount}/${totalAgentsCount} Running`,
-      tone: 'cyan',
+      tone: activeAgentsCount > 0 ? 'emerald' : 'cyan',
       target: 'agents',
     },
-    { label: 'LLMs', value: `${connectedLlmsCount} Connected`, tone: 'emerald', target: 'ai-core' },
+    { label: 'LLMs', value: `${connectedLlmsCount} Connected`, tone: connectedLlmsCount > 0 ? 'emerald' : 'slate', target: 'ai-core' },
     {
-      label: 'System',
-      value: systemHealth >= 75 ? 'Optimal' : 'Elevated',
-      tone: systemHealth >= 75 ? 'emerald' : 'cyan',
+      label: 'PC Bridge',
+      value: localPcOnline ? (systemHealth >= 75 ? 'Optimal' : 'Elevated') : 'Offline',
+      tone: localPcOnline ? (systemHealth >= 75 ? 'emerald' : 'cyan') : 'slate',
       target: 'command-center',
     },
   ];
@@ -55,7 +57,7 @@ export function AiCoreOverview({
           AI Core Overview
         </h2>
         <span className="font-mono text-[11px] tabular-nums text-sky-300/85">
-          {systemHealth}% health
+          {localPcOnline ? `${systemHealth}% health` : 'Standby'}
         </span>
       </div>
 
@@ -70,7 +72,11 @@ export function AiCoreOverview({
             <span className="text-xs font-medium text-slate-400">{row.label}</span>
             <span
               className={`font-mono text-xs font-medium tabular-nums ${
-                row.tone === 'emerald' ? 'text-emerald-300' : 'text-sky-300'
+                row.tone === 'emerald'
+                  ? 'text-emerald-300'
+                  : row.tone === 'slate'
+                    ? 'text-slate-400'
+                    : 'text-sky-300'
               }`}
             >
               {row.value}

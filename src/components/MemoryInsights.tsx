@@ -38,45 +38,53 @@ export function MemoryInsights({
         </button>
       </div>
 
-      {/* Compact Mini Line Chart */}
+      {/* Compact Mini Line Chart (or clean empty state when no history exists) */}
       <div className="rounded-lg border border-sky-400/14 bg-[#060D1A]/70 px-2 py-1">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className={`${compact ? 'h-[38px]' : 'h-[50px]'} w-full overflow-visible`}
-          role="img"
-          aria-label={`Memory growth chart ending at ${totalMemories} memories`}
-        >
-          <defs>
-            <linearGradient id="mikiMemoryGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="rgba(56, 189, 248, 0.32)" />
-              <stop offset="100%" stopColor="rgba(56, 189, 248, 0.0)" />
-            </linearGradient>
-          </defs>
-          <line x1="6" y1={height - 6} x2={width - 6} y2={height - 6} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
-          <path d={areaPath} fill="url(#mikiMemoryGrad)" />
-          <path
-            d={linePath}
-            fill="none"
-            stroke="#38BDF8"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          {coords.map((pt, idx) => (
-            <circle
-              key={idx}
-              cx={pt.x}
-              cy={pt.y}
-              r={idx === coords.length - 1 ? 3 : 1.8}
-              fill={idx === coords.length - 1 ? '#10B981' : '#38BDF8'}
-            />
-          ))}
-        </svg>
-        <div className="flex items-center justify-between px-0.5 font-mono text-[9px] text-slate-500 leading-none">
-          {growth.map((pt) => (
-            <span key={pt.label}>{pt.label}</span>
-          ))}
-        </div>
+        {growth.length === 0 ? (
+          <div className={`${compact ? 'h-[44px]' : 'h-[56px]'} flex items-center justify-center font-mono text-[10px] text-slate-500`}>
+            No memory history yet
+          </div>
+        ) : (
+          <>
+            <svg
+              viewBox={`0 0 ${width} ${height}`}
+              className={`${compact ? 'h-[38px]' : 'h-[50px]'} w-full overflow-visible`}
+              role="img"
+              aria-label={`Memory growth chart ending at ${totalMemories} memories`}
+            >
+              <defs>
+                <linearGradient id="mikiMemoryGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="rgba(56, 189, 248, 0.32)" />
+                  <stop offset="100%" stopColor="rgba(56, 189, 248, 0.0)" />
+                </linearGradient>
+              </defs>
+              <line x1="6" y1={height - 6} x2={width - 6} y2={height - 6} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
+              <path d={areaPath} fill="url(#mikiMemoryGrad)" />
+              <path
+                d={linePath}
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {coords.map((pt, idx) => (
+                <circle
+                  key={idx}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={idx === coords.length - 1 ? 3 : 1.8}
+                  fill={idx === coords.length - 1 ? '#10B981' : '#38BDF8'}
+                />
+              ))}
+            </svg>
+            <div className="flex items-center justify-between px-0.5 font-mono text-[9px] text-slate-500 leading-none">
+              {growth.map((pt) => (
+                <span key={pt.label}>{pt.label}</span>
+              ))}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Compact Single-Row Summary Stats */}

@@ -132,7 +132,13 @@ const PREVIEW_TARGETS_BN = ['প্রিভিউ', 'স্ক্রিন', '�
  * clearing Agent Live Preview. Never uses JS `\b` on Bengali characters.
  */
 export function detectDirectAppControlIntent(text: string): DirectAppControlIntent {
-  const clean = text.toLowerCase().replace(/[.,!?;:"'`।()[\]{}]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // Replace underscores so action identifiers like "voice_gender" match word boundaries cleanly
+  const clean = text
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/[.,!?;:"'`।()[\]{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!clean) return null;
 
   // 1. Check Clear Agent Live Preview BEFORE gender words so nothing collides
@@ -149,15 +155,34 @@ export function detectDirectAppControlIntent(text: string): DirectAppControlInte
   }
 
   // 2. Check Female BEFORE Male because English "female" contains "male"
+  // Also handle transition commands like "male theke female" / "male to female"
   const wantsVoiceContext =
-    /\b(voice|gender|aoede|charon|kotha|kontho|sound|speaker|switch|change|make)\b/.test(clean) ||
-    /(ভয়েস|ভয়েস|কণ্ঠ|গলা|সাউন্ড|স্বর|আওয়াজ|আওয়াজ|পরিবর্তন|চেঞ্জ|করো|দাও|যাও|হও)/.test(clean) ||
+    /\b(voice|gender|aoede|charon|kotha|kontho|sound|speaker|switch|change|make|koro|kore|dao|jao|hou|theke|to|badlao)\b/.test(clean) ||
+    /(ভয়েস|ভয়েস|কণ্ঠ|গলা|সাউন্ড|স্বর|আওয়াজ|আওয়াজ|পরিবর্তন|চেঞ্জ|করো|করে|দাও|যাও|হও|থেকে)/.test(clean) ||
     clean === 'female' ||
     clean === 'male' ||
     clean === 'aoede' ||
     clean === 'charon';
 
   if (wantsVoiceContext) {
+    // Handle explicit transitions ("male theke female" -> female, "female theke male" -> male)
+    if (/\b(male|chele|purush|charon)\b.*\b(theke|to|from)\b.*\b(female|meye|nari|mohila|aoede)\b/.test(clean)) {
+      return { type: 'voice_gender', gender: 'female' };
+    }
+    if (/\b(female|meye|nari|mohila|aoede)\b.*\b(theke|to|from)\b.*\b(male|chele|purush|charon)\b/.test(clean)) {
+      return { type: 'voice_gender', gender: 'male' };
+    }
+    if (
+      /(ছেলে|পুরুষ).*(থেকে).*(মেয়ে|মেয়ে|নারী|মহিলা)/.test(clean)
+    ) {
+      return { type: 'voice_gender', gender: 'female' };
+    }
+    if (
+      /(মেয়ে|মেয়ে|নারী|মহিলা).*(থেকে).*(ছেলে|পুরুষ)/.test(clean)
+    ) {
+      return { type: 'voice_gender', gender: 'male' };
+    }
+
     if (
       FEMALE_BN_TOKENS.some((w) => clean.includes(w)) ||
       /\b(female|woman|girl|lady|meye|nari|mohila|aoede)\b/.test(clean)
@@ -173,6 +198,66 @@ export function detectDirectAppControlIntent(text: string): DirectAppControlInte
   }
 
   return null;
+}
+
+/**
+ * Detects requests to write/save content into the File Downloads Card in English, Banglish, or Bengali.
+ */
+export function detectSaveFileIntent(text: string): boolean {
+  const clean = text
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return false;
+
+  if (
+    /\b(download\s*card|downloads?\s*card|save\s*file|create\s*file|write\s*file|make\s*(?:a\s*)?file|save\s+as\s+(?:a\s+)?(?:file|txt|md|html|csv|json|doc)|save\s+to\s+downloads?)\b/.test(clean)
+  ) {
+    return true;
+  }
+  if (
+    /(download\s*card|ডাউনলোড\s*কার্ড|ডাউনলোড\s*কার্ডে|ফাইলে?\s*সেভ|ফাইল\s*বানাও|ফাইল\s*তৈরি|লিখে\s*ডাউনলোড|ডাউনলোডে\s*রাখো|ফাইল\s*করে\s*দাও)/.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function inferArtifactSpec(
+  prompt: string,
+  content: string
+): { title: string; fileExt: string } {
+  const trimmedContent = content.trim();
+  const fencedMatch = trimmedContent.match(/```([a-z0-9_+-]*)\n([\s\S]*?)```/i);
+  const lang = fencedMatch?.[1]?.toLowerCase() || '';
+  let fileExt = 'md';
+  if (lang === 'html' || lang === 'htm' || /<!doctype html|<html[\s>]/i.test(trimmedContent)) {
+    fileExt = 'html';
+  } else if (lang === 'csv' || /\bcsv\b/i.test(prompt)) {
+    fileExt = 'csv';
+  } else if (lang === 'json' || /\bjson\b/i.test(prompt)) {
+    fileExt = 'json';
+  } else if (lang === 'js' || lang === 'javascript') {
+    fileExt = 'js';
+  } else if (lang === 'ts' || lang === 'typescript') {
+    fileExt = 'ts';
+  } else if (lang === 'py' || lang === 'python') {
+    fileExt = 'py';
+  } else if (/\btxt|text\s*file\b/i.test(prompt)) {
+    fileExt = 'txt';
+  }
+
+  const cleanedTitle = prompt
+    .replace(/\b(download\s*card|save\s+to|save\s+as|write|create|make|file|please|ekta|likhe|rakho|dao)\b/gi, ' ')
+    .replace(/(ডাউনলোড\s*কার্ডে?|লিখে\s*রাখো|রাখো|সেভ\s*করো|একটা|ফাইল|বানাও|দাও)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return {
+    title: (cleanedTitle || 'MIKI Saved Note').slice(0, 48),
+    fileExt,
+  };
 }
 
 export function detectMemoryAction(action: string, prompt: string): 'save' | 'recall' {
@@ -356,8 +441,21 @@ export interface AgentDispatchDeps {
   getKnowledgeDocs?: () => KnowledgeDoc[];
   callCloudFallback: (
     prompt: string,
-    options?: { useSearch?: boolean; useUrlContext?: boolean; preferredModel?: string }
+    options?: {
+      useSearch?: boolean;
+      useUrlContext?: boolean;
+      preferredModel?: string;
+      preferredProvider?: string;
+      taskRole?: string;
+    }
   ) => Promise<{ reply: string; providerUsed: string }>;
+  saveFileArtifact?: (input: {
+    title: string;
+    contentText: string;
+    fileExt: string;
+    sourceAgent: string;
+    summary: string;
+  }) => { id: string; filename: string };
   fetchLiveTrends?: (prompt: string) => Promise<LiveTrendsResult>;
   lookupEntity?: (prompt: string) => Promise<EntityLookupResult>;
   callAntigravity?: (
@@ -842,8 +940,61 @@ export async function dispatchAgentCommand(
     }
   }
 
-  // 0. APP CONTROL (navigate views, focus mode, male/female voice, switch PC)
+  // 0. APP CONTROL (navigate views, focus mode, male/female voice, save to Download Card, switch PC)
   if (args.agent === 'app') {
+    const isFileSaveAction =
+      action === 'save_file' ||
+      action === 'download' ||
+      action === 'create_file' ||
+      action === 'write_file' ||
+      detectSaveFileIntent(`${action} ${args.prompt}`);
+
+    if (isFileSaveAction && deps.saveFileArtifact) {
+      let bodyText = args.prompt.trim();
+      let usedModel = 'MIKI File Center';
+
+      // If prompt looks like a request to write content (not already a multi-line document), generate it first
+      const looksLikeWriteRequest =
+        bodyText.length < 240 &&
+        !bodyText.includes('\n') &&
+        /(write|create|draft|generate|compose|report|essay|letter|email|code|html|script|summary|list|লিখে|তৈরি|বানাও|রিপোর্ট|চিঠি|কোড|ইমেইল|তালিকা)/i.test(
+          bodyText
+        );
+
+      if (looksLikeWriteRequest) {
+        try {
+          const generated = await deps.callCloudFallback(
+            `Write clean, complete, ready-to-save content fulfilling the user's request below. Output the document/code directly without unnecessary chatter:\n\n${args.prompt}`,
+            { taskRole: 'general' }
+          );
+          if (generated.reply.trim()) {
+            bodyText = generated.reply.trim();
+            usedModel = generated.providerUsed;
+          }
+        } catch {
+          // Fall back to saving the prompt text honestly if cloud generation is unreachable
+        }
+      }
+
+      const fencedMatch = bodyText.match(/```(?:[a-z0-9_+-]*)\n([\s\S]*?)```/i);
+      const spec = inferArtifactSpec(args.prompt, bodyText);
+      const finalContent = fencedMatch ? fencedMatch[1].trim() : bodyText;
+      const saved = deps.saveFileArtifact({
+        title: spec.title,
+        contentText: finalContent,
+        fileExt: spec.fileExt,
+        sourceAgent: usedModel,
+        summary: `Saved via command: ${args.prompt.slice(0, 72)}`,
+      });
+      deps.onAgentActivity?.('app', `Saved to Download Card: ${saved.filename}`);
+      return {
+        ok: true,
+        agent: 'app',
+        modelUsed: usedModel,
+        summary: `Saved "${saved.filename}" to the File Downloads Card and triggered download.`,
+      };
+    }
+
     if (!deps.onAppControl) {
       return {
         ok: false,
