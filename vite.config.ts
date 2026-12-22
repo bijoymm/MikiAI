@@ -4,8 +4,21 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const pkg = JSON.parse(
+  fs.readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf8')
+) as { version?: string };
+const appVersion = typeof pkg.version === 'string' ? pkg.version : '1.0.0';
+const versionParts = appVersion.split('.').map((n) => parseInt(n, 10) || 0);
+const appVersionCode =
+  versionParts[0] * 100 + versionParts[1] * 10 + (versionParts[2] ?? 0);
+
 export default defineConfig(() => {
   return {
+    base: './',
+    define: {
+      __MIKI_APP_VERSION__: JSON.stringify(appVersion),
+      __MIKI_APP_VERSION_CODE__: JSON.stringify(appVersionCode || 100),
+    },
     plugins: [
       react(),
       tailwindcss(),

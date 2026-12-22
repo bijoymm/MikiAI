@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "appId": "com.mavxon.miki",
+  "appVersion": "1.0.0",
+  "minimumSupportedVersion": "1.0.0",
+  "latestStableVersion": "1.0.0",
+  "latestBetaVersion": null,
+  "mandatory": false,
+  "releaseNotes": "Example manifest template. Configure real HTTPS URLs and SHA-256 checksums before publishing.",
+  "publishedAt": "2026-12-22T00:00:00.000Z",
+  "channel": "stable",
+  "platforms": {
+    "windows": {
+      "version": "1.0.0",
+      "url": "https://github.com/REPLACE_WITH_GITHUB_OWNER/REPLACE_WITH_GITHUB_REPO/releases/download/v1.0.0/MIKI-AI-Setup-1.0.0.exe",
+      "sha256": "REPLACE_WITH_64_CHAR_SHA256_HEX",
+      "publisher": "REPLACE_WITH_CODE_SIGNING_SUBJECT"
+    },
+    "android": {
+      "version": "1.0.0",
+      "versionCode": 100,
+      "url": "https://github.com/REPLACE_WITH_GITHUB_OWNER/REPLACE_WITH_GITHUB_REPO/releases/download/v1.0.0/miki-ai-v1.0.0.apk",
+      "sha256": "REPLACE_WITH_64_CHAR_SHA256_HEX",
+      "packageId": "com.mavxon.miki",
+      "signingCertSha256": "REPLACE_WITH_64_CHAR_CERT_SHA256_HEX",
+      "minAndroidSdk": 24
+    },
+    "web": {
+      "version": "1.0.0",
+      "url": "https://miki.mavxon.com"
+    }
+  }
+}

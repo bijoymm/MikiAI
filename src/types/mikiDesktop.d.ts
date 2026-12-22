@@ -44,6 +44,69 @@ export interface MikiDesktopBridge {
     content: string
   ) => Promise<DesktopActionResult>;
   findDuplicateFiles: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
+  update?: MikiDesktopUpdateBridge;
+}
+
+export interface DesktopUpdateProgress {
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+}
+
+export interface DesktopUpdateState {
+  status:
+    | 'idle'
+    | 'checking'
+    | 'up-to-date'
+    | 'available'
+    | 'downloading'
+    | 'verifying'
+    | 'ready-to-install'
+    | 'installing'
+    | 'error'
+    | 'cancelled'
+    | 'unsupported';
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseNotes: string;
+  channel: 'stable' | 'beta';
+  autoCheckOnStartup: boolean;
+  checkIntervalHours: 0 | 1 | 6 | 12 | 24;
+  progress: DesktopUpdateProgress | null;
+  lastCheckedAt: string | null;
+  error: string | null;
+  isPackaged: boolean;
+  updaterReady: boolean;
+  provider: string;
+  verifyUpdateCodeSignature?: boolean;
+}
+
+export interface DesktopUpdateEvent {
+  event:
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'download-progress'
+    | 'downloaded'
+    | 'cancelled'
+    | 'installing'
+    | 'error';
+  state: DesktopUpdateState;
+}
+
+export interface MikiDesktopUpdateBridge {
+  getState: () => Promise<DesktopUpdateState | null>;
+  check: () => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
+  download: () => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
+  cancel: () => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
+  installAndRestart: () => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
+  setConfig: (patch: {
+    channel?: 'stable' | 'beta';
+    autoCheckOnStartup?: boolean;
+    checkIntervalHours?: 0 | 1 | 6 | 12 | 24;
+  }) => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
+  onEvent: (callback: (payload: DesktopUpdateEvent) => void) => () => void;
 }
 
 declare global {

@@ -18,7 +18,34 @@ import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
 import { ApprovalGateModal } from './components/ApprovalGateModal';
 import { AuditTrailModal } from './components/AuditTrailModal';
+import { UpdateCenterModal } from './components/UpdateCenterModal';
 import { VoiceLockModal } from './components/VoiceLockModal';
+import {
+  downloadAndInstallAndroidApk,
+  getAndroidInstalledInfo,
+  getCapacitorAndroidUpdaterPlugin,
+} from './services/androidUpdater';
+import {
+  buildReleaseManifestJson,
+  evaluateUpdateStatus,
+  getInstalledAppVersion,
+  getInstalledAppVersionCode,
+  loadUpdatePreferences,
+  saveUpdatePreferences,
+  type DownloadProgressSnapshot,
+  type ReleaseManifest,
+  type UpdateEvaluation,
+  type UpdatePreferences,
+  type UpdateStatus,
+} from './services/updateSystem';
+import {
+  type AppReleaseRecord,
+  checkIsUpdateAdmin,
+  fetchCentralManifest,
+  listAllReleasesForAdmin,
+  publishReleaseRecord,
+  updateReleaseFlags,
+} from './services/updateStore';
 import {
   fetchDeviceHeartbeats,
   isDeviceHeartbeatFresh,
@@ -67,6 +94,7 @@ import {
 import {
   buildAuditLogEntry,
   buildAuditLogsCsv,
+  classifyDeviceCommandRisk,
   createApprovalRequest,
   loadLocalAuditLogs,
   MAX_LOCAL_AUDIT_LOGS,
@@ -266,6 +294,26 @@ export default function App() {
   const [downloadsModalOpen, setDownloadsModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(() => loadUpdatePreferences());
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>('idle');
+  const [updateEvaluation, setUpdateEvaluation] = useState<UpdateEvaluation | null>(null);
+  const [updateManifest, setUpdateManifest] = useState<ReleaseManifest | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgressSnapshot | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateLastCheckedAt, setUpdateLastCheckedAt] = useState<string | null>(null);
+  const [installedVersion, setInstalledVersion] = useState<string>(() => getInstalledAppVersion());
+  const [installedVersionCode, setInstalledVersionCode] = useState<number>(() =>
+    getInstalledAppVersionCode()
+  );
+  const [desktopUpdaterReady, setDesktopUpdaterReady] = useState(false);
+  const [desktopUpdateProvider, setDesktopUpdateProvider] = useState<string>('GitHub Releases');
+  const [needsAndroidInstallPerm, setNeedsAndroidInstallPerm] = useState(false);
+  const verifiedApkPathRef = useRef<string | null>(null);
+  const [isUpdateAdmin, setIsUpdateAdmin] = useState(false);
+  const [adminReleases, setAdminReleases] = useState<AppReleaseRecord[]>([]);
+  const [adminReleasesLoading, setAdminReleasesLoading] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => loadLocalAuditLogs());
   const [autoApproveSafe, setAutoApproveSafe] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
@@ -736,13 +784,14 @@ export default function App() {
         if (eventType !== 'INSERT' || cmd.status !== 'queued' || cmd.targetDevice !== activePc) return;
 
         void (async () => {
-          const isLowRiskAuto = cmd.riskLevel === 'low' && autoApproveSafeRef.current;
-          if (!isLowRiskAuto && cmd.riskLevel !== 'low') {
+          const effectiveRisk = classifyDeviceCommandRisk(cmd.toolName, cmd.payload);
+          const isLowRiskAuto = effectiveRisk === 'low' && autoApproveSafeRef.current;
+          if (!isLowRiskAuto && effectiveRisk !== 'low') {
             const approved = await requestOperatorApproval({
               actor: `remote:${cmd.sourcePlatform}`,
               actionType: cmd.toolName,
               target: JSON.stringify(cmd.payload).slice(0, 180),
-              summary: `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName}.`,
+              summary: `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName} (${effectiveRisk} risk).`,
             });
             if (!approved) {
               await updateDeviceCommandStatus(uid, cmd.id, 'denied', 'Declined by desktop Operator.');
@@ -760,6 +809,22 @@ export default function App() {
                 action === 'run_command'
                   ? await window.mikiDesktop!.runAllowedCommand(target)
                   : await window.mikiDesktop!.openAllowedApp(target);
+            } else if (cmd.toolName === 'control_mouse_keyboard_screen') {
+              const action = String(cmd.payload.action || '');
+              if (action === 'screenshot') {
+                const shot = await window.mikiDesktop!.captureScreenBase64();
+                res = shot.ok
+                  ? { ok: true, output: `Captured screenshot (${shot.mimeType || 'image/jpeg'}, ${Math.round(((shot.base64?.length || 0) * 3) / 4 / 1024)}KB).` }
+                  : { ok: false, output: shot.error || 'Screenshot failed.' };
+              } else if (action === 'click' || action === 'move' || action === 'type' || action === 'hotkey') {
+                res = await window.mikiDesktop!.guiAction({
+                  action,
+                  x: Number(cmd.payload.x ?? 0),
+                  y: Number(cmd.payload.y ?? 0),
+                  text: typeof cmd.payload.text === 'string' ? cmd.payload.text : undefined,
+                  keys: typeof cmd.payload.keys === 'string' ? cmd.payload.keys : undefined,
+                });
+              }
             } else if (cmd.toolName === 'manage_local_files_and_docs') {
               const action = String(cmd.payload.action || 'list');
               const folder = (cmd.payload.folder as 'downloads' | 'documents' | 'desktop') || 'downloads';
@@ -779,8 +844,8 @@ export default function App() {
               buildAuditLogEntry({
                 actor: `remote:${cmd.sourcePlatform}`,
                 actionType: cmd.toolName,
-                riskLevel: cmd.riskLevel,
-                approvalStatus: isLowRiskAuto ? 'auto' : 'approved',
+                riskLevel: effectiveRisk,
+                approvalStatus: isLowRiskAuto ? 'auto' : effectiveRisk === 'low' ? 'auto' : 'approved',
                 target: JSON.stringify(cmd.payload).slice(0, 140),
                 outcome: res.ok ? 'ok' : 'error',
               })
@@ -2119,6 +2184,316 @@ export default function App() {
     });
   };
 
+  // --- Universal Auto-Update System Handlers ---
+  const handleUpdatePrefs = useCallback(
+    (patch: Partial<UpdatePreferences>) => {
+      setUpdatePrefs((prev) => {
+        const next = { ...prev, ...patch };
+        saveUpdatePreferences(next);
+        if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.update) {
+          void window.mikiDesktop.update.setConfig({
+            channel: next.channel,
+            autoCheckOnStartup: next.autoCheckOnStartup,
+            checkIntervalHours: next.checkIntervalHours,
+          });
+        }
+        return next;
+      });
+    },
+    [runtimePlatform]
+  );
+
+  const handleCheckForUpdates = useCallback(
+    async (manual = false) => {
+      setUpdateStatus('checking');
+      setUpdateError(null);
+      setNeedsAndroidInstallPerm(false);
+      if (manual) setUpdateMessage('Checking release feed...');
+
+      // Read native installed version when running inside Capacitor Android
+      let curVersion = installedVersion;
+      let curCode = installedVersionCode;
+      if (runtimePlatform === 'mobile-capacitor') {
+        const info = await getAndroidInstalledInfo();
+        if (info) {
+          curVersion = info.versionName;
+          curCode = info.versionCode;
+          setInstalledVersion(info.versionName);
+          setInstalledVersionCode(info.versionCode);
+        }
+      }
+
+      // On Electron desktop, prefer native electron-updater state when ready
+      const desktopBridge =
+        runtimePlatform === 'desktop-electron' ? window.mikiDesktop?.update : undefined;
+      if (desktopBridge) {
+        const dState = await desktopBridge.getState();
+        if (dState) {
+          setInstalledVersion(dState.currentVersion);
+          setDesktopUpdaterReady(dState.updaterReady);
+          setDesktopUpdateProvider(dState.provider);
+          curVersion = dState.currentVersion;
+        }
+        if (dState?.updaterReady) {
+          const res = await desktopBridge.check();
+          setUpdateLastCheckedAt(new Date().toISOString());
+          if (!res.ok) {
+            setUpdateStatus('error');
+            setUpdateError(res.error || 'Desktop update check failed.');
+            setUpdateMessage(null);
+          }
+          return;
+        }
+      }
+
+      // Shared manifest check (Supabase app_releases -> optional HTTPS JSON fallback)
+      const manifestRes = await fetchCentralManifest(updatePrefs.channel);
+      setUpdateLastCheckedAt(new Date().toISOString());
+      if (!manifestRes.ok || !manifestRes.manifest) {
+        setUpdateStatus('idle');
+        setUpdateManifest(null);
+        setUpdateEvaluation(null);
+        setUpdateMessage(null);
+        setUpdateError(manual ? manifestRes.error || 'No update feed configured.' : null);
+        return;
+      }
+
+      setUpdateManifest(manifestRes.manifest);
+      const ev = evaluateUpdateStatus({
+        currentVersion: curVersion,
+        currentVersionCode: curCode,
+        platform: runtimePlatform,
+        channel: updatePrefs.channel,
+        manifest: manifestRes.manifest,
+      });
+      setUpdateEvaluation(ev);
+
+      if (ev.hasUpdate) {
+        setUpdateStatus('available');
+        setUpdateMessage(ev.reason);
+        setUpdateError(ev.integrityOk ? null : ev.integrityError || 'Manifest integrity issue.');
+        if (ev.isMandatory && ev.targetVersion !== updatePrefs.dismissedVersion) {
+          setUpdateModalOpen(true);
+        } else if (manual || ev.targetVersion !== updatePrefs.dismissedVersion) {
+          pushLog(
+            ev.isMandatory ? 'WARN' : 'INFO',
+            'Updates',
+            `${ev.isMandatory ? 'Mandatory' : 'New'} v${ev.targetVersion} available (${updatePrefs.channel}).`
+          );
+        }
+      } else {
+        setUpdateStatus('up-to-date');
+        setUpdateMessage(ev.reason);
+        setUpdateError(null);
+      }
+    },
+    [
+      installedVersion,
+      installedVersionCode,
+      pushLog,
+      runtimePlatform,
+      updatePrefs.channel,
+      updatePrefs.dismissedVersion,
+    ]
+  );
+
+  const handleDownloadUpdate = useCallback(async () => {
+    setUpdateError(null);
+    setNeedsAndroidInstallPerm(false);
+
+    if (runtimePlatform === 'web-browser') {
+      window.location.reload();
+      return;
+    }
+
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.update) {
+      const res = await window.mikiDesktop.update.download();
+      if (!res.ok) {
+        setUpdateStatus(res.error && /cancel/i.test(res.error) ? 'cancelled' : 'error');
+        setUpdateError(res.error || 'Desktop update download failed.');
+      }
+      return;
+    }
+
+    if (runtimePlatform === 'mobile-capacitor' && updateEvaluation) {
+      const outcome = await downloadAndInstallAndroidApk({
+        evaluation: updateEvaluation,
+        onProgress: (p) => setUpdateProgress(p),
+        onPhaseChange: (phase) => setUpdateStatus(phase),
+      });
+      if (outcome.ok) {
+        verifiedApkPathRef.current = outcome.filePath ?? null;
+        setUpdateStatus('ready-to-install');
+        setUpdateMessage(outcome.message);
+      } else if (outcome.code === 'cancelled') {
+        verifiedApkPathRef.current = null;
+        setUpdateStatus('cancelled');
+        setUpdateMessage(outcome.message);
+        setUpdateProgress(null);
+      } else if (outcome.code === 'permission-required') {
+        setUpdateStatus('error');
+        setNeedsAndroidInstallPerm(true);
+        setUpdateError(outcome.message);
+      } else {
+        verifiedApkPathRef.current = null;
+        setUpdateStatus('error');
+        setUpdateError(outcome.message);
+      }
+    }
+  }, [runtimePlatform, updateEvaluation]);
+
+  const handleCancelUpdateDownload = useCallback(async () => {
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.update) {
+      await window.mikiDesktop.update.cancel();
+      return;
+    }
+    if (runtimePlatform === 'mobile-capacitor') {
+      const plugin = getCapacitorAndroidUpdaterPlugin();
+      if (plugin) await plugin.cancelDownload();
+      verifiedApkPathRef.current = null;
+      setUpdateStatus('cancelled');
+      setUpdateProgress(null);
+      setUpdateMessage('APK download cancelled.');
+    }
+  }, [runtimePlatform]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.update) {
+      const res = await window.mikiDesktop.update.installAndRestart();
+      if (!res.ok) {
+        setUpdateStatus('error');
+        setUpdateError(res.error || 'Unable to start installer.');
+      }
+      return;
+    }
+    if (runtimePlatform === 'mobile-capacitor') {
+      const plugin = getCapacitorAndroidUpdaterPlugin();
+      const cachedPath = verifiedApkPathRef.current;
+      if (plugin && cachedPath) {
+        const res = await plugin.installApk({ filePath: cachedPath });
+        if (res.cancelled) {
+          setUpdateStatus('cancelled');
+          setUpdateMessage('Installation cancelled before completion.');
+        } else if (!res.ok) {
+          setUpdateStatus('error');
+          setUpdateError(res.error || 'Unable to open Android package installer.');
+        }
+        return;
+      }
+      if (updateEvaluation) {
+        await handleDownloadUpdate();
+      }
+    }
+  }, [handleDownloadUpdate, runtimePlatform, updateEvaluation]);
+
+  const handleRefreshAdminReleases = useCallback(async () => {
+    setAdminReleasesLoading(true);
+    const res = await listAllReleasesForAdmin();
+    if (res.ok) {
+      setAdminReleases(res.releases);
+    }
+    setAdminReleasesLoading(false);
+  }, []);
+
+  // Subscribe to real Electron auto-updater IPC events
+  useEffect(() => {
+    const bridge =
+      runtimePlatform === 'desktop-electron' ? window.mikiDesktop?.update : undefined;
+    if (!bridge) return;
+
+    void bridge.getState().then((dState) => {
+      if (!dState) return;
+      setInstalledVersion(dState.currentVersion);
+      setDesktopUpdaterReady(dState.updaterReady);
+      setDesktopUpdateProvider(dState.provider);
+      setUpdateStatus(dState.status);
+      setUpdateProgress(dState.progress);
+      setUpdateLastCheckedAt(dState.lastCheckedAt);
+      if (dState.error) setUpdateError(dState.error);
+    });
+
+    const unsubscribe = bridge.onEvent(({ event, state: dState }) => {
+      setDesktopUpdaterReady(dState.updaterReady);
+      setDesktopUpdateProvider(dState.provider);
+      setUpdateStatus(dState.status);
+      setUpdateProgress(dState.progress);
+      setUpdateLastCheckedAt(dState.lastCheckedAt);
+      setUpdateError(dState.error);
+
+      if (dState.availableVersion) {
+        setUpdateEvaluation({
+          hasUpdate: true,
+          isMandatory: false,
+          isRollback: false,
+          integrityOk: true,
+          platform: 'desktop-electron',
+          channel: dState.channel,
+          currentVersion: dState.currentVersion,
+          targetVersion: dState.availableVersion,
+          minimumSupportedVersion: dState.currentVersion,
+          downloadUrl: null,
+          expectedSha256: null,
+          releaseNotes: dState.releaseNotes,
+          publishedAt: new Date().toISOString(),
+          reason: `New ${dState.channel} desktop release ${dState.availableVersion} is available.`,
+        });
+      } else if (event === 'not-available') {
+        setUpdateEvaluation(null);
+        setUpdateMessage(`You are running the latest ${dState.channel} version (${dState.currentVersion}).`);
+      }
+
+      if (event === 'downloaded') {
+        setUpdateMessage(
+          `Update v${dState.availableVersion || ''} downloaded and verified. Click Install & Restart when ready.`
+        );
+      } else if (event === 'cancelled') {
+        setUpdateMessage('Download cancelled.');
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [runtimePlatform]);
+
+  // Check Supabase update admin status when signed in
+  useEffect(() => {
+    if (!session) {
+      setIsUpdateAdmin(false);
+      return;
+    }
+    let cancelled = false;
+    void checkIsUpdateAdmin().then((allowed) => {
+      if (!cancelled) setIsUpdateAdmin(allowed);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [session]);
+
+  // Startup & configurable periodic update checks (only when signed in)
+  useEffect(() => {
+    if (!session || !updatePrefs.autoCheckOnStartup) return;
+    const startupTimer = window.setTimeout(() => {
+      void handleCheckForUpdates(false);
+    }, 6000);
+
+    let intervalId: number | null = null;
+    if (updatePrefs.checkIntervalHours > 0) {
+      intervalId = window.setInterval(
+        () => {
+          void handleCheckForUpdates(false);
+        },
+        updatePrefs.checkIntervalHours * 60 * 60 * 1000
+      );
+    }
+
+    return () => {
+      window.clearTimeout(startupTimer);
+      if (intervalId !== null) window.clearInterval(intervalId);
+    };
+  }, [handleCheckForUpdates, session, updatePrefs.autoCheckOnStartup, updatePrefs.checkIntervalHours]);
+
   const activeSectionLabel =
     NAV_ITEMS.find((item) => item.id === activeSection)?.label ?? 'Command Center';
 
@@ -2198,6 +2573,9 @@ export default function App() {
           downloadCount={generatedFiles.length}
           onOpenAuditTrail={() => setAuditModalOpen(true)}
           auditCount={auditLogs.length}
+          onOpenUpdates={() => setUpdateModalOpen(true)}
+          hasAvailableUpdate={Boolean(updateEvaluation?.hasUpdate)}
+          mandatoryUpdate={Boolean(updateEvaluation?.isMandatory)}
           onLogout={() => {
             void handleLogout();
           }}
@@ -2766,6 +3144,74 @@ export default function App() {
         onClearLocal={() => {
           setAuditLogs([]);
           saveLocalAuditLogs([]);
+        }}
+      />
+
+      <UpdateCenterModal
+        open={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
+        platform={runtimePlatform}
+        status={updateStatus}
+        currentVersion={installedVersion}
+        currentVersionCode={installedVersionCode}
+        evaluation={updateEvaluation}
+        progress={updateProgress}
+        errorMessage={updateError}
+        statusMessage={updateMessage}
+        lastCheckedAt={updateLastCheckedAt}
+        prefs={updatePrefs}
+        onUpdatePrefs={handleUpdatePrefs}
+        onCheckNow={() => {
+          void handleCheckForUpdates(true);
+        }}
+        onDownload={() => {
+          void handleDownloadUpdate();
+        }}
+        onCancelDownload={() => {
+          void handleCancelUpdateDownload();
+        }}
+        onInstallAndRestart={() => {
+          void handleInstallUpdate();
+        }}
+        needsAndroidPermission={needsAndroidInstallPerm}
+        onOpenAndroidPermissionSettings={() => {
+          const plugin = getCapacitorAndroidUpdaterPlugin();
+          if (plugin) void plugin.openInstallPermissionSettings();
+        }}
+        desktopReady={desktopUpdaterReady}
+        desktopProvider={desktopUpdateProvider}
+        isUpdateAdmin={isUpdateAdmin}
+        adminReleases={adminReleases}
+        adminLoading={adminReleasesLoading}
+        onRefreshAdminReleases={() => {
+          void handleRefreshAdminReleases();
+        }}
+        onPublishRelease={async (input) => publishReleaseRecord(input)}
+        onToggleReleaseFlag={async (id, patch) => {
+          await updateReleaseFlags(id, patch);
+          await handleRefreshAdminReleases();
+        }}
+        onExportManifestJson={() => {
+          const manifestToExport: ReleaseManifest = updateManifest ?? {
+            schemaVersion: 1,
+            appId: 'com.mavxon.miki',
+            appVersion: installedVersion,
+            minimumSupportedVersion: installedVersion,
+            latestStableVersion: installedVersion,
+            latestBetaVersion: null,
+            mandatory: false,
+            releaseNotes: 'Current active configuration snapshot.',
+            publishedAt: new Date().toISOString(),
+            channel: updatePrefs.channel,
+            platforms: {},
+          };
+          saveCustomArtifact({
+            title: 'miki-update-manifest',
+            contentText: buildReleaseManifestJson(manifestToExport),
+            fileExt: 'json',
+            sourceAgent: 'system',
+            summary: `Release manifest v${manifestToExport.appVersion} (${manifestToExport.channel})`,
+          });
         }}
       />
 

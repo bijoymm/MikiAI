@@ -8,6 +8,7 @@
 
 import type { LlmProvider, ModelUsageEntry } from '../types/miki';
 import { AI_ROUTER_CONFIG, CLOUD_FALLBACK_ENDPOINT } from './aiRouter';
+import { sanitizeExternalUrl } from './security';
 
 export const MAX_USAGE_ENTRIES = 100;
 export const STORAGE_KEY_MODEL_USAGE = 'miki.modelUsage.v1';
@@ -97,11 +98,21 @@ export async function probeHttpEndpoint(
   timeoutMs: number = 3000,
   fetchImpl: typeof fetch = fetch
 ): Promise<ProviderProbeResult> {
+  const safeUrl = sanitizeExternalUrl(url);
+  if (!safeUrl) {
+    return {
+      providerId,
+      status: 'offline',
+      latencyMs: 0,
+      detail: 'Invalid endpoint URL scheme',
+      probedAt: nowTimeLabel(),
+    };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const started = Date.now();
   try {
-    const res = await fetchImpl(url, {
+    const res = await fetchImpl(safeUrl, {
       method: 'GET',
       signal: controller.signal,
     });

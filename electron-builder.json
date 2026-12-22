@@ -7,16 +7,27 @@
   "files": [
     "dist/**/*",
     "electron/**/*",
-    "package.json"
+    "package.json",
+    "electron-builder.json"
   ],
   "win": {
     "target": [
       "nsis"
     ],
-    "artifactName": "MIKI-AI-Setup-${version}.${ext}"
+    "artifactName": "MIKI-AI-Setup-${version}.${ext}",
+    "verifyUpdateCodeSignature": true
   },
   "nsis": {
     "oneClick": false,
-    "allowToChangeInstallationDirectory": true
-  }
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false
+  },
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "REPLACE_WITH_GITHUB_OWNER",
+      "repo": "REPLACE_WITH_GITHUB_REPO",
+      "releaseType": "release"
+    }
+  ]
 }

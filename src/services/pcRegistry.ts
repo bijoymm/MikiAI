@@ -786,7 +786,10 @@ async def telemetry_loop(ws):
 
 
 async def client_handler(ws):
-    print(f"[MIKI] Dashboard connected to {DEVICE_NAME.upper()} PC bridge.")
+    import hmac
+    expected_token = os.environ.get("MIKI_BRIDGE_AUTH_TOKEN", "").strip()
+    authenticated = not bool(expected_token)
+    print(f"[MIKI] Dashboard connected to {DEVICE_NAME.upper()} PC bridge (auth={'required' if expected_token else 'open-local'}).")
     sender = asyncio.create_task(telemetry_loop(ws))
     try:
         async for raw in ws:
@@ -795,6 +798,20 @@ async def client_handler(ws):
             except Exception:
                 continue
             msg_type = msg.get("type")
+            if msg_type == "auth":
+                provided = str(msg.get("token", "")).strip()
+                if expected_token and hmac.compare_digest(provided, expected_token):
+                    authenticated = True
+                    await ws.send(json.dumps({"type": "auth_result", "ok": True}))
+                elif not expected_token:
+                    authenticated = True
+                    await ws.send(json.dumps({"type": "auth_result", "ok": True}))
+                else:
+                    await ws.send(json.dumps({"type": "auth_result", "ok": False, "error": "Invalid device auth token."}))
+                continue
+            if not authenticated:
+                await ws.send(json.dumps({"type": "error", "ok": False, "error": "Unauthorized: send valid auth handshake first."}))
+                continue
             if msg_type == "agent_command":
                 res = await handle_command(msg)
                 await ws.send(json.dumps(res))
@@ -824,7 +841,7 @@ async def main(port: int):
         port,
         ping_interval=25,
         ping_timeout=60,
-        max_size=None,
+        max_size=10 * 1024 * 1024,
     ):
         await asyncio.Future()
 

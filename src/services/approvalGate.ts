@@ -66,6 +66,49 @@ export function classifyActionRisk(actionType: string, target: string = ''): Ris
   return 'low';
 }
 
+/**
+ * Classifies hybrid remote/local tool calls by inspecting both toolName and payload.action
+ * so mutating/GUI/terminal operations cannot bypass the Operator Approval Gate.
+ */
+export function classifyDeviceCommandRisk(
+  toolName: string,
+  payload: Record<string, unknown> = {}
+): RiskLevel {
+  const tool = toolName.trim().toLowerCase();
+  const action = typeof payload.action === 'string' ? payload.action.trim().toLowerCase() : '';
+  const target =
+    typeof payload.target === 'string'
+      ? payload.target
+      : typeof payload.filename === 'string'
+        ? payload.filename
+        : typeof payload.text === 'string'
+          ? payload.text
+          : '';
+
+  if (HIGH_RISK_TARGET_RE.test(`${tool} ${action} ${target}`)) {
+    return 'high';
+  }
+
+  if (tool === 'control_pc_app_and_terminal') {
+    if (action === 'run_command') return 'medium';
+    if (action === 'close_app' || action === 'kill_process') return 'high';
+    return 'low';
+  }
+
+  if (tool === 'control_mouse_keyboard_screen') {
+    if (action === 'screenshot') return 'low';
+    return 'medium';
+  }
+
+  if (tool === 'manage_local_files_and_docs') {
+    if (action === 'delete' || action === 'remove') return 'high';
+    if (action === 'write' || action === 'move' || action === 'rename') return 'medium';
+    return 'low';
+  }
+
+  return classifyActionRisk(toolName, `${action} ${target}`);
+}
+
 export function requiresOperatorApproval(riskLevel: RiskLevel): boolean {
   return riskLevel === 'high' || riskLevel === 'medium';
 }

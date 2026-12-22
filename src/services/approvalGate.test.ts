@@ -4,6 +4,7 @@ import {
   buildAuditLogEntry,
   buildAuditLogsCsv,
   classifyActionRisk,
+  classifyDeviceCommandRisk,
   createApprovalRequest,
   isApprovalExpired,
   requiresOperatorApproval,
@@ -71,5 +72,40 @@ describe('approvalGate', () => {
       }),
     ]);
     assert.equal(csv.includes('"\'=CMD|'), true);
+  });
+
+  it('classifies hybrid device_commands by toolName and payload action to stop approval bypass', () => {
+    assert.equal(
+      classifyDeviceCommandRisk('control_pc_app_and_terminal', { action: 'open_app', target: 'notepad' }),
+      'low'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('control_pc_app_and_terminal', { action: 'run_command', target: 'git status' }),
+      'medium'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('control_pc_app_and_terminal', { action: 'run_command', target: 'rm -rf /tmp/x' }),
+      'high'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('control_mouse_keyboard_screen', { action: 'screenshot' }),
+      'low'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('control_mouse_keyboard_screen', { action: 'click', x: 100, y: 200 }),
+      'medium'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('manage_local_files_and_docs', { action: 'list', folder: 'downloads' }),
+      'low'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('manage_local_files_and_docs', { action: 'write', folder: 'documents', filename: 'a.txt' }),
+      'medium'
+    );
+    assert.equal(
+      classifyDeviceCommandRisk('manage_local_files_and_docs', { action: 'delete', folder: 'downloads', filename: 'a.txt' }),
+      'high'
+    );
   });
 });

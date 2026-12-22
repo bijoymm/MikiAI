@@ -26,6 +26,14 @@ describe('modelHealth', () => {
     });
     assert.equal(failProbe.status, 'offline');
     assert.equal(failProbe.latencyMs, 0);
+
+    let called = false;
+    const badScheme = await probeHttpEndpoint('bad', 'javascript:alert(1)', 500, async () => {
+      called = true;
+      return new Response('', { status: 200 });
+    });
+    assert.equal(badScheme.status, 'offline');
+    assert.equal(called, false);
   });
 
   it('applies probe results honestly to provider list without faking standby providers', async () => {

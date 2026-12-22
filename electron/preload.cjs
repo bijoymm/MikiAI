@@ -19,4 +19,18 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
   writeUserTextFile: (folder, filename, content) =>
     ipcRenderer.invoke('miki:write-file', folder, filename, content),
   findDuplicateFiles: (folder) => ipcRenderer.invoke('miki:find-duplicates', folder),
+  update: {
+    getState: () => ipcRenderer.invoke('miki:update-get-state'),
+    check: () => ipcRenderer.invoke('miki:update-check'),
+    download: () => ipcRenderer.invoke('miki:update-download'),
+    cancel: () => ipcRenderer.invoke('miki:update-cancel'),
+    installAndRestart: () => ipcRenderer.invoke('miki:update-install'),
+    setConfig: (patch) => ipcRenderer.invoke('miki:update-set-config', patch),
+    onEvent: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('miki:update-event', listener);
+      return () => ipcRenderer.removeListener('miki:update-event', listener);
+    },
+  },
 });

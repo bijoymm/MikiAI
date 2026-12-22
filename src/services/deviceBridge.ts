@@ -9,7 +9,7 @@
 
 import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
 import type { RiskLevel } from '../types/miki';
-import { classifyActionRisk } from './approvalGate';
+import { classifyDeviceCommandRisk } from './approvalGate';
 import { isMissingTableError } from './supabaseStore';
 
 export const HEARTBEAT_STALE_MS = 45_000;
@@ -108,8 +108,7 @@ export async function enqueueRemoteDeviceCommand(input: {
   if (!isSupabaseConfigured || !supabase || !input.userId) {
     return { ok: false, error: 'Supabase not configured.' };
   }
-  const targetStr = JSON.stringify(input.payload).slice(0, 200);
-  const riskLevel = classifyActionRisk(input.toolName, targetStr);
+  const riskLevel = classifyDeviceCommandRisk(input.toolName, input.payload);
   const { data, error } = await supabase
     .from('device_commands')
     .insert({

@@ -1,4 +1,4 @@
-import { Bell, FolderDown, LogOut, Menu, Search, ShieldCheck, X } from 'lucide-react';
+import { Bell, FolderDown, LogOut, Menu, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { IntelligenceLog, NavSection, OperatorProfile, SearchResultItem } from '../types/miki';
 import { formatShortTime, OPERATOR_AVATAR_URL } from '../utils/mikiLogic';
@@ -21,6 +21,9 @@ interface TopHeaderProps {
   downloadCount?: number;
   onOpenAuditTrail?: () => void;
   auditCount?: number;
+  onOpenUpdates?: () => void;
+  hasAvailableUpdate?: boolean;
+  mandatoryUpdate?: boolean;
 }
 
 export function TopHeader({
@@ -41,6 +44,9 @@ export function TopHeader({
   downloadCount = 0,
   onOpenAuditTrail,
   auditCount = 0,
+  onOpenUpdates,
+  hasAvailableUpdate = false,
+  mandatoryUpdate = false,
 }: TopHeaderProps) {
   const [now, setNow] = useState<Date>(() => new Date());
   const [searchOpen, setSearchOpen] = useState(false);
@@ -217,6 +223,38 @@ export function TopHeader({
             className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-sky-400/20 bg-[#0F1B2E]/85 text-slate-200 transition-colors hover:border-sky-400/50 hover:text-sky-200"
           >
             <ShieldCheck className="h-4 w-4" />
+          </button>
+        ) : null}
+
+        {/* Universal Update Center Button */}
+        {onOpenUpdates ? (
+          <button
+            type="button"
+            onClick={onOpenUpdates}
+            aria-label="Open Update Center"
+            title={
+              mandatoryUpdate
+                ? 'Mandatory Update Available'
+                : hasAvailableUpdate
+                  ? 'Update Available'
+                  : 'Software Updates'
+            }
+            className={`relative flex h-10 w-10 items-center justify-center rounded-xl border bg-[#0F1B2E]/85 transition-colors ${
+              mandatoryUpdate
+                ? 'border-amber-400/55 text-amber-200 hover:border-amber-300'
+                : hasAvailableUpdate
+                  ? 'border-emerald-400/45 text-emerald-200 hover:border-emerald-300'
+                  : 'border-sky-400/20 text-slate-200 hover:border-sky-400/50 hover:text-sky-200'
+            }`}
+          >
+            <RefreshCw className="h-4 w-4" />
+            {hasAvailableUpdate ? (
+              <span
+                className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full ${
+                  mandatoryUpdate ? 'bg-amber-400' : 'bg-emerald-400'
+                }`}
+              />
+            ) : null}
           </button>
         ) : null}
 

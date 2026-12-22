@@ -8,15 +8,41 @@
  *   - No shell string concatenation (execFile with explicit arg arrays)
  *   - Filesystem paths confined via path.resolve + trailing path.sep boundary check
  */
-const { app, BrowserWindow, desktopCapturer, ipcMain } = require('electron');
+const { app, BrowserWindow, desktopCapturer, ipcMain, shell } = require('electron');
 const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createDesktopUpdater } = require('./updater.cjs');
 
 const IS_DEV = !app.isPackaged;
 const DEV_URL = process.env.MIKI_DEV_URL || 'http://localhost:3000';
+let mainWindowRef = null;
+let desktopUpdater = null;
+
+function isTrustedSender(event) {
+  if (!event || !event.senderFrame) return false;
+  if (mainWindowRef && event.sender !== mainWindowRef.webContents) return false;
+  const senderUrl = event.senderFrame.url || '';
+  if (IS_DEV) {
+    try {
+      return new URL(senderUrl).origin === new URL(DEV_URL).origin;
+    } catch {
+      return false;
+    }
+  }
+  return senderUrl.startsWith('file://');
+}
+
+function isSafeExternalUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 const ALLOWED_APPS = Object.freeze({
   chrome: { cmd: 'cmd.exe', args: ['/c', 'start', '', 'chrome'] },
@@ -128,9 +154,18 @@ async function collectHardwareTelemetry() {
 }
 
 function registerIpcHandlers() {
-  ipcMain.handle('miki:get-telemetry', async () => collectHardwareTelemetry());
+  const guardedHandle = (channel, handler) => {
+    ipcMain.handle(channel, async (event, ...args) => {
+      if (!isTrustedSender(event)) {
+        return { ok: false, output: 'Blocked: untrusted IPC sender.' };
+      }
+      return handler(event, ...args);
+    });
+  };
 
-  ipcMain.handle('miki:open-app', async (_event, appKey) => {
+  guardedHandle('miki:get-telemetry', async () => collectHardwareTelemetry());
+
+  guardedHandle('miki:open-app', async (_event, appKey) => {
     if (process.platform !== 'win32') {
       return { ok: false, output: 'App launcher currently targets Windows (.exe) mode.' };
     }
@@ -142,7 +177,7 @@ function registerIpcHandlers() {
     return execFilePromise(spec.cmd, spec.args, 8000);
   });
 
-  ipcMain.handle('miki:run-allowed-command', async (_event, rawCommand) => {
+  guardedHandle('miki:run-allowed-command', async (_event, rawCommand) => {
     const cmd = String(rawCommand || '').trim();
     if (!cmd || cmd.length > 160 || SHELL_METACHAR_RE.test(cmd)) {
       return { ok: false, output: 'Blocked: unsafe or malformed command.' };
@@ -157,7 +192,7 @@ function registerIpcHandlers() {
     return execFilePromise(executable, args, 15000);
   });
 
-  ipcMain.handle('miki:capture-screen', async () => {
+  guardedHandle('miki:capture-screen', async () => {
     try {
       const sources = await desktopCapturer.getSources({
         types: ['screen'],
@@ -173,7 +208,7 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('miki:gui-action', async (_event, payload) => {
+  guardedHandle('miki:gui-action', async (_event, payload) => {
     if (process.platform !== 'win32') {
       return { ok: false, output: 'GUI mouse/keyboard control requires Windows (.exe) mode.' };
     }
@@ -209,7 +244,7 @@ function registerIpcHandlers() {
     return execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
   });
 
-  ipcMain.handle('miki:list-files', async (_event, folderKey, query) => {
+  guardedHandle('miki:list-files', async (_event, folderKey, query) => {
     const root = getAllowedFolderRoot(folderKey);
     if (!root || !fs.existsSync(root)) {
       return { ok: false, output: 'Requested user folder is unavailable.' };
@@ -230,7 +265,7 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('miki:read-file', async (_event, folderKey, filename) => {
+  guardedHandle('miki:read-file', async (_event, folderKey, filename) => {
     const target = resolveConfinedPath(folderKey, filename);
     if (!target || !fs.existsSync(target)) {
       return { ok: false, output: 'File not found or path outside allowed folder.' };
@@ -247,7 +282,7 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('miki:write-file', async (_event, folderKey, filename, content) => {
+  guardedHandle('miki:write-file', async (_event, folderKey, filename, content) => {
     const target = resolveConfinedPath(folderKey, filename);
     if (!target) {
       return { ok: false, output: 'Blocked: invalid filename or path outside allowed folder.' };
@@ -261,14 +296,17 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('miki:find-duplicates', async (_event, folderKey) => {
+  guardedHandle('miki:find-duplicates', async (_event, folderKey) => {
     const root = getAllowedFolderRoot(folderKey);
     if (!root || !fs.existsSync(root)) {
       return { ok: false, output: 'Requested user folder is unavailable.' };
     }
     try {
       const byHash = new Map();
-      const files = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isFile()).slice(0, 200);
+      const files = fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isFile() && !d.isSymbolicLink())
+        .slice(0, 200);
       for (const entry of files) {
         const full = path.join(root, entry.name);
         const st = fs.statSync(full);
@@ -290,6 +328,26 @@ function registerIpcHandlers() {
       return { ok: false, output: err instanceof Error ? err.message : 'Duplicate scan error.' };
     }
   });
+
+  // Safe Universal Auto-Update IPC Handlers (strictly verified sender)
+  guardedHandle('miki:update-get-state', async () =>
+    desktopUpdater ? desktopUpdater.getState() : null
+  );
+  guardedHandle('miki:update-check', async () =>
+    desktopUpdater ? desktopUpdater.checkForUpdates() : { ok: false, error: 'Updater unavailable.' }
+  );
+  guardedHandle('miki:update-download', async () =>
+    desktopUpdater ? desktopUpdater.downloadUpdate() : { ok: false, error: 'Updater unavailable.' }
+  );
+  guardedHandle('miki:update-cancel', async () =>
+    desktopUpdater ? desktopUpdater.cancelDownload() : { ok: false, error: 'Updater unavailable.' }
+  );
+  guardedHandle('miki:update-install', async () =>
+    desktopUpdater ? desktopUpdater.installAndRestart() : { ok: false, error: 'Updater unavailable.' }
+  );
+  guardedHandle('miki:update-set-config', async (_event, patch) =>
+    desktopUpdater ? desktopUpdater.setConfig(patch) : { ok: false, error: 'Updater unavailable.' }
+  );
 }
 
 function createMainWindow() {
@@ -308,6 +366,33 @@ function createMainWindow() {
     },
   });
 
+  mainWindowRef = win;
+  win.on('closed', () => {
+    if (mainWindowRef === win) mainWindowRef = null;
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = IS_DEV && (() => {
+      try {
+        return new URL(targetUrl).origin === new URL(DEV_URL).origin;
+      } catch {
+        return false;
+      }
+    })();
+    if (allowedDev) return;
+    event.preventDefault();
+    if (isSafeExternalUrl(targetUrl)) {
+      void shell.openExternal(targetUrl);
+    }
+  });
+
   if (IS_DEV) {
     win.loadURL(DEV_URL);
   } else {
@@ -316,8 +401,13 @@ function createMainWindow() {
 }
 
 app.whenReady().then(() => {
+  desktopUpdater = createDesktopUpdater({
+    app,
+    getMainWindow: () => mainWindowRef,
+  });
   registerIpcHandlers();
   createMainWindow();
+  desktopUpdater.startAutoChecks();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
   });

@@ -23,6 +23,7 @@ import {
   type TrendItem,
   type TrendPlatform,
 } from '../services/liveTrends';
+import { sanitizeExternalUrl } from '../services/security';
 import {
   downloadCodeSnippet,
   extractLatestCodeBlock,
@@ -348,10 +349,13 @@ export function LivePreviewPanel({
           </div>
         ) : item.items && item.items.length > 0 ? (
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
-            {item.items.map((trend) => (
+            {item.items.map((trend) => {
+              const safeHref = sanitizeExternalUrl(trend.url);
+              if (!safeHref) return null;
+              return (
               <a
                 key={trend.id}
-                href={trend.url}
+                href={safeHref}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="group block rounded-lg border border-sky-400/14 bg-[#0A1324]/80 p-2.5 hover:border-sky-400/40 transition-colors"
@@ -380,7 +384,8 @@ export function LivePreviewPanel({
                   {trend.title}
                 </h3>
               </a>
-            ))}
+              );
+            })}
           </div>
         ) : item.kind === 'browser' && item.url ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -391,15 +396,17 @@ export function LivePreviewPanel({
                   {item.url}
                 </span>
               </div>
-              <a
-                href={item.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/25 shrink-0"
-              >
-                Open
-                <ExternalLink className="h-2.5 w-2.5" />
-              </a>
+              {sanitizeExternalUrl(item.url) ? (
+                <a
+                  href={sanitizeExternalUrl(item.url)!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/25 shrink-0"
+                >
+                  Open
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ) : null}
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
               {item.content}
