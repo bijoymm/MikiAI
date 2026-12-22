@@ -12,6 +12,7 @@
  */
 
 import { generateMikiReply } from '../utils/mikiLogic';
+import { redactSecrets } from './security';
 
 export const OLLAMA_HEALTH_TIMEOUT_MS = 2500;
 export const CLOUD_FALLBACK_ENDPOINT = 'https://miki-cloud-fallback.mavxon.workers.dev';
@@ -124,7 +125,8 @@ export async function callCloudFallback(
 ): Promise<CloudFallbackResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const bodyPayload: Record<string, unknown> = { prompt: userCommand };
+  const safePrompt = redactSecrets(userCommand).redacted;
+  const bodyPayload: Record<string, unknown> = { prompt: safePrompt };
   if (options?.useSearch) {
     bodyPayload.useSearch = true;
   }

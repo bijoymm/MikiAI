@@ -1,7 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-const rawUrl = import.meta.env.VITE_SUPABASE_URL?.trim() ?? '';
-const rawAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ?? '';
+const viteEnv =
+  typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : undefined;
+const rawUrl = typeof viteEnv?.VITE_SUPABASE_URL === 'string' ? viteEnv.VITE_SUPABASE_URL.trim() : '';
+const rawAnonKey =
+  typeof viteEnv?.VITE_SUPABASE_ANON_KEY === 'string' ? viteEnv.VITE_SUPABASE_ANON_KEY.trim() : '';
 
 function hasValidSupabaseUrl(value: string): boolean {
   if (!value || value === 'MY_SUPABASE_URL') return false;

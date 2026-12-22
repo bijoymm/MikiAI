@@ -1,4 +1,4 @@
-import { Bot, Plug, Power, Sparkles } from 'lucide-react';
+import { Activity, Bot, Plug, Power, RefreshCw, Sparkles } from 'lucide-react';
 import {
   BRIDGE_CONNECTIONS,
   PC_DEVICE_LABELS,
@@ -8,7 +8,12 @@ import {
   type MikiVoiceGender,
   VOICE_NAME_BY_GENDER,
 } from '../../services/geminiLiveAudio';
-import type { AgentInfo, LlmProvider, VoiceState } from '../../types/miki';
+import {
+  MULTI_MODEL_SPECS,
+  type ProviderProbeResult,
+  summarizeModelUsage,
+} from '../../services/modelHealth';
+import type { AgentInfo, LlmProvider, ModelUsageEntry, VoiceState } from '../../types/miki';
 import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
 interface AiCoreViewProps {
@@ -24,6 +29,10 @@ interface AiCoreViewProps {
   voiceGender?: MikiVoiceGender;
   onSelectVoiceGender?: (gender: MikiVoiceGender) => void;
   isMutedByVoice?: boolean;
+  onProbeProviders?: () => void;
+  isProbingProviders?: boolean;
+  probeResults?: ProviderProbeResult[];
+  usageEntries?: ModelUsageEntry[];
 }
 
 const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking'];
@@ -41,8 +50,13 @@ export function AiCoreView({
   voiceGender = 'female',
   onSelectVoiceGender,
   isMutedByVoice = false,
+  onProbeProviders,
+  isProbingProviders = false,
+  probeResults = [],
+  usageEntries = [],
 }: AiCoreViewProps) {
   const primary = providers.find((p) => p.isPrimary) ?? providers[0];
+  const usageSummary = summarizeModelUsage(usageEntries);
 
   return (
     <div className="space-y-6">
@@ -212,6 +226,87 @@ export function AiCoreView({
                   {displayEndpoint}
                 </div>
                 <p className="mt-1.5 text-xs text-slate-400">{conn.purpose}</p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Multi-Model Health Probing & Real Usage Stats (Phase 4) */}
+      <section className="miki-panel rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-sky-300" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Multi-Model Router Health &amp; Real Usage
+              </h3>
+              <p className="text-xs text-slate-400">
+                Live HTTP reachability checks only — unconfigured proxy providers remain Standby/Not Connected.
+              </p>
+            </div>
+          </div>
+          {onProbeProviders ? (
+            <button
+              type="button"
+              disabled={isProbingProviders}
+              onClick={onProbeProviders}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/12 px-3.5 py-2 font-mono text-xs font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isProbingProviders ? 'animate-spin' : ''}`} />
+              {isProbingProviders ? 'Probing...' : 'Probe Endpoints'}
+            </button>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="rounded-xl border border-sky-400/16 bg-[#0A1324]/75 px-4 py-3">
+            <div className="font-mono text-[10px] uppercase text-slate-400">Logged Calls</div>
+            <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-100">
+              {usageSummary.totalCalls}
+            </div>
+          </div>
+          <div className="rounded-xl border border-sky-400/16 bg-[#0A1324]/75 px-4 py-3">
+            <div className="font-mono text-[10px] uppercase text-slate-400">Success Rate</div>
+            <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-emerald-300">
+              {usageSummary.totalCalls > 0 ? `${usageSummary.successRate}%` : '—'}
+            </div>
+          </div>
+          <div className="rounded-xl border border-sky-400/16 bg-[#0A1324]/75 px-4 py-3">
+            <div className="font-mono text-[10px] uppercase text-slate-400">Avg Latency</div>
+            <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-sky-300">
+              {usageSummary.avgLatencyMs > 0 ? `${usageSummary.avgLatencyMs}ms` : '—'}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {MULTI_MODEL_SPECS.map((spec) => {
+            const matchedProbe = probeResults.find((r) =>
+              r.providerId.toLowerCase().includes(spec.id.split('-')[0])
+            );
+            const badge = matchedProbe
+              ? `${matchedProbe.status}${matchedProbe.latencyMs > 0 ? ` · ${matchedProbe.latencyMs}ms` : ''}`
+              : spec.id === 'groq-llama' || spec.id === 'openrouter'
+                ? 'Proxy Not Configured'
+                : 'Not Probed';
+            return (
+              <div
+                key={spec.id}
+                className="rounded-xl border border-sky-400/14 bg-[#060D1A]/75 p-3.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-100">{spec.name}</span>
+                  <span className="font-mono text-[10px] text-amber-300 capitalize">{badge}</span>
+                </div>
+                <div className="mt-1 font-mono text-[10.5px] text-slate-400 break-all">
+                  {spec.roleLabel} · {spec.configuredHint}
+                </div>
+                {matchedProbe ? (
+                  <div className="mt-1 font-mono text-[10px] text-sky-300/80">
+                    {matchedProbe.detail} ({matchedProbe.probedAt})
+                  </div>
+                ) : null}
               </div>
             );
           })}

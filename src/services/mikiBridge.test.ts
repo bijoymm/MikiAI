@@ -26,14 +26,11 @@ const BASE_TELEMETRY: SystemTelemetry = {
   networkMbps: 120,
 };
 
-test('uses Cloudflare tunnel URL as default for Home PC and empty default for Office PC', () => {
-  assert.equal(
-    DEFAULT_MIKI_BRIDGE_URL,
-    'wss://gmt-instances-labs-lift.trycloudflare.com'
-  );
+test('uses empty safe defaults when no bridge URLs are configured', () => {
+  assert.equal(DEFAULT_MIKI_BRIDGE_URL, '');
   assert.equal(RECONNECT_INTERVAL_MS, 5000);
   const defaults = getDefaultBridgeUrls({});
-  assert.equal(defaults.home, DEFAULT_MIKI_BRIDGE_URL);
+  assert.equal(defaults.home, '');
   assert.equal(defaults.office, '');
 
   const fromEnv = getDefaultBridgeUrls({

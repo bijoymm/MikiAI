@@ -5,16 +5,28 @@ import { ActiveAgentsGrid } from './components/ActiveAgentsGrid';
 import { AiCoreOverview } from './components/AiCoreOverview';
 import { AiCoreVisualizer } from './components/AiCoreVisualizer';
 import { FloatingVoiceBar } from './components/FloatingVoiceBar';
+import { FileDownloadsCard } from './components/FileDownloadsCard';
 import { LiveIntelligenceFeed } from './components/LiveIntelligenceFeed';
 import { LivePreviewPanel, type PreviewItem } from './components/LivePreviewPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { MemoryInsights } from './components/MemoryInsights';
 import { MissionTimeline } from './components/MissionTimeline';
 import { MobileBottomNav, MobileCommandCenter } from './components/MobileCommandCenter';
+import { OperatorProfileModal } from './components/OperatorProfileModal';
 import { Sidebar } from './components/Sidebar';
 import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
+import { ApprovalGateModal } from './components/ApprovalGateModal';
+import { AuditTrailModal } from './components/AuditTrailModal';
 import { VoiceLockModal } from './components/VoiceLockModal';
+import {
+  fetchDeviceHeartbeats,
+  isDeviceHeartbeatFresh,
+  publishDeviceHeartbeat,
+  subscribeDeviceRealtime,
+  updateDeviceCommandStatus,
+} from './services/deviceBridge';
+import { detectMikiPlatform, getPlatformLabel } from './utils/platform';
 import { AgentsView, AiCoreView } from './components/views/CoreAndAgentsViews';
 import {
   KnowledgeBaseView,
@@ -44,6 +56,68 @@ import {
 } from './data/seedData';
 import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
 import { callCloudFallback, routeGeneralCommand } from './services/aiRouter';
+import {
+  buildTrendsCsv,
+  buildTrendsMarkdown,
+  createTextArtifact,
+  loadLocalGeneratedFiles,
+  saveLocalGeneratedFiles,
+  triggerArtifactDownload,
+} from './services/fileArtifacts';
+import {
+  buildAuditLogEntry,
+  buildAuditLogsCsv,
+  createApprovalRequest,
+  loadLocalAuditLogs,
+  MAX_LOCAL_AUDIT_LOGS,
+  resolveApprovalStatus,
+  saveLocalAuditLogs,
+} from './services/approvalGate';
+import {
+  buildAndroidCompanionApiSpec,
+  buildWakeWordConfigTemplate,
+} from './services/companionSpec';
+import {
+  applyProbeResultsToProviders,
+  loadLocalModelUsage,
+  MAX_USAGE_ENTRIES,
+  probeAllConfiguredProviders,
+  type ProviderProbeResult,
+  recordModelUsageEntry,
+  saveLocalModelUsage,
+} from './services/modelHealth';
+import {
+  advanceJobNextRun,
+  buildApSchedulerPythonScript,
+  getDueScheduledJobs,
+  loadLocalScheduledJobs,
+  saveLocalScheduledJobs,
+} from './services/scheduler';
+import {
+  deleteGeneratedFileDb,
+  deleteKnowledgeDocDb,
+  deleteMemoryDb,
+  deleteTaskDb,
+  hydrateUserWorkspaceFromSupabase,
+  insertAuditLogDb,
+  insertCalendarEventDb,
+  insertConversationMessageDb,
+  insertGeneratedFileDb,
+  insertKnowledgeDocDb,
+  insertMemoryDb,
+  insertTaskDb,
+  loadAuditLogsDb,
+  loadCalendarEventsDb,
+  loadConversationsDb,
+  loadLocalKnowledgeDocs,
+  loadLocalOperatorProfile,
+  saveLocalKnowledgeDocs,
+  saveLocalOperatorProfile,
+  type SyncState,
+  updateTaskCompletedDb,
+  upsertOperatorProfileDb,
+} from './services/supabaseStore';
+import { runWorkflowPipeline } from './services/workflowRunner';
 import {
   AGENT_DISPLAY_NAMES,
   detectDirectAppControlIntent,
@@ -98,18 +172,25 @@ import {
 } from './services/pcRegistry';
 import type {
   AgentInfo,
+  ApprovalRequest,
+  AuditLogEntry,
   CalendarEvent,
   ConversationMessage,
+  GeneratedFile,
   IntelligenceLog,
   KnowledgeDoc,
   LlmProvider,
   MemoryEntry,
   MikiQuickCommand,
   MissionItem,
+  ModelUsageEntry,
   NavSection,
+  OperatorProfile,
+  ScheduledJob,
   SystemTelemetry,
   TaskItem,
   ToolSkill,
+  WorkflowStepResult,
   VoiceState,
   WorkflowPipeline,
 } from './types/miki';
@@ -173,9 +254,37 @@ export default function App() {
     }
     return INITIAL_MEMORIES;
   });
-  const [memoryBaseOffset, setMemoryBaseOffset] = useState(1423);
   const [messages, setMessages] = useState<ConversationMessage[]>(INITIAL_CONVERSATIONS);
-  const [docs, setDocs] = useState<KnowledgeDoc[]>(INITIAL_DOCS);
+  const [docs, setDocs] = useState<KnowledgeDoc[]>(() => loadLocalKnowledgeDocs() ?? INITIAL_DOCS);
+  const [generatedFiles, setGeneratedFiles] = useState<GeneratedFile[]>(() =>
+    loadLocalGeneratedFiles()
+  );
+  const [operatorProfile, setOperatorProfile] = useState<OperatorProfile>(() =>
+    loadLocalOperatorProfile('/src/assets/images/operator_avatar_1797756335976.jpg')
+  );
+  const [syncState, setSyncState] = useState<SyncState>('local-only');
+  const [downloadsModalOpen, setDownloadsModalOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => loadLocalAuditLogs());
+  const [autoApproveSafe, setAutoApproveSafe] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
+  const approvalResolverRef = useRef<((approved: boolean) => void) | null>(null);
+  const runtimePlatform = useMemo(() => detectMikiPlatform(), []);
+  const autoApproveSafeRef = useRef(autoApproveSafe);
+  useEffect(() => {
+    autoApproveSafeRef.current = autoApproveSafe;
+  }, [autoApproveSafe]);
+  const [modelUsage, setModelUsage] = useState<ModelUsageEntry[]>(() => loadLocalModelUsage());
+  const [probeResults, setProbeResults] = useState<ProviderProbeResult[]>([]);
+  const [isProbingProviders, setIsProbingProviders] = useState(false);
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledJob[]>(() => loadLocalScheduledJobs());
+  const [workflowStepLogs, setWorkflowStepLogs] = useState<Record<string, WorkflowStepResult[]>>({});
+  const [devToolOutput, setDevToolOutput] = useState<string | null>(null);
+  const docsRef = useRef<KnowledgeDoc[]>(docs);
+  const syncStateRef = useRef<SyncState>(syncState);
+  const userIdRef = useRef<string | null>(null);
+  const operatorProfileRef = useRef<OperatorProfile>(operatorProfile);
   const [tools, setTools] = useState<ToolSkill[]>(INITIAL_TOOLS);
   const [workflows, setWorkflows] = useState<WorkflowPipeline[]>(INITIAL_WORKFLOWS);
   const [lastCommandId, setLastCommandId] = useState<string | null>(null);
@@ -251,6 +360,23 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [memories]);
+  useEffect(() => {
+    docsRef.current = docs;
+    saveLocalKnowledgeDocs(docs);
+  }, [docs]);
+  useEffect(() => {
+    saveLocalGeneratedFiles(generatedFiles);
+  }, [generatedFiles]);
+  useEffect(() => {
+    operatorProfileRef.current = operatorProfile;
+    saveLocalOperatorProfile(operatorProfile);
+  }, [operatorProfile]);
+  useEffect(() => {
+    syncStateRef.current = syncState;
+  }, [syncState]);
+  useEffect(() => {
+    userIdRef.current = session?.user?.id ?? null;
+  }, [session?.user?.id]);
 
   const bridgeUrls = useMemo<PcBridgeUrls>(
     () => mergePcBridgeUrls(DEFAULT_BRIDGE_URLS, remotePcUrls, bridgeUrlOverrides),
@@ -306,6 +432,467 @@ export default function App() {
     },
     []
   );
+
+  // Hydrate operator profile, memories, knowledge vault, tasks, and files from Supabase
+  useEffect(() => {
+    const uid = session?.user?.id;
+    if (!uid || !isSupabaseConfigured) {
+      setSyncState('local-only');
+      return;
+    }
+    let cancelled = false;
+    setSyncState('checking');
+    void hydrateUserWorkspaceFromSupabase(uid).then((res) => {
+      if (cancelled) return;
+      setSyncState(res.syncState);
+      if (res.syncState === 'synced') {
+        if (res.profile) {
+          setOperatorProfile((prev) => ({
+            displayName: res.profile?.displayName || prev.displayName,
+            avatarUrl: res.profile?.avatarUrl || prev.avatarUrl,
+          }));
+        }
+        if (res.memories && res.memories.length > 0) setMemories(res.memories);
+        if (res.knowledgeDocs && res.knowledgeDocs.length > 0) setDocs(res.knowledgeDocs);
+        if (res.tasks && res.tasks.length > 0) setTasks(res.tasks);
+        if (res.generatedFiles && res.generatedFiles.length > 0) {
+          setGeneratedFiles(res.generatedFiles);
+        }
+        void Promise.all([
+          loadConversationsDb(uid),
+          loadCalendarEventsDb(uid),
+          loadAuditLogsDb(uid),
+        ]).then(([convos, calEvents, dbAudits]) => {
+          if (cancelled) return;
+          if (convos && convos.length > 0) setMessages(convos);
+          if (calEvents && calEvents.length > 0) setCalendarEvents(calEvents);
+          if (dbAudits && dbAudits.length > 0) setAuditLogs(dbAudits);
+        });
+        pushLog('OK', 'Supabase', 'Cloud workspace synced (Vault, Memories, Tasks & Files).');
+      } else if (res.syncState === 'migration-needed') {
+        pushLog(
+          'WARN',
+          'Supabase',
+          'Tables not found yet — run supabase/migrations/001_miki_core.sql in Supabase SQL Editor.'
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.user?.id, pushLog]);
+
+  useEffect(() => {
+    saveLocalAuditLogs(auditLogs);
+  }, [auditLogs]);
+
+  useEffect(() => {
+    saveLocalModelUsage(modelUsage);
+  }, [modelUsage]);
+
+  useEffect(() => {
+    saveLocalScheduledJobs(scheduledJobs);
+  }, [scheduledJobs]);
+
+  const appendAuditLog = useCallback(
+    (entry: AuditLogEntry) => {
+      setAuditLogs((prev) => [entry, ...prev].slice(0, MAX_LOCAL_AUDIT_LOGS));
+      const uid = userIdRef.current;
+      if (uid && syncStateRef.current === 'synced') {
+        void insertAuditLogDb(uid, entry).then((saved) => {
+          if (saved) {
+            setAuditLogs((prev) => prev.map((a) => (a.id === entry.id ? saved : a)));
+          }
+        });
+      }
+    },
+    []
+  );
+
+  const requestOperatorApproval = useCallback(
+    (input: { actor: string; actionType: string; target: string; summary: string }) =>
+      new Promise<boolean>((resolve) => {
+        if (approvalResolverRef.current) {
+          approvalResolverRef.current(false);
+          approvalResolverRef.current = null;
+        }
+        const req = createApprovalRequest(input);
+        approvalResolverRef.current = resolve;
+        setPendingApproval(req);
+      }),
+    []
+  );
+
+  const finalizeApprovalDecision = useCallback(
+    (id: string, decision: 'approved' | 'denied' | 'expired') => {
+      setPendingApproval((current) => {
+        if (!current || current.id !== id) return current;
+        const resolved =
+          decision === 'expired' ? 'expired' : resolveApprovalStatus(current, decision);
+        appendAuditLog(
+          buildAuditLogEntry({
+            actor: current.actor,
+            actionType: current.actionType,
+            riskLevel: current.riskLevel,
+            approvalStatus: resolved,
+            target: current.target,
+            outcome: resolved === 'approved' ? 'ok' : 'warn',
+          })
+        );
+        const fn = approvalResolverRef.current;
+        approvalResolverRef.current = null;
+        fn?.(resolved === 'approved');
+        return null;
+      });
+    },
+    [appendAuditLog]
+  );
+
+  const saveCustomArtifact = useCallback(
+    (input: {
+      title: string;
+      contentText: string;
+      fileExt: string;
+      sourceAgent: string;
+      summary: string;
+    }) => {
+      const artifact = createTextArtifact(input);
+      setGeneratedFiles((prev) => [artifact, ...prev].slice(0, 30));
+      triggerArtifactDownload(artifact);
+      pushLog('OK', 'File Center', `Saved & downloaded: ${artifact.filename}`);
+      const uid = userIdRef.current;
+      if (uid && syncStateRef.current === 'synced') {
+        void insertGeneratedFileDb(uid, artifact).then((saved) => {
+          if (saved) {
+            setGeneratedFiles((prev) => prev.map((f) => (f.id === artifact.id ? saved : f)));
+          }
+        });
+      }
+      return artifact;
+    },
+    [pushLog]
+  );
+
+  const handleProbeProviders = useCallback(async () => {
+    setIsProbingProviders(true);
+    try {
+      const results = await probeAllConfiguredProviders(providers);
+      setProbeResults(results);
+      setProviders((prev) => applyProbeResultsToProviders(prev, results));
+      appendAuditLog(
+        buildAuditLogEntry({
+          actor: 'ai-router',
+          actionType: 'probe_providers',
+          riskLevel: 'low',
+          approvalStatus: 'auto',
+          target: `${results.length} endpoints checked`,
+          outcome: results.some((r) => r.status === 'connected') ? 'ok' : 'warn',
+        })
+      );
+      pushLog(
+        'INFO',
+        'AI Router',
+        `Probed ${results.length} endpoints (${results.filter((r) => r.status === 'connected').length} reachable).`
+      );
+    } finally {
+      setIsProbingProviders(false);
+    }
+  }, [providers, appendAuditLog, pushLog]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const due = getDueScheduledJobs(scheduledJobs, Date.now());
+      if (due.length === 0) return;
+      setScheduledJobs((prev) =>
+        prev.map((j) =>
+          due.some((d) => d.id === j.id) ? advanceJobNextRun(j, Date.now()) : j
+        )
+      );
+      for (const job of due) {
+        if (job.action === 'bridge-health') {
+          pushLog(
+            localPcOnlineRef.current ? 'OK' : 'WARN',
+            'Scheduler',
+            `PC Bridge check: ${localPcOnlineRef.current ? 'Online' : 'Offline'}.`
+          );
+        } else if (job.action === 'vault-audit') {
+          pushLog(
+            'INFO',
+            'Scheduler',
+            `Vault snapshot: ${docsRef.current.length} entries indexed locally/cloud.`
+          );
+        } else {
+          pushLog('INFO', 'Scheduler', `Triggered scheduled job: ${job.name}.`);
+        }
+        appendAuditLog(
+          buildAuditLogEntry({
+            actor: 'scheduler',
+            actionType: `schedule:${job.action}`,
+            riskLevel: 'low',
+            approvalStatus: 'auto',
+            target: job.name,
+            outcome: 'info',
+          })
+        );
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [scheduledJobs, pushLog, appendAuditLog]);
+
+  // Hybrid Desktop (.exe) live Node OS telemetry + Supabase Realtime device_commands bridge
+  useEffect(() => {
+    if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) return;
+    let disposed = false;
+
+    const pollDesktop = async () => {
+      try {
+        const snap = await window.mikiDesktop!.getTelemetry();
+        if (disposed) return;
+        setLocalPcOnline(true);
+        setTelemetry((prev) => ({
+          ...prev,
+          cpuPercent: snap.cpuPercent,
+          ramPercent: snap.ramPercent,
+          ramUsedGb: snap.ramUsedGb,
+          ramTotalGb: snap.ramTotalGb,
+          diskPercent: snap.diskPercent || prev.diskPercent,
+          diskUsedGb: snap.diskUsedGb || prev.diskUsedGb,
+          diskTotalGb: snap.diskTotalGb || prev.diskTotalGb,
+        }));
+        const uid = userIdRef.current;
+        if (uid && isSupabaseConfigured) {
+          void publishDeviceHeartbeat({
+            userId: uid,
+            deviceId: activePc,
+            platform: runtimePlatform,
+            hostname: snap.hostname,
+            telemetry: {
+              cpuPercent: snap.cpuPercent,
+              ramPercent: snap.ramPercent,
+              diskPercent: snap.diskPercent,
+              uptimeSeconds: snap.uptimeSeconds,
+            },
+          });
+        }
+      } catch {
+        // Ignore transient Electron IPC read error
+      }
+    };
+
+    void pollDesktop();
+    const timer = window.setInterval(() => {
+      void pollDesktop();
+    }, 15_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [runtimePlatform, activePc]);
+
+  useEffect(() => {
+    const uid = session?.user?.id;
+    if (!uid || !isSupabaseConfigured) return;
+
+    void fetchDeviceHeartbeats(uid).then((res) => {
+      if (!res.ok) return;
+      const fresh = res.heartbeats.find(
+        (hb) => (hb.deviceId === 'office' || hb.deviceId === 'home') && isDeviceHeartbeatFresh(hb.lastSeenAt)
+      );
+      if (fresh && runtimePlatform !== 'desktop-electron') {
+        setLocalPcOnline(true);
+        if (fresh.deviceId === 'office' || fresh.deviceId === 'home') {
+          setActivePc(fresh.deviceId);
+        }
+        pushLog('OK', 'Realtime Bridge', `${PC_DEVICE_LABELS[fresh.deviceId as PcDeviceId]} Online (Live via Supabase).`);
+      }
+    });
+
+    const unsubscribe = subscribeDeviceRealtime(uid, {
+      onHeartbeat: (hb) => {
+        if (runtimePlatform === 'desktop-electron') return;
+        if ((hb.deviceId === 'office' || hb.deviceId === 'home') && isDeviceHeartbeatFresh(hb.lastSeenAt)) {
+          setLocalPcOnline(true);
+          if (hb.telemetry && typeof hb.telemetry.cpuPercent === 'number') {
+            setTelemetry((prev) => ({
+              ...prev,
+              cpuPercent: Number(hb.telemetry?.cpuPercent ?? prev.cpuPercent),
+              ramPercent: Number(hb.telemetry?.ramPercent ?? prev.ramPercent),
+              diskPercent: Number(hb.telemetry?.diskPercent ?? prev.diskPercent),
+            }));
+          }
+        }
+      },
+      onCommand: (cmd, eventType) => {
+        if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) {
+          if (eventType === 'UPDATE' && cmd.resultOutput) {
+            pushLog(
+              cmd.status === 'completed' ? 'OK' : cmd.status === 'failed' || cmd.status === 'denied' ? 'WARN' : 'INFO',
+              'Remote PC',
+              `${cmd.toolName}: ${cmd.resultOutput.slice(0, 120)}`
+            );
+          }
+          return;
+        }
+        if (eventType !== 'INSERT' || cmd.status !== 'queued' || cmd.targetDevice !== activePc) return;
+
+        void (async () => {
+          const isLowRiskAuto = cmd.riskLevel === 'low' && autoApproveSafeRef.current;
+          if (!isLowRiskAuto && cmd.riskLevel !== 'low') {
+            const approved = await requestOperatorApproval({
+              actor: `remote:${cmd.sourcePlatform}`,
+              actionType: cmd.toolName,
+              target: JSON.stringify(cmd.payload).slice(0, 180),
+              summary: `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName}.`,
+            });
+            if (!approved) {
+              await updateDeviceCommandStatus(uid, cmd.id, 'denied', 'Declined by desktop Operator.');
+              return;
+            }
+          }
+
+          await updateDeviceCommandStatus(uid, cmd.id, 'running');
+          try {
+            let res: { ok: boolean; output: string } = { ok: false, output: 'Unsupported desktop tool.' };
+            if (cmd.toolName === 'control_pc_app_and_terminal') {
+              const action = String(cmd.payload.action || '');
+              const target = String(cmd.payload.target || '');
+              res =
+                action === 'run_command'
+                  ? await window.mikiDesktop!.runAllowedCommand(target)
+                  : await window.mikiDesktop!.openAllowedApp(target);
+            } else if (cmd.toolName === 'manage_local_files_and_docs') {
+              const action = String(cmd.payload.action || 'list');
+              const folder = (cmd.payload.folder as 'downloads' | 'documents' | 'desktop') || 'downloads';
+              const filename = String(cmd.payload.filename || '');
+              if (action === 'duplicates') {
+                res = await window.mikiDesktop!.findDuplicateFiles(folder);
+              } else if (action === 'read') {
+                res = await window.mikiDesktop!.readUserTextFile(folder, filename);
+              } else if (action === 'write') {
+                res = await window.mikiDesktop!.writeUserTextFile(folder, filename, String(cmd.payload.content || ''));
+              } else {
+                res = await window.mikiDesktop!.listUserFiles(folder, filename);
+              }
+            }
+            await updateDeviceCommandStatus(uid, cmd.id, res.ok ? 'completed' : 'failed', res.output);
+            appendAuditLog(
+              buildAuditLogEntry({
+                actor: `remote:${cmd.sourcePlatform}`,
+                actionType: cmd.toolName,
+                riskLevel: cmd.riskLevel,
+                approvalStatus: isLowRiskAuto ? 'auto' : 'approved',
+                target: JSON.stringify(cmd.payload).slice(0, 140),
+                outcome: res.ok ? 'ok' : 'error',
+              })
+            );
+          } catch (err) {
+            await updateDeviceCommandStatus(
+              uid,
+              cmd.id,
+              'failed',
+              err instanceof Error ? err.message : 'Desktop execution error.'
+            );
+          }
+        })();
+      },
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [session?.user?.id, runtimePlatform, activePc, pushLog, requestOperatorApproval, appendAuditLog]);
+
+  const handleSaveOperatorProfile = useCallback(
+    (next: OperatorProfile) => {
+      setOperatorProfile(next);
+      const uid = userIdRef.current;
+      if (uid && syncStateRef.current === 'synced') {
+        void upsertOperatorProfileDb(uid, next);
+      }
+      pushLog('OK', 'Profile', `Operator profile updated (${next.displayName}).`);
+    },
+    [pushLog]
+  );
+
+  const handleSavePreviewToFiles = useCallback(
+    (item: PreviewItem, format: 'csv' | 'md' | 'txt' | 'html' | 'json') => {
+      let contentText = item.content;
+      let ext = format;
+      if (item.items && item.items.length > 0) {
+        if (format === 'json') {
+          contentText = JSON.stringify(item.items, null, 2);
+          ext = 'json';
+        } else if (format === 'md') {
+          contentText = buildTrendsMarkdown(item.title, item.items);
+          ext = 'md';
+        } else {
+          contentText = buildTrendsCsv(item.items);
+          ext = 'csv';
+        }
+      }
+      const artifact = createTextArtifact({
+        title: item.title,
+        contentText,
+        fileExt: ext,
+        sourceAgent: item.agent ?? 'research',
+        summary: item.items?.length
+          ? `${item.items.length} live headlines exported (${ext.toUpperCase()})`
+          : `Saved output from ${item.agent ?? 'MIKI'} (${ext.toUpperCase()})`,
+      });
+      setGeneratedFiles((prev) => [artifact, ...prev].slice(0, 30));
+      triggerArtifactDownload(artifact);
+      pushLog('OK', 'File Center', `Ready & downloaded: ${artifact.filename}`);
+      const uid = userIdRef.current;
+      if (uid && syncStateRef.current === 'synced') {
+        void insertGeneratedFileDb(uid, artifact).then((saved) => {
+          if (saved) {
+            setGeneratedFiles((prev) =>
+              prev.map((f) => (f.id === artifact.id ? saved : f))
+            );
+          }
+        });
+      }
+    },
+    [pushLog]
+  );
+
+  const handleDeleteGeneratedFile = useCallback((id: string) => {
+    setGeneratedFiles((prev) => prev.filter((f) => f.id !== id));
+    const uid = userIdRef.current;
+    if (uid && syncStateRef.current === 'synced') {
+      void deleteGeneratedFileDb(uid, id);
+    }
+  }, []);
+
+  const handleAddKnowledgeDoc = useCallback(
+    (doc: Omit<KnowledgeDoc, 'id' | 'lastIndexed' | 'status'>) => {
+      const localDoc: KnowledgeDoc = {
+        ...doc,
+        id: `doc-${Date.now()}`,
+        lastIndexed: 'Just now',
+        status: 'indexed',
+      };
+      setDocs((prev) => [localDoc, ...prev]);
+      pushLog('OK', 'Knowledge Vault', `Saved "${doc.title}" to vault.`);
+      const uid = userIdRef.current;
+      if (uid && syncStateRef.current === 'synced') {
+        void insertKnowledgeDocDb(uid, doc).then((saved) => {
+          if (saved) {
+            setDocs((prev) => prev.map((d) => (d.id === localDoc.id ? saved : d)));
+          }
+        });
+      }
+    },
+    [pushLog]
+  );
+
+  const handleDeleteKnowledgeDoc = useCallback((id: string) => {
+    setDocs((prev) => prev.filter((d) => d.id !== id));
+    const uid = userIdRef.current;
+    if (uid && syncStateRef.current === 'synced') {
+      void deleteKnowledgeDocDb(uid, id);
+    }
+  }, []);
 
   const upsertPreviewItem = useCallback((item: PreviewItem) => {
     setLatestPreviewItem(item);
@@ -391,9 +978,6 @@ export default function App() {
         list.map((p) => {
           if (p.id === 'ollama-14b') {
             return { ...p, status: isAnyOnline ? 'connected' : 'offline' };
-          }
-          if (p.id === 'gemma-4-26b') {
-            return { ...p, status: 'connected' };
           }
           return p;
         })
@@ -537,7 +1121,7 @@ export default function App() {
 
   const activeAgentsCount = useMemo(() => countActiveAgents(agents), [agents]);
   const openTaskCount = useMemo(() => tasks.filter((t) => !t.completed).length, [tasks]);
-  const totalMemories = memoryBaseOffset + memories.length;
+  const totalMemories = memories.length;
   const connectedLlmsCount = useMemo(
     () => providers.filter((p) => p.status === 'connected').length,
     [providers]
@@ -582,15 +1166,24 @@ export default function App() {
             .slice(0, 15)
             .map((m) => `- ${m.title}: ${m.content}`)
             .join('\n');
+          const vaultNotes = docsRef.current
+            .filter((d) => Boolean(d.content?.trim()))
+            .slice(0, 10)
+            .map(
+              (d) =>
+                `- ${d.title}${d.projectName ? ` [${d.projectName}]` : ''}: ${(d.content ?? '').slice(0, 220)}`
+            )
+            .join('\n');
           return [
             `[SYSTEM CONTEXT - DO NOT REPLY TO THIS NOTE]`,
-            `Today's date is ${todayIso}. Address the user warmly as "বস" (Boss) in Bengali.`,
+            `Today's date is ${todayIso}. Operator name: ${operatorProfileRef.current.displayName}. Address the user warmly as "বস" (Boss) in Bengali.`,
             `Always call run_agent when the user asks to:`,
-            `- Save or recall any personal fact/memory (agent="memory", action="save" or "recall").`,
+            `- Save or recall any personal fact/memory or agency/project vault info (agent="memory", action="save" or "recall").`,
             `- Look up any person, news, newspaper, or current fact (agent="research" or "browser"). Never guess old facts from pre-2026 memory.`,
             `- Open/close browser or control PC apps/volume/lock (agent="browser" or "system").`,
             `- Clear Agent Live Preview or switch Male/Female voice (agent="app").`,
             savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
+            vaultNotes ? `Agency & Project Knowledge Vault:\n${vaultNotes}` : '',
           ]
             .filter(Boolean)
             .join('\n');
@@ -873,6 +1466,7 @@ export default function App() {
               return match;
             },
             getMemories: () => memoriesRef.current,
+            getKnowledgeDocs: () => docsRef.current,
             addMemory: (content) => {
               const created: MemoryEntry = {
                 id: `mem-voice-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -885,6 +1479,18 @@ export default function App() {
               const next = [created, ...memoriesRef.current];
               memoriesRef.current = next;
               setMemories(next);
+              const uid = userIdRef.current;
+              if (uid && syncStateRef.current === 'synced') {
+                void insertMemoryDb(uid, {
+                  title: created.title,
+                  content: created.content,
+                  category: created.category,
+                }).then((saved) => {
+                  if (saved) {
+                    setMemories((prev) => prev.map((m) => (m.id === created.id ? saved : m)));
+                  }
+                });
+              }
               return created;
             },
             callCloudFallback: (prompt, options) =>
@@ -1278,21 +1884,18 @@ export default function App() {
         return {
           ...a,
           status: nextStatus,
-          latencyMs: nextStatus === 'active' ? Math.max(a.latencyMs, 78) : 0,
+          latencyMs: nextStatus === 'active' ? a.latencyMs : 0,
         };
       })
     );
   };
 
   const handleDispatchAgent = (agent: AgentInfo) => {
-    setAgents((prev) =>
-      prev.map((a) =>
-        a.id === agent.id
-          ? { ...a, status: 'active', tasksCompleted: a.tasksCompleted + 1 }
-          : a
-      )
+    pushLog(
+      'INFO',
+      agent.name,
+      `Manual run requested for "${agent.currentTask}". Send a command via chat or voice to execute.`
     );
-    pushLog('OK', agent.name, `Completed manual check: ${agent.currentTask}.`);
   };
 
   const handleToggleMission = (id: string) => {
@@ -1370,14 +1973,41 @@ export default function App() {
     }
     setLastCommandId(cmd.id);
     if (cmd.id === 'security-audit') {
-      pushLog('OK', 'Security Audit', 'Live scan finished: 4/4 domains healthy, 0 critical issues.');
+      pushLog(
+        'WARN',
+        'Security Audit',
+        'Not connected: real domain/CSP scanning is scheduled for Phase 3 (no simulated scan executed).'
+      );
     } else if (cmd.id === 'sync-drive') {
-      pushLog('INFO', 'Drive Sync', 'Synced latest content drafts into Knowledge Base vector store.');
-      setMemoryBaseOffset((n) => n + 2);
+      pushLog(
+        'WARN',
+        'Drive Sync',
+        'Not connected: Google Drive OAuth integration is scheduled for Phase 6 (no simulated sync executed).'
+      );
     } else if (cmd.id === 'open-folder') {
-      pushLog('INFO', 'Local Bridge', 'Queued workspace launch request on ws://localhost:8765/control.');
+      const handle = bridgeHandleRef.current;
+      if (!handle) {
+        pushLog('WARN', 'Local Bridge', 'PC WebSocket bridge handle is not ready.');
+      } else {
+        pushLog('INFO', 'Local Bridge', 'Sending File Explorer launch command to connected PC...');
+        void handle
+          .sendAgentCommand({ agent: 'system', action: 'open_app', prompt: 'explorer' }, 10000)
+          .then((res) => {
+            pushLog(res.ok ? 'OK' : 'WARN', 'Local Bridge', res.output || 'Command completed.');
+          })
+          .catch((err) => {
+            pushLog(
+              'WARN',
+              'Local Bridge',
+              err instanceof Error ? err.message : 'Failed to reach PC bridge.'
+            );
+          });
+      }
     } else {
-      const summaryText = `Daily summary: ${activeAgentsCount} agents running, ${openTaskCount} open tasks, and system health at ${systemHealth} percent.`;
+      const pcLabel = localPcOnline
+        ? `${PC_DEVICE_LABELS[activePc]} online (health ${systemHealth}%)`
+        : 'PC offline (Cloud Mode)';
+      const summaryText = `Live summary: ${pcLabel}, ${activeAgentsCount} agents active, ${openTaskCount} open tasks, ${memories.length} saved memories.`;
       pushLog('OK', 'Daily Summary', summaryText);
     }
     window.setTimeout(() => {
@@ -1395,7 +2025,6 @@ export default function App() {
       prev.map((p) => ({
         ...p,
         isPrimary: p.id === id,
-        status: p.id === id ? 'connected' : p.status,
       }))
     );
     pushLog('INFO', 'LLM Router', `Primary model preference switched to ${chosen.name}.`);
@@ -1403,6 +2032,7 @@ export default function App() {
 
   const handleSendMessage = (text: string) => {
     const stamp = formatLogTime(new Date());
+    const callStart = Date.now();
     setSessionTurns((n) => n + 1);
     setMessages((prev) => [
       ...prev,
@@ -1414,6 +2044,14 @@ export default function App() {
         mode: 'text',
       },
     ]);
+    const uid = userIdRef.current;
+    if (uid && syncStateRef.current === 'synced') {
+      void insertConversationMessageDb(uid, {
+        sender: 'operator',
+        text,
+        mode: 'text',
+      });
+    }
 
     void routeGeneralCommand(
       text,
@@ -1423,6 +2061,19 @@ export default function App() {
       },
       { localPcOnline }
     ).then((routed) => {
+      const latencyMs = Math.max(1, Date.now() - callStart);
+      setModelUsage((prev) =>
+        [
+          recordModelUsageEntry({
+            providerId: routed.providerId,
+            providerLabel: routed.providerUsed,
+            promptChars: text.length,
+            latencyMs,
+            ok: true,
+          }),
+          ...prev,
+        ].slice(0, MAX_USAGE_ENTRIES)
+      );
       if (!routed.localPcOnline && localPcOnline) {
         setLocalPcOnline(false);
         setProviders((list) =>
@@ -1442,6 +2093,14 @@ export default function App() {
           modelUsed: routed.providerUsed,
         },
       ]);
+      if (uid && syncStateRef.current === 'synced') {
+        void insertConversationMessageDb(uid, {
+          sender: 'miki',
+          text: routed.reply,
+          mode: 'text',
+          modelUsed: routed.providerUsed,
+        });
+      }
       if (routed.reply.includes('```')) {
         setLatestPreviewItem({
           id: `prev-txt-${Date.now()}`,
@@ -1533,6 +2192,12 @@ export default function App() {
           }
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           userEmail={session.user.email}
+          operatorProfile={operatorProfile}
+          onOpenProfile={() => setProfileModalOpen(true)}
+          onOpenDownloads={() => setDownloadsModalOpen(true)}
+          downloadCount={generatedFiles.length}
+          onOpenAuditTrail={() => setAuditModalOpen(true)}
+          auditCount={auditLogs.length}
           onLogout={() => {
             void handleLogout();
           }}
@@ -1630,6 +2295,9 @@ export default function App() {
                       }}
                       onClearPreview={handleClearPreview}
                       onOpenConversations={() => setActiveSection('conversations')}
+                      onSaveToFiles={handleSavePreviewToFiles}
+                      onOpenDownloads={() => setDownloadsModalOpen(true)}
+                      downloadCount={generatedFiles.length}
                     />
                   </div>
 
@@ -1672,6 +2340,12 @@ export default function App() {
               voiceGender={voiceGender}
               onSelectVoiceGender={handleSelectVoiceGender}
               isMutedByVoice={isMutedByVoice}
+              onProbeProviders={() => {
+                void handleProbeProviders();
+              }}
+              isProbingProviders={isProbingProviders}
+              probeResults={probeResults}
+              usageEntries={modelUsage}
             />
           ) : null}
 
@@ -1686,21 +2360,36 @@ export default function App() {
           {activeSection === 'tasks' ? (
             <TasksView
               tasks={tasks}
-              onToggleTask={(id) =>
+              onToggleTask={(id) => {
+                const target = tasks.find((t) => t.id === id);
                 setTasks((prev) =>
                   prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
-                )
-              }
-              onAddTask={(task) => {
-                setTasks((prev) => [
-                  { ...task, id: `task-${Date.now()}`, completed: false },
-                  ...prev,
-                ]);
-                pushLog('INFO', 'Task Agent', `Added task: "${task.title}".`);
+                );
+                const uid = userIdRef.current;
+                if (uid && target && syncStateRef.current === 'synced') {
+                  void updateTaskCompletedDb(uid, id, !target.completed);
+                }
               }}
-              onDeleteTask={(id) =>
-                setTasks((prev) => prev.filter((t) => t.id !== id))
-              }
+              onAddTask={(task) => {
+                const localTask: TaskItem = { ...task, id: `task-${Date.now()}`, completed: false };
+                setTasks((prev) => [localTask, ...prev]);
+                pushLog('INFO', 'Task Agent', `Added task: "${task.title}".`);
+                const uid = userIdRef.current;
+                if (uid && syncStateRef.current === 'synced') {
+                  void insertTaskDb(uid, task).then((saved) => {
+                    if (saved) {
+                      setTasks((prev) => prev.map((t) => (t.id === localTask.id ? saved : t)));
+                    }
+                  });
+                }
+              }}
+              onDeleteTask={(id) => {
+                setTasks((prev) => prev.filter((t) => t.id !== id));
+                const uid = userIdRef.current;
+                if (uid && syncStateRef.current === 'synced') {
+                  void deleteTaskDb(uid, id);
+                }
+              }}
             />
           ) : null}
 
@@ -1708,11 +2397,38 @@ export default function App() {
             <CalendarView
               events={calendarEvents}
               onAddEvent={(ev) => {
-                setCalendarEvents((prev) => [
-                  ...prev,
-                  { ...ev, id: `ev-${Date.now()}` },
-                ]);
+                const localEv: CalendarEvent = { ...ev, id: `ev-${Date.now()}` };
+                setCalendarEvents((prev) => [...prev, localEv]);
                 pushLog('INFO', 'Calendar', `Scheduled "${ev.title}" (${ev.day} ${ev.time}).`);
+                const uid = userIdRef.current;
+                if (uid && syncStateRef.current === 'synced') {
+                  void insertCalendarEventDb(uid, ev).then((saved) => {
+                    if (saved) {
+                      setCalendarEvents((prev) =>
+                        prev.map((item) => (item.id === localEv.id ? saved : item))
+                      );
+                    }
+                  });
+                }
+              }}
+              onSaveEmailDraft={(filename, content, recipient) => {
+                saveCustomArtifact({
+                  title: filename.replace(/\.eml$/, ''),
+                  contentText: content,
+                  fileExt: 'eml',
+                  sourceAgent: 'mail-draft',
+                  summary: `Unsent email draft to ${recipient}`,
+                });
+                appendAuditLog(
+                  buildAuditLogEntry({
+                    actor: 'mail-draft',
+                    actionType: 'export_email_draft',
+                    riskLevel: 'low',
+                    approvalStatus: 'auto',
+                    target: recipient,
+                    outcome: 'ok',
+                  })
+                );
               }}
             />
           ) : null}
@@ -1725,20 +2441,30 @@ export default function App() {
               openTasks={openTaskCount}
               growth={memoryGrowth}
               onAddMemory={(mem) => {
-                setMemories((prev) => [
-                  {
-                    ...mem,
-                    id: `mem-${Date.now()}`,
-                    updatedAt: 'Just now',
-                    relevance: 95,
-                  },
-                  ...prev,
-                ]);
+                const localMem: MemoryEntry = {
+                  ...mem,
+                  id: `mem-${Date.now()}`,
+                  updatedAt: 'Just now',
+                  relevance: 95,
+                };
+                setMemories((prev) => [localMem, ...prev]);
                 pushLog('OK', 'Memory Agent', `Stored new memory: "${mem.title}".`);
+                const uid = userIdRef.current;
+                if (uid && syncStateRef.current === 'synced') {
+                  void insertMemoryDb(uid, mem).then((saved) => {
+                    if (saved) {
+                      setMemories((prev) => prev.map((m) => (m.id === localMem.id ? saved : m)));
+                    }
+                  });
+                }
               }}
-              onDeleteMemory={(id) =>
-                setMemories((prev) => prev.filter((m) => m.id !== id))
-              }
+              onDeleteMemory={(id) => {
+                setMemories((prev) => prev.filter((m) => m.id !== id));
+                const uid = userIdRef.current;
+                if (uid && syncStateRef.current === 'synced') {
+                  void deleteMemoryDb(uid, id);
+                }
+              }}
             />
           ) : null}
 
@@ -1753,14 +2479,17 @@ export default function App() {
           {activeSection === 'knowledge-base' ? (
             <KnowledgeBaseView
               docs={docs}
+              syncState={syncState}
+              onAddDoc={handleAddKnowledgeDoc}
+              onDeleteDoc={handleDeleteKnowledgeDoc}
               onReindexDoc={(id) => {
                 setDocs((prev) =>
                   prev.map((d) =>
-                    d.id === id ? { ...d, lastIndexed: 'Just now', chunks: d.chunks + 3 } : d
+                    d.id === id ? { ...d, lastIndexed: 'Just now' } : d
                   )
                 );
                 const doc = docs.find((d) => d.id === id);
-                if (doc) pushLog('OK', 'Knowledge Base', `Re-indexed "${doc.title}".`);
+                if (doc) pushLog('OK', 'Knowledge Vault', `Refreshed "${doc.title}".`);
               }}
             />
           ) : null}
@@ -1773,26 +2502,170 @@ export default function App() {
                   prev.map((t) => (t.id === id ? { ...t, enabled: !t.enabled } : t))
                 );
               }}
+              devToolOutput={devToolOutput}
+              onRunDevTool={(command, risk) => {
+                void (async () => {
+                  if (risk === 'medium') {
+                    const approved = await requestOperatorApproval({
+                      actor: 'dev-tools',
+                      actionType: 'run_command',
+                      target: command,
+                      summary: `Execute allowlisted developer command on ${PC_DEVICE_LABELS[activePc]}.`,
+                    });
+                    if (!approved) {
+                      setDevToolOutput('Cancelled: Operator declined or approval expired.');
+                      return;
+                    }
+                  }
+                  const bridge = bridgeHandleRef.current;
+                  if (!bridge || !localPcOnlineRef.current) {
+                    const msg = 'PC Bridge offline — connect Home/Office PC to run allowlisted dev commands.';
+                    setDevToolOutput(msg);
+                    appendAuditLog(
+                      buildAuditLogEntry({
+                        actor: 'dev-tools',
+                        actionType: 'run_command',
+                        riskLevel: risk,
+                        approvalStatus: risk === 'medium' ? 'approved' : 'auto',
+                        target: command,
+                        outcome: 'warn',
+                      })
+                    );
+                    return;
+                  }
+                  try {
+                    const res = await bridge.sendAgentCommand(
+                      { agent: 'system', action: 'run_command', prompt: command },
+                      15000
+                    );
+                    setDevToolOutput(res.output || (res.ok ? 'Command completed.' : 'Command failed.'));
+                    appendAuditLog(
+                      buildAuditLogEntry({
+                        actor: 'dev-tools',
+                        actionType: 'run_command',
+                        riskLevel: risk,
+                        approvalStatus: risk === 'medium' ? 'approved' : 'auto',
+                        target: command,
+                        outcome: res.ok ? 'ok' : 'error',
+                      })
+                    );
+                  } catch (err) {
+                    setDevToolOutput(err instanceof Error ? err.message : 'Command timed out.');
+                  }
+                })();
+              }}
+              scheduledJobs={scheduledJobs}
+              onToggleScheduledJob={(id) => {
+                setScheduledJobs((prev) =>
+                  prev.map((j) =>
+                    j.id === id
+                      ? { ...j, enabled: !j.enabled, nextRunAtMs: Date.now() + j.intervalMinutes * 60_000 }
+                      : j
+                  )
+                );
+              }}
+              onDownloadSchedulerScript={() => {
+                saveCustomArtifact({
+                  title: 'miki-scheduler',
+                  contentText: buildApSchedulerPythonScript(scheduledJobs),
+                  fileExt: 'py',
+                  sourceAgent: 'scheduler',
+                  summary: '24/7 Python APScheduler starter script',
+                });
+              }}
+              onDownloadCompanionSpec={() => {
+                saveCustomArtifact({
+                  title: 'miki-companion-api-v3',
+                  contentText: buildAndroidCompanionApiSpec(),
+                  fileExt: 'json',
+                  sourceAgent: 'companion',
+                  summary: 'Android Companion Bridge API v3 contract (OpenAPI 3.1)',
+                });
+              }}
+              onDownloadWakeWordConfig={() => {
+                saveCustomArtifact({
+                  title: 'miki-wake-word-config',
+                  contentText: buildWakeWordConfigTemplate(),
+                  fileExt: 'json',
+                  sourceAgent: 'voice',
+                  summary: 'Offline openWakeWord / Vosk starter config',
+                });
+              }}
             />
           ) : null}
 
           {activeSection === 'workflows' ? (
             <WorkflowsView
               workflows={workflows}
+              workflowStepLogs={workflowStepLogs}
               onToggleWorkflow={(id) => {
                 setWorkflows((prev) =>
                   prev.map((w) => (w.id === id ? { ...w, active: !w.active } : w))
                 );
               }}
               onRunWorkflow={(wf) => {
-                setWorkflows((prev) =>
-                  prev.map((w) =>
-                    w.id === wf.id
-                      ? { ...w, lastRun: 'Just now', runsToday: w.runsToday + 1 }
-                      : w
-                  )
-                );
-                pushLog('OK', 'Workflows', `Executed "${wf.name}" successfully.`);
+                void runWorkflowPipeline(
+                  wf,
+                  {
+                    fetchTrendsBrief: async () => {
+                      const res = await fetchLiveNewsAndTrends('top news today', 'news');
+                      return `${res.items.length} live headlines loaded (${res.providerUsed}).`;
+                    },
+                    summarizeVault: async () =>
+                      `${docsRef.current.length} Knowledge Vault entries ready.`,
+                    summarizeTasks: async () =>
+                      `${tasks.filter((t) => !t.completed).length} open / ${tasks.length} total tasks.`,
+                    checkBridgeHealth: async () => ({
+                      online: localPcOnlineRef.current,
+                      detail: localPcOnlineRef.current
+                        ? `${PC_DEVICE_LABELS[activePc]} live`
+                        : 'Not connected',
+                    }),
+                    exportSummaryArtifact: async (title, content) => {
+                      const file = saveCustomArtifact({
+                        title: `${title}-report`,
+                        contentText: content,
+                        fileExt: 'md',
+                        sourceAgent: 'workflow',
+                        summary: `Workflow report for ${title}`,
+                      });
+                      return `Saved ${file.filename}`;
+                    },
+                    requestStepApproval: (step) =>
+                      requestOperatorApproval({
+                        actor: `workflow:${wf.id}`,
+                        actionType: 'workflow_sensitive_step',
+                        target: step,
+                        summary: `Workflow "${wf.name}" requests approval for: ${step}`,
+                      }),
+                  },
+                  (progress) => {
+                    setWorkflowStepLogs((prev) => ({ ...prev, [wf.id]: progress }));
+                  }
+                ).then((report) => {
+                  setWorkflows((prev) =>
+                    prev.map((w) =>
+                      w.id === wf.id
+                        ? { ...w, lastRun: 'Just now', runsToday: w.runsToday + 1 }
+                        : w
+                    )
+                  );
+                  appendAuditLog(
+                    buildAuditLogEntry({
+                      actor: 'workflows',
+                      actionType: 'run_workflow',
+                      riskLevel: 'low',
+                      approvalStatus: 'auto',
+                      target: wf.name,
+                      outcome: report.ok ? 'ok' : 'warn',
+                    })
+                  );
+                  pushLog(
+                    report.ok ? 'OK' : 'WARN',
+                    'Workflows',
+                    `${wf.name}: ${report.ok ? 'completed' : 'finished with blocked/failed step'} (${report.totalDurationMs}ms).`
+                  );
+                });
               }}
             />
           ) : null}
@@ -1843,6 +2716,56 @@ export default function App() {
           } catch {
             // Ignore clear errors if bridge offline
           }
+        }}
+      />
+
+      <FileDownloadsCard
+        open={downloadsModalOpen}
+        files={generatedFiles}
+        syncState={syncState}
+        onClose={() => setDownloadsModalOpen(false)}
+        onDeleteFile={handleDeleteGeneratedFile}
+      />
+
+      <OperatorProfileModal
+        open={profileModalOpen}
+        profile={operatorProfile}
+        defaultAvatarUrl="/src/assets/images/operator_avatar_1797756335976.jpg"
+        userEmail={session.user.email}
+        syncState={syncState}
+        onClose={() => setProfileModalOpen(false)}
+        onSave={handleSaveOperatorProfile}
+      />
+
+      <ApprovalGateModal
+        request={pendingApproval}
+        onApprove={(id) => finalizeApprovalDecision(id, 'approved')}
+        onDeny={(id) => finalizeApprovalDecision(id, 'denied')}
+        onExpire={(id) => finalizeApprovalDecision(id, 'expired')}
+        autoApproveSafe={autoApproveSafe}
+        onToggleAutoApproveSafe={setAutoApproveSafe}
+      />
+
+      <AuditTrailModal
+        open={auditModalOpen}
+        entries={auditLogs}
+        syncState={syncState}
+        onClose={() => setAuditModalOpen(false)}
+        autoApproveSafe={autoApproveSafe}
+        onToggleAutoApproveSafe={setAutoApproveSafe}
+        platformLabel={getPlatformLabel(runtimePlatform)}
+        onExportCsv={() => {
+          saveCustomArtifact({
+            title: 'miki-audit-trail',
+            contentText: buildAuditLogsCsv(auditLogs),
+            fileExt: 'csv',
+            sourceAgent: 'security',
+            summary: `${auditLogs.length} audit log records`,
+          });
+        }}
+        onClearLocal={() => {
+          setAuditLogs([]);
+          saveLocalAuditLogs([]);
         }}
       />
 

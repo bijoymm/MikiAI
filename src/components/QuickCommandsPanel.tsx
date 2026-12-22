@@ -68,7 +68,9 @@ export function QuickCommandsPanel({
                   {isDisabled
                     ? 'Requires Local PC'
                     : isRecent
-                    ? 'Dispatched to live feed'
+                    ? cmd.id === 'security-audit' || cmd.id === 'sync-drive'
+                      ? 'Not connected — logged in feed'
+                      : 'Dispatched to live feed'
                     : cmd.subtitle}
                 </div>
               </div>

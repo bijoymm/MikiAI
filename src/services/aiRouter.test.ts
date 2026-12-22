@@ -142,3 +142,31 @@ test('voice command prefers Gemini 4 Live and falls back to Gemini 2.5 Flash Nat
   assert.equal(backup.providerUsed, 'Gemini 2.5 Flash Native Audio (Backup)');
   assert.equal(backup.usedFallback, true);
 });
+
+test('callCloudFallback redacts secrets before POSTing to external worker', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedBody = '';
+  const fakeKey = ['sk-', 'proj-9876543210abcdefghijklmnop'].join('');
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedBody = String(init?.body ?? '');
+    return new Response(
+      JSON.stringify({
+        reply: 'Received safely.',
+        providerUsed: 'Gemma 4 26B (Cloud Fallback)',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    await routeGeneralCommand(`Use api_key=${fakeKey} and password=secretPass99`, CTX, {
+      localPcOnline: false,
+    });
+    assert.equal(capturedBody.includes(fakeKey), false);
+    assert.equal(capturedBody.includes('secretPass99'), false);
+    assert.match(capturedBody, /\[REDACTED/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

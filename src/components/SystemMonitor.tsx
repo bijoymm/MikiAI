@@ -2,10 +2,12 @@ import { Cloud, Cpu, Download, RefreshCw, Settings2, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  hasBridgeAuthToken,
   isValidWsUrl,
   PC_DEVICE_LABELS,
   type PcBridgeUrls,
   type PcDeviceId,
+  setBridgeAuthToken,
 } from '../services/mikiBridge';
 import {
   buildMikiBridgePythonScript,
@@ -48,6 +50,7 @@ export function SystemMonitor({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [homeDraft, setHomeDraft] = useState('');
   const [officeDraft, setOfficeDraft] = useState('');
+  const [authTokenDraft, setAuthTokenDraft] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
   const activeUrlConfigured = bridgeUrls
@@ -84,10 +87,16 @@ export function SystemMonitor({
       return;
     }
 
+    if (authTokenDraft.trim()) {
+      setBridgeAuthToken(authTokenDraft.trim());
+    } else if (authTokenDraft === '') {
+      // Keep existing memory token untouched unless explicitly cleared by button
+    }
     onSaveBridgeUrls?.({
       home: trimmedHome,
       office: trimmedOffice,
     });
+    setAuthTokenDraft('');
     setFormError(null);
     setSettingsOpen(false);
   };
@@ -393,6 +402,41 @@ export function SystemMonitor({
                   placeholder="wss://your-office-tunnel.trycloudflare.com"
                   className="w-full rounded-xl border border-sky-400/25 bg-[#060D1A]/80 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/70 focus:outline-none"
                 />
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="miki-bridge-auth-token"
+                    className="block font-mono text-[10px] uppercase tracking-wider text-slate-300"
+                  >
+                    Bridge v3 Device Auth Token (Session Memory Only)
+                  </label>
+                  <span className="font-mono text-[9.5px] text-emerald-300/90">
+                    {hasBridgeAuthToken() ? 'Token Active' : 'Not Set'}
+                  </span>
+                </div>
+                <input
+                  id="miki-bridge-auth-token"
+                  type="password"
+                  autoComplete="off"
+                  value={authTokenDraft}
+                  onChange={(e) => setAuthTokenDraft(e.target.value)}
+                  placeholder="Paste short-lived PC bridge token (never saved to storage)"
+                  className="w-full rounded-xl border border-sky-400/25 bg-[#060D1A]/80 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/70 focus:outline-none"
+                />
+                {hasBridgeAuthToken() ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBridgeAuthToken('');
+                      setAuthTokenDraft('');
+                    }}
+                    className="mt-1 font-mono text-[10px] text-amber-300 hover:text-amber-200"
+                  >
+                    Clear session token
+                  </button>
+                ) : null}
               </div>
 
               {bridgeUrls ? (

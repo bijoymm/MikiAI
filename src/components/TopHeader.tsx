@@ -1,6 +1,6 @@
-import { Bell, LogOut, Menu, Search, X } from 'lucide-react';
+import { Bell, FolderDown, LogOut, Menu, Search, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { IntelligenceLog, NavSection, SearchResultItem } from '../types/miki';
+import type { IntelligenceLog, NavSection, OperatorProfile, SearchResultItem } from '../types/miki';
 import { formatShortTime, OPERATOR_AVATAR_URL } from '../utils/mikiLogic';
 
 interface TopHeaderProps {
@@ -15,6 +15,12 @@ interface TopHeaderProps {
   onOpenMobileMenu: () => void;
   userEmail?: string | null;
   onLogout?: () => void;
+  operatorProfile?: OperatorProfile;
+  onOpenProfile?: () => void;
+  onOpenDownloads?: () => void;
+  downloadCount?: number;
+  onOpenAuditTrail?: () => void;
+  auditCount?: number;
 }
 
 export function TopHeader({
@@ -29,6 +35,12 @@ export function TopHeader({
   onOpenMobileMenu,
   userEmail,
   onLogout,
+  operatorProfile,
+  onOpenProfile,
+  onOpenDownloads,
+  downloadCount = 0,
+  onOpenAuditTrail,
+  auditCount = 0,
 }: TopHeaderProps) {
   const [now, setNow] = useState<Date>(() => new Date());
   const [searchOpen, setSearchOpen] = useState(false);
@@ -38,6 +50,11 @@ export function TopHeader({
   const notifRef = useRef<HTMLDivElement>(null);
 
   const unreadCount = logs.filter((l) => !l.read).length;
+  const displayName = operatorProfile?.displayName || 'Operator';
+  const avatarSrc = operatorProfile?.avatarUrl || OPERATOR_AVATAR_URL;
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [avatarSrc]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
@@ -172,6 +189,37 @@ export function TopHeader({
           ) : null}
         </div>
 
+        {/* Generated Files Downloads Button */}
+        {onOpenDownloads ? (
+          <button
+            type="button"
+            onClick={onOpenDownloads}
+            aria-label={`Open Generated Files (${downloadCount})`}
+            title="Generated Files & Downloads"
+            className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-sky-400/20 bg-[#0F1B2E]/85 text-slate-200 transition-colors hover:border-sky-400/50 hover:text-sky-200"
+          >
+            <FolderDown className="h-4 w-4" />
+            {downloadCount > 0 ? (
+              <span className="absolute -right-1 -top-1 flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-emerald-400 px-1 font-mono text-[10px] font-bold text-[#060D1A]">
+                {downloadCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+
+        {/* Action Audit Trail Button */}
+        {onOpenAuditTrail ? (
+          <button
+            type="button"
+            onClick={onOpenAuditTrail}
+            aria-label={`Open Action Audit Trail (${auditCount})`}
+            title="Action Audit Trail"
+            className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-sky-400/20 bg-[#0F1B2E]/85 text-slate-200 transition-colors hover:border-sky-400/50 hover:text-sky-200"
+          >
+            <ShieldCheck className="h-4 w-4" />
+          </button>
+        ) : null}
+
         {/* Notifications Bell */}
         <div ref={notifRef} className="relative">
           <button
@@ -227,26 +275,28 @@ export function TopHeader({
         <div className="flex items-center rounded-xl border border-sky-400/20 bg-[#0F1B2E]/85 p-1 sm:py-1 sm:pl-1.5 sm:pr-1.5">
           <button
             type="button"
-            onClick={() => onSelectSearchResult('ai-core')}
-            aria-label="Open Operator and AI Core profile"
-            title={userEmail ?? 'Operator'}
+            onClick={() => (onOpenProfile ? onOpenProfile() : onSelectSearchResult('ai-core'))}
+            aria-label="Edit Operator profile"
+            title={`${displayName}${userEmail ? ` (${userEmail})` : ''} — click to edit`}
             className="flex items-center gap-2.5 rounded-lg pr-1 sm:pr-2.5 transition-colors hover:bg-sky-400/10"
           >
             {avatarFailed ? (
               <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-400/20 text-xs font-bold text-sky-200">
-                OP
+                {displayName.slice(0, 2).toUpperCase()}
               </div>
             ) : (
               <img
-                src={OPERATOR_AVATAR_URL}
-                alt="Operator profile avatar"
+                src={avatarSrc}
+                alt={`${displayName} avatar`}
                 referrerPolicy="no-referrer"
                 onError={() => setAvatarFailed(true)}
                 className="h-8 w-8 rounded-lg object-cover ring-1 ring-sky-400/35"
               />
             )}
             <div className="hidden sm:block text-left leading-tight">
-              <div className="text-xs font-semibold text-slate-100 whitespace-nowrap">Operator</div>
+              <div className="max-w-[120px] truncate text-xs font-semibold text-slate-100 whitespace-nowrap">
+                {displayName}
+              </div>
               <div className="max-w-[140px] truncate text-[10px] font-mono text-sky-300/80">
                 {userEmail || 'Local Admin'}
               </div>

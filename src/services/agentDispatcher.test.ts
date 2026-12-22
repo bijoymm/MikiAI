@@ -529,3 +529,27 @@ test('normalizes browser close commands in Bengali and English', async () => {
   assert.equal(sentAction, 'close');
 });
 
+test('memory agent searches Agency/Project Knowledge Vault entries during recall', async () => {
+  const depsObj = makeDeps({
+    getKnowledgeDocs: () => [
+      {
+        id: 'vault-1',
+        title: 'Mavxon Retainer Pricing',
+        projectName: 'Mavxon Agency',
+        source: 'Project',
+        tags: ['pricing', 'agency'],
+        content: 'Starter SEO & Web package is $1200/month.',
+        chunks: 1,
+        lastIndexed: 'Now',
+        status: 'indexed',
+      },
+    ],
+  });
+  const res = await dispatchAgentCommand(
+    { agent: 'memory', action: 'recall', prompt: 'Mavxon pricing কত?' },
+    depsObj.deps
+  );
+  assert.equal(res.ok, true);
+  assert.ok(res.summary.includes('Mavxon Retainer Pricing'));
+  assert.ok(res.summary.includes('$1200/month'));
+});

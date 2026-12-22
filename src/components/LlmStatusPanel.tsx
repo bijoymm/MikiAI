@@ -63,7 +63,12 @@ export function LlmStatusPanel({
                   </div>
                   <div className="text-[10px] font-mono leading-tight text-slate-400 whitespace-nowrap truncate">
                     {provider.roleLabel ? `${provider.roleLabel} · ` : `${provider.host} · `}
-                    {provider.contextWindow} · {isOffline ? 'Unreachable' : `${provider.latencyMs}ms`}
+                    {provider.contextWindow} ·{' '}
+                    {isOffline
+                      ? 'Unreachable'
+                      : provider.latencyMs > 0
+                        ? `${provider.latencyMs}ms`
+                        : 'Not probed'}
                   </div>
                 </div>
               </div>

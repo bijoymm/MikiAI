@@ -121,10 +121,32 @@ export interface ConversationMessage {
 export interface KnowledgeDoc {
   id: string;
   title: string;
-  source: 'Drive' | 'Local MD' | 'PDF' | 'Web';
+  source: 'Drive' | 'Local MD' | 'PDF' | 'Web' | 'Note' | 'Project';
   chunks: number;
   lastIndexed: string;
   status: 'indexed' | 'syncing';
+  content?: string;
+  projectName?: string;
+  tags?: string[];
+  sourceUrl?: string;
+}
+
+export interface GeneratedFile {
+  id: string;
+  filename: string;
+  mimeType: string;
+  fileExt: string;
+  sourceAgent: string;
+  summary: string;
+  contentText: string;
+  sizeBytes: number;
+  createdAt: string;
+  storageBackend?: 'supabase' | 'local';
+}
+
+export interface OperatorProfile {
+  displayName: string;
+  avatarUrl: string;
 }
 
 export interface ToolSkill {
@@ -161,3 +183,62 @@ export interface MikiQuickCommand {
   severity: LogSeverity;
   requiresLocalPc?: boolean;
 }
+
+export type RiskLevel = 'low' | 'medium' | 'high';
+
+export type ApprovalStatus = 'auto' | 'pending' | 'approved' | 'denied' | 'expired';
+
+export interface ApprovalRequest {
+  id: string;
+  actor: string;
+  actionType: string;
+  riskLevel: RiskLevel;
+  target: string;
+  summary: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  status: ApprovalStatus;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actor: string;
+  actionType: string;
+  riskLevel: RiskLevel;
+  approvalStatus: ApprovalStatus;
+  target: string;
+  modelUsed?: string;
+  outcome: 'ok' | 'warn' | 'error' | 'info';
+  details?: Record<string, string | number | boolean>;
+  createdAt: string;
+  storageBackend?: 'supabase' | 'local';
+}
+
+export interface ModelUsageEntry {
+  id: string;
+  providerId: string;
+  providerLabel: string;
+  promptChars: number;
+  latencyMs: number;
+  ok: boolean;
+  error?: string;
+  timestamp: string;
+}
+
+export interface WorkflowStepResult {
+  step: string;
+  status: 'pending' | 'running' | 'done' | 'blocked' | 'failed';
+  output: string;
+  durationMs: number;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  intervalMinutes: number;
+  action: 'live-trends-brief' | 'vault-audit' | 'bridge-health' | 'daily-summary';
+  enabled: boolean;
+  lastRun?: string;
+  nextRunAtMs: number;
+}
+

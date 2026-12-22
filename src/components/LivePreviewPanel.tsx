@@ -6,11 +6,11 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FolderDown,
   Globe,
   Loader2,
   Newspaper,
   RefreshCw,
-  Sparkles,
   Trash2,
   TrendingUp,
 } from 'lucide-react';
@@ -53,6 +53,9 @@ interface LivePreviewPanelProps {
   onRefreshCurrent?: () => void;
   onClearPreview?: () => void;
   onOpenConversations?: () => void;
+  onSaveToFiles?: (item: PreviewItem, format: 'csv' | 'md' | 'txt' | 'html' | 'json') => void;
+  onOpenDownloads?: () => void;
+  downloadCount?: number;
 }
 
 const PLATFORM_STYLE: Record<TrendPlatform, string> = {
@@ -86,13 +89,13 @@ const EDITION_STYLE: Record<TrendEdition, string> = {
 };
 
 const AGENT_BADGE: Record<MikiAgentId, string> = {
-  coding: 'Coding Agent',
-  research: 'Research Agent',
-  browser: 'Browser Agent',
-  task: 'Task Agent',
-  memory: 'Memory Agent',
-  system: 'System Agent',
-  app: 'App Control',
+  coding: 'CODING',
+  research: 'RESEARCH',
+  browser: 'BROWSER',
+  task: 'TASK',
+  memory: 'MEMORY',
+  system: 'SYSTEM',
+  app: 'APP',
 };
 
 export function LivePreviewPanel({
@@ -104,7 +107,9 @@ export function LivePreviewPanel({
   onQuickFetchCategory,
   onRefreshCurrent,
   onClearPreview,
-  onOpenConversations,
+  onSaveToFiles,
+  onOpenDownloads,
+  downloadCount = 0,
 }: LivePreviewPanelProps) {
   const codeBlock = item ? extractLatestCodeBlock(item.content) : null;
   const isHtml =
@@ -130,54 +135,63 @@ export function LivePreviewPanel({
   };
 
   const handleDownload = () => {
+    if (!item) return;
+    if (onSaveToFiles) {
+      if (item.items && item.items.length > 0) {
+        onSaveToFiles(item, 'csv');
+      } else if (isHtml) {
+        onSaveToFiles(item, 'html');
+      } else {
+        onSaveToFiles(item, 'md');
+      }
+      return;
+    }
     if (codeBlock) {
       downloadCodeSnippet(codeBlock.content, isHtml ? 'html' : codeBlock.lang, 0);
-    } else if (item) {
+    } else {
       downloadCodeSnippet(item.content, 'txt', 0);
     }
   };
 
   const segments = item ? parseMessageSegments(item.content) : [];
   const isWorking = item?.status === 'working';
+  const hasTrends = Boolean(item?.items && item.items.length > 0);
 
   return (
     <section
       data-testid="live-preview-panel"
-      className="miki-panel rounded-2xl p-3.5 flex flex-col flex-1 min-h-0 overflow-hidden"
+      className="miki-panel rounded-2xl p-3 flex flex-col flex-1 min-h-0 overflow-hidden"
     >
-      {/* Top Header */}
-      <div className="mb-2 shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/15 pb-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            {isWorking ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300 shrink-0" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5 text-sky-300 shrink-0" />
-            )}
-            <h2 className="text-sm font-semibold tracking-wide text-slate-100 truncate">
-              Agent Live Preview
-            </h2>
-            {item?.agent ? (
-              <span className="rounded-md border border-sky-400/30 bg-sky-500/12 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-sky-200 whitespace-nowrap">
-                {AGENT_BADGE[item.agent]}
-              </span>
-            ) : null}
-          </div>
-          <p className="text-[10.5px] font-mono text-slate-400 truncate mt-0.5">
-            {item
-              ? `${item.title} · ${item.modelUsed}`
-              : 'Live output for Research, Coding, Browser, Task & System agents'}
-          </p>
+      {/* Minimal Jarvis HUD Header */}
+      <div className="mb-2 shrink-0 flex items-center justify-between gap-2 border-b border-sky-400/15 pb-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`h-2 w-2 rounded-full shrink-0 ${
+              isWorking
+                ? 'bg-emerald-400 animate-pulse'
+                : item
+                  ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]'
+                  : 'bg-sky-400/35'
+            }`}
+          />
+          <h2 className="font-mono text-[11px] font-semibold uppercase tracking-[0.18em] text-sky-200 truncate">
+            {item?.agent ? AGENT_BADGE[item.agent] : 'LIVE PREVIEW'}
+          </h2>
+          {item ? (
+            <span className="hidden sm:inline text-[11px] text-slate-400 truncate max-w-[200px]">
+              {item.title}
+            </span>
+          ) : null}
         </div>
 
-        {/* Actions + Quick Zero-PC Live News / Social Buttons */}
-        <div className="flex items-center gap-1 shrink-0 flex-wrap">
+        {/* Compact Action Controls */}
+        <div className="flex items-center gap-1 shrink-0">
           {onQuickFetchNews ? (
             <button
               type="button"
               onClick={onQuickFetchNews}
-              title="Fetch today's BD & International newspaper headlines (no PC needed)"
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/22 transition-colors whitespace-nowrap"
+              title="Live News"
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/20 transition-colors"
             >
               <Newspaper className="h-3 w-3" />
               News
@@ -187,79 +201,73 @@ export function LivePreviewPanel({
             <button
               type="button"
               onClick={onQuickFetchSocial}
-              title="Fetch trending topics from FB, X, LinkedIn, TikTok & IG (no PC needed)"
-              className="inline-flex items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/12 px-2 py-1 font-mono text-[10px] font-semibold text-sky-200 hover:bg-sky-500/22 transition-colors whitespace-nowrap"
+              title="Social Trends"
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-1 font-mono text-[10px] font-semibold text-sky-200 hover:bg-sky-500/20 transition-colors"
             >
               <TrendingUp className="h-3 w-3" />
               Social
             </button>
           ) : null}
 
-          {onRefreshCurrent && !isWorking ? (
+          {onOpenDownloads ? (
             <button
               type="button"
-              onClick={onRefreshCurrent}
-              title="Refresh live headlines"
+              onClick={onOpenDownloads}
+              title="Open File Downloads Card"
               className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20 transition-colors"
             >
-              <RefreshCw className="h-3 w-3" />
+              <FolderDown className="h-3 w-3" />
+              <span>{downloadCount}</span>
             </button>
           ) : null}
 
           {isHtml && !isWorking ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setTab('preview')}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] font-semibold transition-colors ${
-                  tab === 'preview'
-                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
-                    : 'border-sky-400/20 bg-[#0A1324] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Eye className="h-3 w-3" />
-                Preview
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab('code')}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] font-semibold transition-colors ${
-                  tab === 'code'
-                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                    : 'border-sky-400/20 bg-[#0A1324] text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Code2 className="h-3 w-3" />
-                Code
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={() => setTab((t) => (t === 'preview' ? 'code' : 'preview'))}
+              title={tab === 'preview' ? 'Show code' : 'Show HTML preview'}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20"
+            >
+              {tab === 'preview' ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+            </button>
           ) : null}
 
           {item && !isWorking ? (
             <>
+              {onRefreshCurrent && hasTrends ? (
+                <button
+                  type="button"
+                  onClick={onRefreshCurrent}
+                  title="Refresh"
+                  className="inline-flex items-center rounded-md border border-sky-400/20 bg-[#0A1324] p-1 text-slate-300 hover:text-sky-200 hover:bg-sky-500/15"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={handleCopy}
-                title="Copy output"
-                className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20 transition-colors"
+                title="Copy"
+                className="inline-flex items-center rounded-md border border-sky-400/20 bg-[#0A1324] p-1 text-slate-300 hover:text-sky-200 hover:bg-sky-500/15"
               >
                 {copied ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
               </button>
               <button
                 type="button"
                 onClick={handleDownload}
-                title="Download file"
-                className="inline-flex items-center gap-1 rounded-md border border-sky-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20 transition-colors"
+                title={hasTrends ? 'Save CSV to Files & Download' : 'Save to Files & Download'}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-1 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/22"
               >
                 <Download className="h-3 w-3" />
+                <span className="hidden sm:inline">{hasTrends ? 'CSV' : 'Save'}</span>
               </button>
               {onClearPreview ? (
                 <button
                   type="button"
                   onClick={onClearPreview}
-                  title="Clear Agent Live Preview"
+                  title="Clear preview"
                   aria-label="Clear Agent Live Preview"
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-400/25 bg-[#0A1324] px-2 py-1 font-mono text-[10px] text-rose-200 hover:bg-rose-500/20 transition-colors"
+                  className="inline-flex items-center rounded-md border border-rose-400/25 bg-[#0A1324] p-1 text-rose-200 hover:bg-rose-500/20"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -269,8 +277,8 @@ export function LivePreviewPanel({
         </div>
       </div>
 
-      {/* Newspaper & Social Category Quick-Fetch Chips */}
-      {onQuickFetchCategory ? (
+      {/* Category Chips (shown only when actively browsing trends/news) */}
+      {item && hasTrends && onQuickFetchCategory ? (
         <div className="mb-2 shrink-0 flex items-center gap-1 overflow-x-auto pb-0.5">
           {TREND_CATEGORIES.map((cat) => {
             const active = item?.category === cat.id;
@@ -279,11 +287,10 @@ export function LivePreviewPanel({
                 key={cat.id}
                 type="button"
                 onClick={() => onQuickFetchCategory(cat.id)}
-                title={`${cat.label} (${cat.labelBn})`}
-                className={`shrink-0 rounded-md border px-2 py-0.5 font-mono text-[9.5px] font-semibold transition-colors whitespace-nowrap ${
+                className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold transition-colors whitespace-nowrap ${
                   active
                     ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
-                    : 'border-sky-400/18 bg-[#0A1324]/75 text-slate-300 hover:border-sky-400/40 hover:text-sky-100'
+                    : 'border-sky-400/15 bg-[#0A1324]/70 text-slate-400 hover:text-sky-100'
                 }`}
               >
                 {cat.label}
@@ -293,91 +300,51 @@ export function LivePreviewPanel({
         </div>
       ) : null}
 
-      {/* Recent Multi-Agent Preview History Switcher */}
+      {/* Compact History Tabs (only when multiple outputs exist) */}
       {history.length > 1 && onSelectHistoryItem ? (
-        <div className="mb-2 shrink-0 flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {history.slice(0, 6).map((h) => {
-            const selected = item?.id === h.id;
-            return (
-              <button
-                key={h.id}
-                type="button"
-                onClick={() => onSelectHistoryItem(h)}
-                className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[9.5px] transition-colors ${
-                  selected
-                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                    : 'border-sky-400/15 bg-[#0A1324]/70 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Bot className="h-2.5 w-2.5" />
-                <span className="max-w-[110px] truncate">{h.title}</span>
-              </button>
-            );
-          })}
+        <div className="mb-2 shrink-0 flex items-center gap-1 overflow-x-auto pb-0.5">
+          {history.slice(0, 5).map((h) => (
+            <button
+              key={h.id}
+              type="button"
+              onClick={() => onSelectHistoryItem(h)}
+              className={`shrink-0 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] transition-colors ${
+                item?.id === h.id
+                  ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
+                  : 'border-sky-400/12 bg-[#0A1324]/60 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Bot className="h-2.5 w-2.5" />
+              <span className="max-w-[96px] truncate">{h.title}</span>
+            </button>
+          ))}
         </div>
       ) : null}
 
-      {/* Main Preview Body */}
-      <div className="flex-1 min-h-0 flex flex-col rounded-xl border border-sky-400/18 bg-[#060D1A]/85 overflow-hidden">
+      {/* Main Clean Jarvis Viewport */}
+      <div className="relative flex-1 min-h-0 flex flex-col rounded-xl border border-sky-400/18 bg-[#050B16]/90 overflow-hidden">
+        {/* Subtle Corner HUD Brackets */}
+        <span aria-hidden="true" className="pointer-events-none absolute top-1.5 left-1.5 h-2.5 w-2.5 border-t border-l border-sky-400/45 z-10" />
+        <span aria-hidden="true" className="pointer-events-none absolute top-1.5 right-1.5 h-2.5 w-2.5 border-t border-r border-sky-400/45 z-10" />
+        <span aria-hidden="true" className="pointer-events-none absolute bottom-1.5 left-1.5 h-2.5 w-2.5 border-b border-l border-sky-400/45 z-10" />
+        <span aria-hidden="true" className="pointer-events-none absolute bottom-1.5 right-1.5 h-2.5 w-2.5 border-b border-r border-sky-400/45 z-10" />
+
         {!item ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-5 text-center gap-2.5">
-            <div className="h-11 w-11 rounded-xl border border-sky-400/25 bg-sky-500/10 flex items-center justify-center">
-              <Eye className="h-5 w-5 text-sky-300/85" />
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3">
+            <div className="relative flex h-12 w-12 items-center justify-center rounded-full border border-sky-400/30 bg-sky-500/8">
+              <span className="h-3 w-3 rounded-full bg-sky-400/75 shadow-[0_0_16px_rgba(56,189,248,0.85)]" />
+              <span className="absolute inset-0 rounded-full border border-dashed border-sky-400/30 animate-miki-spin" />
             </div>
-            <p className="text-xs font-semibold text-slate-200">
-              All Agents Stream Their Work Here
-            </p>
-            <p className="text-[11px] text-slate-400 max-w-[390px] leading-relaxed">
-              Live BD &amp; International newspapers (Prothom Alo, Daily Star, Kaler Kantho, Jugantor, BBC, Reuters, Al Jazeera, CNN, Guardian) across Politics, Economy, Sports, Tech, Entertainment, Cyber &amp; Social Trends — plus live code previews.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
-              {onQuickFetchNews ? (
-                <button
-                  type="button"
-                  onClick={onQuickFetchNews}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
-                >
-                  <Newspaper className="h-3.5 w-3.5" />
-                  Load BD &amp; Intl News
-                </button>
-              ) : null}
-              {onQuickFetchSocial ? (
-                <button
-                  type="button"
-                  onClick={onQuickFetchSocial}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 transition-colors"
-                >
-                  <TrendingUp className="h-3.5 w-3.5" />
-                  Load Social Trends
-                </button>
-              ) : null}
-              {onOpenConversations ? (
-                <button
-                  type="button"
-                  onClick={onOpenConversations}
-                  className="rounded-lg border border-sky-400/20 bg-[#0A1324] px-3 py-1.5 font-mono text-[11px] text-slate-300 hover:text-sky-200 transition-colors"
-                >
-                  Conversations
-                </button>
-              ) : null}
+            <div className="font-mono text-[11px] uppercase tracking-[0.26em] text-sky-300/80">
+              Standby
             </div>
           </div>
         ) : isWorking ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center">
-            <div className="relative flex h-12 w-12 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/12">
-              <Loader2 className="h-6 w-6 animate-spin text-emerald-300" />
+            <Loader2 className="h-7 w-7 animate-spin text-emerald-300" />
+            <div className="font-mono text-[11px] uppercase tracking-[0.2em] text-emerald-200">
+              {item.agent ? `${AGENT_BADGE[item.agent]} · ACTIVE` : 'PROCESSING'}
             </div>
-            <div>
-              <p className="text-sm font-semibold text-slate-100">
-                {item.agent ? `${AGENT_BADGE[item.agent]} Working...` : 'Processing...'}
-              </p>
-              <p className="mt-1 text-xs text-slate-400 max-w-sm">
-                {item.content || item.title}
-              </p>
-            </div>
-            <span className="font-mono text-[10px] text-sky-300/90">
-              {item.modelUsed}
-            </span>
           </div>
         ) : item.items && item.items.length > 0 ? (
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
@@ -387,12 +354,12 @@ export function LivePreviewPanel({
                 href={trend.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="group block rounded-xl border border-sky-400/16 bg-[#0B1528]/85 p-3 hover:border-sky-400/40 transition-colors"
+                className="group block rounded-lg border border-sky-400/14 bg-[#0A1324]/80 p-2.5 hover:border-sky-400/40 transition-colors"
               >
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                     <span
-                      className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${PLATFORM_STYLE[trend.platform]}`}
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${PLATFORM_STYLE[trend.platform]}`}
                     >
                       {trend.platform}
                     </span>
@@ -403,13 +370,8 @@ export function LivePreviewPanel({
                         {trend.edition === 'International' ? 'INTL' : trend.edition.toUpperCase()}
                       </span>
                     ) : null}
-                    {trend.category && trend.category !== 'all' ? (
-                      <span className="rounded border border-slate-500/30 bg-slate-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-300">
-                        {trend.category}
-                      </span>
-                    ) : null}
                   </div>
-                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 shrink-0">
+                  <div className="flex items-center gap-1 text-[10px] font-mono text-slate-400 shrink-0">
                     {trend.publishedAt ? <span>{trend.publishedAt}</span> : null}
                     <ExternalLink className="h-3 w-3 opacity-60 group-hover:opacity-100 group-hover:text-sky-300" />
                   </div>
@@ -417,18 +379,15 @@ export function LivePreviewPanel({
                 <h3 className="text-xs font-semibold text-slate-100 group-hover:text-sky-200 leading-snug">
                   {trend.title}
                 </h3>
-                <p className="mt-1 text-[11px] text-slate-400 leading-relaxed line-clamp-2">
-                  {trend.summary}
-                </p>
               </a>
             ))}
           </div>
         ) : item.kind === 'browser' && item.url ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-sky-400/15 bg-[#0B1528] px-3 py-2">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-sky-400/15 bg-[#0B1528] px-3 py-1.5">
               <div className="flex items-center gap-2 min-w-0">
                 <Globe className="h-3.5 w-3.5 text-sky-300 shrink-0" />
-                <span className="font-mono text-[11px] text-slate-200 truncate">
+                <span className="font-mono text-[10.5px] text-slate-200 truncate">
                   {item.url}
                 </span>
               </div>
@@ -464,18 +423,6 @@ export function LivePreviewPanel({
                 {seg.content}
               </p>
             ))}
-            {item.kind === 'research' && (onRefreshCurrent || onQuickFetchNews) ? (
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={onRefreshCurrent ?? onQuickFetchNews}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 font-mono text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  Retry Live Headlines
-                </button>
-              </div>
-            ) : null}
           </div>
         )}
       </div>

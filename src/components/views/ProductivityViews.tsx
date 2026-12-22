@@ -1,5 +1,6 @@
-import { Check, CheckCircle2, Circle, Copy, Download, Eye, Plus, Send, Trash2, X } from 'lucide-react';
+import { Check, CheckCircle2, Circle, Copy, Download, Eye, Mail, Plus, Send, Trash2, X } from 'lucide-react';
 import { FormEvent, useState } from 'react';
+import { buildEmlDraft } from '../../services/mailDraft';
 import type {
   CalendarEvent,
   ConversationMessage,
@@ -224,13 +225,18 @@ export function TasksView({
 interface CalendarViewProps {
   events: CalendarEvent[];
   onAddEvent: (ev: Omit<CalendarEvent, 'id'>) => void;
+  onSaveEmailDraft?: (filename: string, content: string, recipient: string) => void;
 }
 
-export function CalendarView({ events, onAddEvent }: CalendarViewProps) {
+export function CalendarView({ events, onAddEvent, onSaveEmailDraft }: CalendarViewProps) {
   const [selectedDay, setSelectedDay] = useState<'All' | 'Today' | 'Tomorrow'>('All');
   const [title, setTitle] = useState('');
   const [time, setTime] = useState('17:30');
   const [day, setDay] = useState<'Today' | 'Tomorrow'>('Today');
+  const [mailTo, setMailTo] = useState('');
+  const [mailSubject, setMailSubject] = useState('');
+  const [mailBody, setMailBody] = useState('');
+  const [mailStatus, setMailStatus] = useState<string | null>(null);
 
   const visible = selectedDay === 'All' ? events : events.filter((e) => e.day === selectedDay);
 
@@ -251,9 +257,14 @@ export function CalendarView({ events, onAddEvent }: CalendarViewProps) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold text-slate-100">Schedule & Calendar</h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-xl font-semibold text-slate-100">Schedule &amp; Calendar</h2>
+            <span className="rounded-full border border-amber-400/35 bg-amber-500/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+              Google OAuth: Not Connected
+            </span>
+          </div>
           <p className="mt-1 text-sm text-slate-400">
-            Meetings, deep focus blocks, and recurring automated jobs.
+            Meetings, deep focus blocks, and recurring automated jobs (saved to Supabase / Local).
           </p>
         </div>
         <div className="flex items-center gap-1 rounded-xl border border-sky-400/18 bg-[#0A1324] p-1">
@@ -323,6 +334,78 @@ export function CalendarView({ events, onAddEvent }: CalendarViewProps) {
           </article>
         ))}
       </div>
+
+      {/* Gmail Draft Exporter (Honest fallback until Google Workspace OAuth is connected) */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const built = buildEmlDraft({
+            to: mailTo,
+            subject: mailSubject,
+            body: mailBody,
+          });
+          if (!built.ok) {
+            setMailStatus(built.error);
+            return;
+          }
+          const filename = `email-draft-${Date.now()}.eml`;
+          onSaveEmailDraft?.(filename, built.content, mailTo.trim());
+          setMailStatus(`Saved ${filename} to Downloads card (Gmail OAuth not connected — open to review/send).`);
+          setMailSubject('');
+          setMailBody('');
+        }}
+        className="miki-panel rounded-2xl p-5 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Mail className="h-4 w-4 text-sky-300" />
+            <h3 className="text-sm font-semibold text-slate-100">
+              Email Draft Builder (Approval-Safe .eml)
+            </h3>
+          </div>
+          <span className="font-mono text-[10px] text-amber-300">
+            Gmail Send: Requires OAuth
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <input
+            type="email"
+            aria-label="Draft recipient email"
+            value={mailTo}
+            onChange={(e) => setMailTo(e.target.value)}
+            placeholder="recipient@domain.com"
+            className="rounded-xl border border-sky-400/22 bg-[#060D1A]/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+          />
+          <input
+            type="text"
+            aria-label="Draft subject"
+            value={mailSubject}
+            onChange={(e) => setMailSubject(e.target.value)}
+            placeholder="Subject line"
+            className="rounded-xl border border-sky-400/22 bg-[#060D1A]/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+          />
+        </div>
+        <textarea
+          aria-label="Draft email body"
+          rows={3}
+          value={mailBody}
+          onChange={(e) => setMailBody(e.target.value)}
+          placeholder="Compose draft message — MIKI saves a downloadable .eml file instead of faking send..."
+          className="w-full rounded-xl border border-sky-400/22 bg-[#060D1A]/80 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-slate-400">
+            {mailStatus || 'Exports an unsent RFC draft into your Generated Files card.'}
+          </span>
+          <button
+            type="submit"
+            disabled={!onSaveEmailDraft}
+            className="rounded-xl border border-sky-400/35 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+          >
+            Save .eml Draft
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

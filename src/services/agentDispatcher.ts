@@ -10,7 +10,8 @@
  *   - system   -> Home PC Bridge (Python safe allowlisted OS commands)
  */
 
-import type { MemoryEntry, SystemTelemetry, TaskItem } from '../types/miki';
+import type { KnowledgeDoc, MemoryEntry, SystemTelemetry, TaskItem } from '../types/miki';
+import { searchKnowledgeEntries } from './supabaseStore';
 import {
   fetchLiveNewsAndTrends,
   type LiveTrendsResult,
@@ -352,6 +353,7 @@ export interface AgentDispatchDeps {
   deleteTask?: (query: string) => TaskItem | null;
   getMemories: () => MemoryEntry[];
   addMemory: (content: string) => MemoryEntry;
+  getKnowledgeDocs?: () => KnowledgeDoc[];
   callCloudFallback: (
     prompt: string,
     options?: { useSearch?: boolean; useUrlContext?: boolean; preferredModel?: string }
@@ -554,26 +556,39 @@ export async function dispatchAgentCommand(
     }
 
     const matches = searchMemories(deps.getMemories(), args.prompt);
+    const vaultMatches = deps.getKnowledgeDocs
+      ? searchKnowledgeEntries(deps.getKnowledgeDocs(), args.prompt, 4).map((m) => m.doc)
+      : [];
     deps.onAgentActivity?.(
       'memory',
-      `Recalled ${matches.length} matching memory entries.`
+      `Recalled ${matches.length} memory + ${vaultMatches.length} vault entries.`
     );
-    if (matches.length === 0) {
+    if (matches.length === 0 && vaultMatches.length === 0) {
       return {
         ok: true,
         agent: 'memory',
-        modelUsed: 'Gemini 4 Live + Memory Store',
-        summary: `I could not find any saved memory matching "${args.prompt}".`,
+        modelUsed: 'Gemini 4 Live + Memory/Vault Store',
+        summary: `I could not find any saved memory or knowledge vault entry matching "${args.prompt}".`,
       };
     }
-    const preview = matches
-      .map((m) => `${m.title}: ${m.content}`)
-      .join(' | ');
+    const parts: string[] = [];
+    if (matches.length > 0) {
+      parts.push(
+        `Saved memory: ${matches.map((m) => `${m.title}: ${m.content}`).join(' | ')}`
+      );
+    }
+    if (vaultMatches.length > 0) {
+      parts.push(
+        `Agency/Project Vault: ${vaultMatches
+          .map((d) => `${d.title}${d.projectName ? ` (${d.projectName})` : ''}: ${(d.content ?? '').slice(0, 320)}`)
+          .join(' | ')}`
+      );
+    }
     return {
       ok: true,
       agent: 'memory',
-      modelUsed: 'Gemini 4 Live + Memory Store',
-      summary: `Here is what I remember from your saved memory: ${preview}`,
+      modelUsed: 'Gemini 4 Live + Memory/Vault Store',
+      summary: parts.join('\n'),
     };
   }
 

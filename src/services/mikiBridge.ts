@@ -30,13 +30,41 @@ export const PC_DEVICE_LABELS: Record<PcDeviceId, string> = {
   office: 'Office PC',
 };
 
-export const DEFAULT_MIKI_BRIDGE_URL =
-  'wss://gmt-instances-labs-lift.trycloudflare.com';
+export const DEFAULT_MIKI_BRIDGE_URL = '';
 export const DEFAULT_OFFICE_BRIDGE_URL = '';
 export const RECONNECT_INTERVAL_MS = 5000;
 
 export const STORAGE_KEY_ACTIVE_PC = 'miki.activePcDevice';
 export const STORAGE_KEY_BRIDGE_URLS = 'miki.bridgeUrlOverrides';
+export const BRIDGE_PROTOCOL_VERSION = '3.0';
+
+/**
+ * Memory-only device auth token for the Local PC WebSocket Bridge.
+ * Kept strictly in JS memory (never written to localStorage/sessionStorage).
+ */
+let activeBridgeAuthToken = '';
+
+export function setBridgeAuthToken(token: string): void {
+  activeBridgeAuthToken = token.trim().slice(0, 256);
+}
+
+export function hasBridgeAuthToken(): boolean {
+  return activeBridgeAuthToken.length > 0;
+}
+
+export function buildBridgeAuthHandshake(token: string = activeBridgeAuthToken): {
+  type: 'auth';
+  token: string;
+  protocolVersion: string;
+} | null {
+  const clean = token.trim();
+  if (!clean) return null;
+  return {
+    type: 'auth',
+    token: clean,
+    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+  };
+}
 
 /**
  * Checks whether a string is a syntactically valid ws:// or wss:// URL.
@@ -460,6 +488,14 @@ export function subscribeSystemTelemetry(
 
     ws.onopen = () => {
       if (disposed || socket !== ws) return;
+      const handshake = buildBridgeAuthHandshake();
+      if (handshake) {
+        try {
+          ws.send(JSON.stringify(handshake));
+        } catch {
+          callbacks.onError?.('Could not send PC bridge auth handshake.');
+        }
+      }
       callbacks.onBridgeReady?.(agentHandle);
       emitStatus(true);
     };
