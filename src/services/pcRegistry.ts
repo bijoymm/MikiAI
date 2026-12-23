@@ -73,7 +73,11 @@ export async function fetchRemotePcUrls(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const endpoint = `${workerBaseUrl.replace(/\/+$/, '')}/pc-urls`;
-    const res = await fetch(endpoint, { method: 'GET', signal: controller.signal });
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
     if (!res.ok) return {};
     const data = (await res.json()) as Partial<RemotePcRegistry> | null;
     if (!data || typeof data !== 'object') return {};

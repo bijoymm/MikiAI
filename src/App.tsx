@@ -1071,20 +1071,33 @@ export default function App() {
   }, [pushLog]);
 
   useEffect(() => {
-    if (!session) return;
     void refreshRemotePcUrls(false);
+    const intervalMs = localPcOnline ? 60000 : 10000;
     const id = window.setInterval(() => {
       void refreshRemotePcUrls(false);
-    }, 60000);
-    return () => window.clearInterval(id);
-  }, [session, refreshRemotePcUrls]);
+    }, intervalMs);
+    const onWake = () => {
+      void refreshRemotePcUrls(false);
+    };
+    window.addEventListener('online', onWake);
+    window.addEventListener('focus', onWake);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') onWake();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('online', onWake);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [localPcOnline, refreshRemotePcUrls]);
 
   const homeBridgeUrl = bridgeUrls.home;
   const officeBridgeUrl = bridgeUrls.office;
 
-  // Subscribe to Home & Office PC bridges (in 'auto' mode, connects to whichever PC is live!)
+  // Subscribe to Home & Office PC bridges (runs in both signed-in and Local Mode; auto-connects whichever PC is live!)
   useEffect(() => {
-    if (!session) return;
 
     const urlByDevice: Record<PcDeviceId, string> = {
       home: homeBridgeUrl,
@@ -1214,7 +1227,7 @@ export default function App() {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [session, pcMode, homeBridgeUrl, officeBridgeUrl, bridgeReconnectNonce, pushLog, refreshRemotePcUrls]);
+  }, [pcMode, homeBridgeUrl, officeBridgeUrl, bridgeReconnectNonce, pushLog, refreshRemotePcUrls]);
 
   const clearVoiceTimers = useCallback(() => {
     voiceTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -1702,6 +1715,7 @@ export default function App() {
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
             `- Edit/create/render/download videos in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
+            `- Navigate to ANY page or add/edit/delete items on the MIKI interface — Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio — AND switch agent AI models live (agent="app", action="navigate"|"agent_edit"|"agent_toggle"|"task_add"|"task_edit"|"task_toggle"|"task_delete"|"calendar_add"|"calendar_delete"|"memory_add"|"memory_delete"|"knowledge_add"|"knowledge_delete"|"tool_toggle"|"workflow_toggle"|"workflow_run"|"model_switch", prompt="exact request"). IMPORTANT: This works directly in the web/desktop UI even WITHOUT a PC connection! Never tell the user you cannot open pages or edit items in the MIKI interface.`,
             `- For long tasks, reassure Boss warmly in Bengali ("বস, কাজটা করছি, একটু সময় লাগছে—সাথেই থাকুন, আর কোনো কাজ থাকলে বলতে পারেন").`,
             savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
             vaultNotes ? `Agency & Project Knowledge Vault:\n${vaultNotes}` : '',
@@ -3031,8 +3045,10 @@ export default function App() {
         localPcOnline,
         adapters: {
           callGemma26b: async (prompt) => {
+            const contextualPrompt =
+              `[MIKI CAPABILITY NOTE: You are MIKI inside the MIKI AI Command Center app. Even on the web without a connected PC, MIKI's built-in UI Controller CAN open all 11 pages (Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio), add/edit/delete items on those pages, hot-swap agent AI models, switch Male/Female voice, save files to the Download Card, and edit/preview/export videos in Video Studio. Never say you cannot access or control MIKI's own pages.]\n\n${prompt}`;
             const res = await callCloudFallback(
-              prompt,
+              contextualPrompt,
               undefined,
               route.proxyEndpoint || undefined,
               {
