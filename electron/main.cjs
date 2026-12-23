@@ -179,6 +179,18 @@ function registerIpcHandlers() {
     return execFilePromise(spec.cmd, spec.args, 8000);
   });
 
+  guardedHandle('miki:open-external', async (_event, rawUrl) => {
+    if (!isSafeExternalUrl(rawUrl)) {
+      return { ok: false, output: 'Blocked: only http/https URLs can be opened.' };
+    }
+    try {
+      await shell.openExternal(String(rawUrl));
+      return { ok: true, output: `Opened ${rawUrl} in default browser.` };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Failed to open URL.' };
+    }
+  });
+
   guardedHandle('miki:run-allowed-command', async (_event, rawCommand) => {
     const cmd = String(rawCommand || '').trim();
     if (!cmd || cmd.length > 160 || SHELL_METACHAR_RE.test(cmd)) {
@@ -217,9 +229,10 @@ function registerIpcHandlers() {
     if (!payload || typeof payload !== 'object') {
       return { ok: false, output: 'Invalid GUI action payload.' };
     }
-    const action = String(payload.action || '');
+    const action = String(payload.action || '').toLowerCase();
     const x = Number.isFinite(Number(payload.x)) ? Math.max(0, Math.min(7680, Math.round(Number(payload.x)))) : 0;
     const y = Number.isFinite(Number(payload.y)) ? Math.max(0, Math.min(4320, Math.round(Number(payload.y)))) : 0;
+    const delta = Number.isFinite(Number(payload.delta)) ? Math.max(-1200, Math.min(1200, Math.round(Number(payload.delta)))) : -360;
     let script = '';
 
     if (action === 'move') {
@@ -227,23 +240,264 @@ function registerIpcHandlers() {
     } else if (action === 'click') {
       script = [
         'Add-Type -AssemblyName System.Windows.Forms',
-        `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})`,
+        x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
         'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
         '[W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0)',
+      ].filter(Boolean).join('; ');
+    } else if (action === 'right_click') {
+      script = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
+        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        '[W.U]::mouse_event(0x08,0,0,0,0); [W.U]::mouse_event(0x10,0,0,0,0)',
+      ].filter(Boolean).join('; ');
+    } else if (action === 'double_click') {
+      script = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
+        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        '[W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0); Start-Sleep -Milliseconds 60; [W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0)',
+      ].filter(Boolean).join('; ');
+    } else if (action === 'scroll') {
+      script = [
+        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        `[W.U]::mouse_event(0x0800,0,0,${delta},0)`,
       ].join('; ');
     } else if (action === 'type') {
-      const safeText = String(payload.text || '').slice(0, 200).replace(/[{}[\]()+^%~']/g, '');
-      if (!safeText) return { ok: false, output: 'No safe text provided.' };
-      script = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${safeText}')`;
+      const rawText = String(payload.text || '').slice(0, 500);
+      if (!rawText) return { ok: false, output: 'No text provided to type.' };
+      // Use base64 -> UTF-8 clipboard -> Ctrl+V so Unicode/Bengali/punctuation type reliably without injection
+      const b64 = Buffer.from(rawText, 'utf8').toString('base64');
+      script = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        `$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`,
+        '[System.Windows.Forms.Clipboard]::SetText($t)',
+        'Start-Sleep -Milliseconds 80',
+        "[System.Windows.Forms.SendKeys]::SendWait('^v')",
+      ].join('; ');
     } else if (action === 'hotkey') {
-      const safeKeys = String(payload.keys || '').slice(0, 24).replace(/[^a-zA-Z0-9+^%{}]/g, '');
+      const safeKeys = String(payload.keys || '').slice(0, 32).replace(/[^a-zA-Z0-9+^%{}]/g, '');
       if (!safeKeys) return { ok: false, output: 'No safe hotkey provided.' };
       script = `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${safeKeys}')`;
     } else {
       return { ok: false, output: `Unsupported GUI action: ${action}` };
     }
 
-    return execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
+    return execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], 10000);
+  });
+
+  guardedHandle('miki:pc-control', async (_event, controlAction) => {
+    if (process.platform !== 'win32') {
+      return { ok: false, output: 'PC hardware control requires Windows (.exe) mode.' };
+    }
+    const key = String(controlAction || '').toLowerCase().trim();
+    const scripts = {
+      volume_up: "(New-Object -ComObject WScript.Shell).SendKeys([char]175); (New-Object -ComObject WScript.Shell).SendKeys([char]175); (New-Object -ComObject WScript.Shell).SendKeys([char]175)",
+      volume_down: "(New-Object -ComObject WScript.Shell).SendKeys([char]174); (New-Object -ComObject WScript.Shell).SendKeys([char]174); (New-Object -ComObject WScript.Shell).SendKeys([char]174)",
+      volume_mute: "(New-Object -ComObject WScript.Shell).SendKeys([char]173)",
+      media_play_pause: "(New-Object -ComObject WScript.Shell).SendKeys([char]179)",
+      media_next: "(New-Object -ComObject WScript.Shell).SendKeys([char]176)",
+      media_prev: "(New-Object -ComObject WScript.Shell).SendKeys([char]177)",
+      minimize_all: "(New-Object -ComObject Shell.Application).MinimizeAll()",
+    };
+    if (key === 'lock_screen') {
+      return execFilePromise('rundll32.exe', ['user32.dll,LockWorkStation'], 5000);
+    }
+    const script = scripts[key];
+    if (!script) {
+      return { ok: false, output: `Unsupported PC control action: ${key}` };
+    }
+    const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
+    return res.ok ? { ok: true, output: `Executed ${key.replace(/_/g, ' ')}.` } : res;
+  });
+
+  guardedHandle('miki:organize-folder', async (_event, folderKey) => {
+    const root = getAllowedFolderRoot(folderKey);
+    if (!root || !fs.existsSync(root)) {
+      return { ok: false, output: 'Requested user folder is unavailable.' };
+    }
+    const CATEGORY_BY_EXT = {
+      Images: new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.heic']),
+      Videos: new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.wmv', '.flv']),
+      Audio: new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.wma']),
+      Documents: new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.md', '.csv', '.rtf']),
+      Archives: new Set(['.zip', '.rar', '.7z', '.tar', '.gz']),
+      Installers: new Set(['.exe', '.msi', '.msix', '.dmg', '.apk']),
+      Code: new Set(['.js', '.ts', '.tsx', '.jsx', '.py', '.html', '.css', '.json', '.yml', '.yaml', '.sql', '.sh']),
+    };
+    const pickCategory = (ext) => {
+      for (const [cat, set] of Object.entries(CATEGORY_BY_EXT)) {
+        if (set.has(ext)) return cat;
+      }
+      return 'Others';
+    };
+    try {
+      const entries = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isFile() && !d.isSymbolicLink());
+      const counts = {};
+      let moved = 0;
+      for (const entry of entries) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (ext === '.crdownload' || ext === '.part' || ext === '.tmp') continue;
+        const cat = pickCategory(ext);
+        const destDir = path.join(root, cat);
+        if (!destDir.startsWith(path.resolve(root) + path.sep)) continue;
+        if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+        const srcPath = path.join(root, entry.name);
+        let destPath = path.join(destDir, entry.name);
+        if (fs.existsSync(destPath)) {
+          const base = path.basename(entry.name, ext);
+          let idx = 1;
+          while (fs.existsSync(destPath) && idx < 500) {
+            destPath = path.join(destDir, `${base} (${idx})${ext}`);
+            idx += 1;
+          }
+        }
+        fs.renameSync(srcPath, destPath);
+        counts[cat] = (counts[cat] || 0) + 1;
+        moved += 1;
+      }
+      const breakdown = Object.entries(counts)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      return {
+        ok: true,
+        output: moved > 0 ? `Organized ${moved} file(s) in ${folderKey} (${breakdown}).` : `No loose files to organize in ${folderKey}.`,
+        data: { moved, counts },
+      };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Folder organize failed.' };
+    }
+  });
+
+  function isBlockedPrivateHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return true;
+    if (h === 'localhost' || h === '::1' || h.endsWith('.local')) return true;
+    if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+    const m172 = h.match(/^172\.(\d+)\./);
+    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+    return false;
+  }
+
+  function decodeHtmlEntities(str) {
+    return String(str || '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  guardedHandle('miki:live-search', async (_event, rawQuery) => {
+    const query = String(rawQuery || '').trim().slice(0, 200);
+    if (!query) return { ok: false, output: 'Empty search query.' };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html',
+        },
+      });
+      const html = await res.text();
+      const results = [];
+      const blockRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/div>)?/gi;
+      let match;
+      while ((match = blockRe.exec(html)) && results.length < 6) {
+        let link = decodeHtmlEntities(match[1]);
+        const uddg = link.match(/uddg=([^&]+)/);
+        if (uddg) link = decodeURIComponent(uddg[1]);
+        const title = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ''));
+        const snippet = decodeHtmlEntities((match[3] || match[4] || '').replace(/<[^>]+>/g, ''));
+        if (title && /^https?:\/\//i.test(link)) {
+          results.push({ title, url: link, snippet });
+        }
+      }
+      if (!results.length) {
+        // Wikipedia fallback for factual lookups
+        const wikiRes = await fetch(
+          `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query)}`,
+          { signal: controller.signal }
+        );
+        if (wikiRes.ok) {
+          const wiki = await wikiRes.json();
+          if (wiki?.extract) {
+            results.push({
+              title: String(wiki.title || query),
+              url: String(wiki.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(query)}`),
+              snippet: String(wiki.extract).slice(0, 320),
+            });
+          }
+        }
+      }
+      const formatted = results
+        .map((r, i) => `${i + 1}. ${r.title}\n   ${r.snippet}\n   ${r.url}`)
+        .join('\n\n');
+      return {
+        ok: results.length > 0,
+        output: results.length > 0 ? formatted : `No live web results found for "${query}".`,
+        data: { results },
+      };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Live search failed.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  guardedHandle('miki:live-read', async (_event, rawUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl || '').trim());
+    } catch {
+      return { ok: false, output: 'Invalid URL.' };
+    }
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || isBlockedPrivateHost(parsed.hostname)) {
+      return { ok: false, output: 'Blocked: only public http/https pages can be read.' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,text/plain',
+        },
+      });
+      const contentType = String(res.headers.get('content-type') || '');
+      if (!/text|html|xml|json/i.test(contentType)) {
+        return { ok: false, output: `Unsupported content type: ${contentType}` };
+      }
+      const raw = (await res.text()).slice(0, 400_000);
+      const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : parsed.hostname;
+      const cleaned = decodeHtmlEntities(
+        raw
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+          .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
+          .replace(/<(br|p|div|li|h[1-6]|tr)[^>]*>/gi, '\n')
+          .replace(/<[^>]+>/g, ' ')
+      ).slice(0, 6000);
+      return {
+        ok: cleaned.length > 0,
+        output: `${title}\n${parsed.toString()}\n\n${cleaned.slice(0, 3500)}`,
+        data: { title, url: parsed.toString(), text: cleaned },
+      };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Failed to read webpage.' };
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   guardedHandle('miki:list-files', async (_event, folderKey, query) => {
@@ -368,6 +622,11 @@ function registerIpcHandlers() {
   guardedHandle('miki:video-render-remotion', async (_event, spec) =>
     desktopVideoEngine
       ? desktopVideoEngine.renderRemotionNative(spec)
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
+  guardedHandle('miki:video-convert-mp4', async (_event, payload) =>
+    desktopVideoEngine
+      ? desktopVideoEngine.convertWebmBufferToMp4(payload)
       : { ok: false, output: 'Video engine unavailable.' }
   );
   guardedHandle('miki:video-cancel', async () =>

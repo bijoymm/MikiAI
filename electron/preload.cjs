@@ -11,9 +11,14 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
   platform: process.platform,
   getTelemetry: () => ipcRenderer.invoke('miki:get-telemetry'),
   openAllowedApp: (appKey) => ipcRenderer.invoke('miki:open-app', appKey),
+  openExternal: (url) => ipcRenderer.invoke('miki:open-external', url),
   runAllowedCommand: (command) => ipcRenderer.invoke('miki:run-allowed-command', command),
   captureScreenBase64: () => ipcRenderer.invoke('miki:capture-screen'),
   guiAction: (payload) => ipcRenderer.invoke('miki:gui-action', payload),
+  pcControl: (action) => ipcRenderer.invoke('miki:pc-control', action),
+  organizeFolder: (folder) => ipcRenderer.invoke('miki:organize-folder', folder),
+  liveSearch: (query) => ipcRenderer.invoke('miki:live-search', query),
+  liveRead: (url) => ipcRenderer.invoke('miki:live-read', url),
   listUserFiles: (folder, query) => ipcRenderer.invoke('miki:list-files', folder, query),
   readUserTextFile: (folder, filename) => ipcRenderer.invoke('miki:read-file', folder, filename),
   writeUserTextFile: (folder, filename, content) =>
@@ -38,6 +43,7 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
     pickSource: () => ipcRenderer.invoke('miki:video-pick-source'),
     renderFfmpeg: (spec) => ipcRenderer.invoke('miki:video-render-ffmpeg', spec),
     renderRemotion: (spec) => ipcRenderer.invoke('miki:video-render-remotion', spec),
+    convertToMp4: (payload) => ipcRenderer.invoke('miki:video-convert-mp4', payload),
     cancel: () => ipcRenderer.invoke('miki:video-cancel'),
     reveal: (outputPath) => ipcRenderer.invoke('miki:video-reveal', outputPath),
     onProgress: (callback) => {

@@ -12,10 +12,26 @@ export interface VideoResolutionSpec {
   crf: number;
 }
 
+export type VideoSceneVisualKind = 'hero' | 'stats' | 'features' | 'timeline' | 'cta';
+
+export interface VideoScene {
+  id: string;
+  label: string;
+  headline: string;
+  body: string;
+  bullets?: string[];
+  accentMetric?: string;
+  accentLabel?: string;
+  visualKind: VideoSceneVisualKind;
+}
+
 export interface VideoProjectSpec {
   title: string;
   subtitle: string;
   badgeText: string;
+  topic?: string;
+  scenes?: VideoScene[];
+  outputFormat?: 'mp4' | 'webm';
   resolution: VideoResolutionKey;
   aspect: VideoAspectKey;
   durationSec: number;
@@ -73,7 +89,10 @@ export interface VideoCommandIntent {
   trimEndSec?: number;
   title?: string;
   subtitle?: string;
+  topic?: string;
+  scenes?: VideoScene[];
   theme?: VideoThemeKey;
+  outputFormat?: 'mp4' | 'webm';
   summary: string;
 }
 
@@ -128,13 +147,50 @@ export const THEME_PALETTES: Record<
   },
 };
 
+export const DEFAULT_VIDEO_SCENES: VideoScene[] = [
+  {
+    id: 'scene-hero',
+    label: 'INTRO',
+    headline: 'Future of Smart Automation',
+    body: 'Turn any idea or topic into a crisp multi-scene MP4 motion video.',
+    visualKind: 'hero',
+  },
+  {
+    id: 'scene-stats',
+    label: 'IMPACT',
+    headline: 'Built for Speed & Clarity',
+    body: 'Render sharp 1080p, 2K, or 4K visuals ready for YouTube, Reels, and Shorts.',
+    accentMetric: '4K',
+    accentLabel: 'ULTRA HD OUTPUT',
+    visualKind: 'stats',
+  },
+  {
+    id: 'scene-features',
+    label: 'HIGHLIGHTS',
+    headline: 'Custom Storyboard Every Time',
+    body: 'Unique scenes tailored directly to the topic you ask for.',
+    bullets: ['Dynamic Headline & Hook', 'Data Visuals & Highlights', 'Clean Call-to-Action Outro'],
+    visualKind: 'features',
+  },
+  {
+    id: 'scene-cta',
+    label: 'OUTRO',
+    headline: 'Create Your Next Story',
+    body: 'Enter any topic and hit Render MP4 to export directly to Downloads.',
+    visualKind: 'cta',
+  },
+];
+
 export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
-  title: 'MIKI AI Studio',
-  subtitle: 'Voice-controlled motion rendering across Web & Desktop',
-  badgeText: 'MIKI · STUDIO',
+  title: 'Future of Smart Automation',
+  subtitle: 'Turn any idea or topic into a crisp multi-scene MP4 motion video.',
+  badgeText: 'TOPIC · STORY',
+  topic: 'Future of Smart Automation',
+  scenes: DEFAULT_VIDEO_SCENES,
+  outputFormat: 'mp4',
   resolution: '1080p',
   aspect: 'landscape',
-  durationSec: 8,
+  durationSec: 12,
   fps: 30,
   theme: 'cyber',
   sourcePath: null,
@@ -360,6 +416,355 @@ export function parseFfmpegDurationSeconds(stderrLine: string): number | null {
 }
 
 /**
+ * Extracts a clean topic phrase from natural-language EN/Banglish/BN video prompts.
+ * Example: "AI future niye ekta 4k video banao" -> "AI future"
+ */
+export function extractVideoTopic(rawInput: string): string {
+  const original = String(rawInput ?? '').trim();
+  const quoted = original.match(/(?:about|on|topic|title|text|caption|niye|নিয়ে|বিষয়ে)\s*(?:is|as|:|=)?\s*["'“”]([^"'“”]{2,80})["'“”]/i);
+  if (quoted) return quoted[1].trim();
+
+  // Pattern: "<topic> niye/নিয়ে ..."
+  const bnAbout = original.match(/^(.{2,72}?)\s+(?:niye|diye|somporke|bishoye|নিয়ে|দিয়ে|সম্পর্কে|বিষয়ে)\b/i);
+  if (bnAbout) {
+    const cleaned = cleanTopicTokens(bnAbout[1]);
+    if (cleaned.length >= 2) return cleaned;
+  }
+
+  // Pattern: "... about/on/for <topic>"
+  const enAbout = original.match(/\b(?:about|on|regarding|for|showing|promo\s+for)\s+(.+)$/i);
+  if (enAbout) {
+    const cleaned = cleanTopicTokens(enAbout[1]);
+    if (cleaned.length >= 2) return cleaned;
+  }
+
+  const fallback = cleanTopicTokens(original);
+  return fallback.length >= 3 ? fallback : '';
+}
+
+function cleanTopicTokens(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\b(4k|2160p?|2k|1440p?|1080p?|720p?|full\s*hd|uhd|qhd|fhd|hd)\b/gi, ' ')
+    .replace(/\b(landscape|portrait|vertical|horizontal|square|reel|reels|short|shorts|tiktok|youtube|16\s*[:x]\s*9|9\s*[:x]\s*16|1\s*[:x]\s*1)\b/gi, ' ')
+    .replace(/\b(mp4|webm|format|render|export|download|downlod|save|to|downloads?|folder|preview|proview|code)\b/gi, ' ')
+    .replace(/\b(make|create|generate|edit|build|please|give|me|a|an|the|this|ekta|ekti|amake|kore|dao|daw|koro|banao|banano|baniye|banaw|banate|video|vid|vdo|in|with|and|from|niye|diye)\b/gi, ' ')
+    .replace(/ভিডিও|রিল|শর্টস|বানাও|বানাতে|বানিয়ে|করে|দাও|একটা|একটি|ডাউনলোড|রেন্ডার|প্রিভিউ|কোড|পোর্ট্রেট|ল্যান্ডস্কেপ|৪কে|২কে|এমপি৪|সেভ|করো|ফোল্ডারে/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:sec|secs|second|seconds|s|x)\b/gi, ' ')
+    .replace(/[.,!?;:"'“”()[\]{}|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+}
+
+/**
+ * Generates a real 4-scene, topic-tailored storyboard with NO MIKI avatar orb.
+ * Works instantaneously offline inside Windows .exe and on Web.
+ */
+export function buildTopicStoryboard(
+  rawTopic: string,
+  preferredTheme?: VideoThemeKey
+): {
+  title: string;
+  subtitle: string;
+  badgeText: string;
+  theme: VideoThemeKey;
+  scenes: VideoScene[];
+} {
+  const topic = (rawTopic || 'Modern Story').trim();
+  const displayTopic = topic.charAt(0).toUpperCase() + topic.slice(1);
+  const low = topic.toLowerCase();
+
+  let theme: VideoThemeKey = preferredTheme ?? 'cyber';
+  let badgeText = displayTopic.toUpperCase().slice(0, 22);
+  let scenes: VideoScene[];
+
+  if (/\b(travel|tour|bangladesh|nature|beach|coxs|cox|sylhet|mountain|trip|vlog|river|sea)\b|ভ্রমণ|বাংলাদেশ|প্রকৃতি|সমুদ্র|পাহাড়/i.test(low)) {
+    theme = preferredTheme ?? 'emerald';
+    badgeText = 'TRAVEL · GUIDE';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'DESTINATION',
+        headline: displayTopic,
+        body: 'Breathtaking landscapes, vibrant culture, and unforgettable moments.',
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'TOP SPOTS',
+        headline: 'Must-Visit Highlights',
+        body: `Discover the signature views and experiences of ${displayTopic}.`,
+        bullets: ['Golden-Hour Scenic Views', 'Local Food & Street Culture', 'Hidden Gems & Photo Trails'],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-3',
+        label: 'JOURNEY',
+        headline: 'Plan Your Perfect Route',
+        body: 'Smooth day-by-day itinerary crafted for effortless exploration.',
+        bullets: ['Morning Exploration', 'Local Cuisine Break', 'Sunset Viewpoint Finale'],
+        visualKind: 'timeline',
+      },
+      {
+        id: 'sc-4',
+        label: 'EXPLORE',
+        headline: `Experience ${displayTopic}`,
+        body: 'Save this guide and share your next adventure.',
+        visualKind: 'cta',
+      },
+    ];
+  } else if (/\b(coffee|food|restaurant|cafe|burger|pizza|recipe|cook|tea|bakery|biryani|kitchen)\b|খাবার|কফি|রেস্টুরেন্ট|রেসিপি|বিরিয়ানি/i.test(low)) {
+    theme = preferredTheme ?? 'amber';
+    badgeText = 'TASTE · SPECIAL';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'FEATURED',
+        headline: displayTopic,
+        body: 'Rich aroma, bold flavors, and crafted fresh every single day.',
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'SIGNATURE',
+        headline: 'Why Everyone Loves It',
+        body: 'Quality ingredients prepared to perfection.',
+        bullets: ['Handpicked Fresh Ingredients', 'Signature Chef Recipe', 'Served Hot & Fast'],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-3',
+        label: 'POPULARITY',
+        headline: 'Customer Favorite Choice',
+        body: `Rated top pick for ${displayTopic} lovers across town.`,
+        accentMetric: '4.9★',
+        accentLabel: 'TOP RATED',
+        visualKind: 'stats',
+      },
+      {
+        id: 'sc-4',
+        label: 'ORDER NOW',
+        headline: 'Taste It Today',
+        body: `Don't miss out on ${displayTopic} — visit or order now.`,
+        visualKind: 'cta',
+      },
+    ];
+  } else if (/\b(business|marketing|sales|startup|brand|promo|product|launch|shop|store|agency|ecommerce|offer|discount)\b|ব্যবসা|মার্কেটিং|প্রোমো|অফার|শপ/i.test(low)) {
+    theme = preferredTheme ?? 'amber';
+    badgeText = 'PROMO · LAUNCH';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'SPOTLIGHT',
+        headline: displayTopic,
+        body: 'Built to capture attention and convert viewers into customers.',
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'RESULTS',
+        headline: 'Performance That Scales',
+        body: `Turn ${displayTopic} into measurable growth and higher engagement.`,
+        accentMetric: '3.2×',
+        accentLabel: 'FASTER GROWTH',
+        visualKind: 'stats',
+      },
+      {
+        id: 'sc-3',
+        label: 'KEY BENEFITS',
+        headline: 'Everything Your Audience Needs',
+        body: 'Clear value delivered in seconds.',
+        bullets: ['Standout Visual Identity', 'Trusted Quality & Support', 'Instant Call to Action'],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-4',
+        label: 'TAKE ACTION',
+        headline: `Launch ${displayTopic}`,
+        body: 'Connect today and unlock your next milestone.',
+        visualKind: 'cta',
+      },
+    ];
+  } else if (/\b(learn|course|tutorial|tips|guide|how\s+to|study|exam|education|lesson|english|math|career|skill)\b|শিক্ষা|টিপস|কোর্স|টিউটোরিয়াল|পড়াশোনা/i.test(low)) {
+    theme = preferredTheme ?? 'violet';
+    badgeText = 'LEARN · GUIDE';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'LESSON',
+        headline: displayTopic,
+        body: 'Simple, structured steps you can apply immediately.',
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'ROADMAP',
+        headline: 'Step-by-Step Path',
+        body: `Master ${displayTopic} with clarity and zero overwhelm.`,
+        bullets: ['Step 1: Core Foundations', 'Step 2: Real Practice', 'Step 3: Build & Review'],
+        visualKind: 'timeline',
+      },
+      {
+        id: 'sc-3',
+        label: 'KEY TIPS',
+        headline: 'What Makes the Difference',
+        body: 'Focus on consistent daily execution.',
+        bullets: ['Keep Notes Concise', 'Practice Active Recall', 'Track Weekly Progress'],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-4',
+        label: 'NEXT STEP',
+        headline: 'Start Learning Today',
+        body: `Bookmark this guide on ${displayTopic} and keep growing.`,
+        visualKind: 'cta',
+      },
+    ];
+  } else if (/\b(ai|tech|coding|code|software|app|robot|future|cyber|cloud|web|data|crypto|space|science)\b|এআই|টেক|ভবিষ্যৎ|কোডিং|সফটওয়্যার|বিজ্ঞান/i.test(low)) {
+    theme = preferredTheme ?? 'cyber';
+    badgeText = 'TECH · INSIGHT';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'FUTURE FOCUS',
+        headline: displayTopic,
+        body: 'How modern innovation is reshaping work, speed, and creativity.',
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'MOMENTUM',
+        headline: 'Accelerating Adoption',
+        body: `Rapid breakthroughs are turning ${displayTopic} into everyday reality.`,
+        accentMetric: '10×',
+        accentLabel: 'EFFICIENCY GAIN',
+        visualKind: 'stats',
+      },
+      {
+        id: 'sc-3',
+        label: 'BREAKTHROUGHS',
+        headline: 'Three Shifts to Watch',
+        body: 'What leaders and builders are focusing on right now.',
+        bullets: ['Smarter Autonomous Workflows', 'Real-Time Insights & Speed', 'Human-Centered Design'],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-4',
+        label: 'STAY AHEAD',
+        headline: `Ready for ${displayTopic}?`,
+        body: 'Follow for more breakdowns and practical builds.',
+        visualKind: 'cta',
+      },
+    ];
+  } else {
+    theme = preferredTheme ?? 'cyber';
+    badgeText = 'FEATURE · STORY';
+    scenes = [
+      {
+        id: 'sc-1',
+        label: 'INTRO',
+        headline: displayTopic,
+        body: `A crisp visual breakdown exploring what makes ${displayTopic} stand out.`,
+        visualKind: 'hero',
+      },
+      {
+        id: 'sc-2',
+        label: 'HIGHLIGHTS',
+        headline: `Inside ${displayTopic}`,
+        body: 'Three essential points presented cleanly.',
+        bullets: [
+          `Core Idea of ${displayTopic}`,
+          'Why It Matters Right Now',
+          'Practical Takeaways Ahead',
+        ],
+        visualKind: 'features',
+      },
+      {
+        id: 'sc-3',
+        label: 'TIMELINE',
+        headline: 'How It Comes Together',
+        body: 'From spark to final result.',
+        bullets: ['01 · Discover the Vision', '02 · Focus on Key Value', '03 · Take the Next Step'],
+        visualKind: 'timeline',
+      },
+      {
+        id: 'sc-4',
+        label: 'WRAP UP',
+        headline: displayTopic,
+        body: 'Thanks for watching — explore more stories anytime.',
+        visualKind: 'cta',
+      },
+    ];
+  }
+
+  return {
+    title: displayTopic,
+    subtitle: scenes[0].body,
+    badgeText,
+    theme,
+    scenes,
+  };
+}
+
+/**
+ * Safely parses an AI-generated JSON storyboard reply into validated VideoScenes.
+ * Returns null if the AI reply does not contain a valid scenes array.
+ */
+export function parseAiStoryboardJson(
+  rawText: string
+): { title?: string; badgeText?: string; theme?: VideoThemeKey; scenes: VideoScene[] } | null {
+  const txt = String(rawText ?? '');
+  const jsonMatch = txt.match(/```(?:json)?\s*([\s\S]*?)```/i) || txt.match(/(\{[\s\S]*"scenes"[\s\S]*\})/);
+  if (!jsonMatch) return null;
+  try {
+    const parsed = JSON.parse(jsonMatch[1]) as {
+      title?: unknown;
+      badgeText?: unknown;
+      theme?: unknown;
+      scenes?: unknown;
+    };
+    const rawScenes = parsed.scenes;
+    if (!Array.isArray(rawScenes) || rawScenes.length < 2) return null;
+    const allowedKinds: VideoSceneVisualKind[] = ['hero', 'stats', 'features', 'timeline', 'cta'];
+    const allowedThemes: VideoThemeKey[] = ['cyber', 'emerald', 'violet', 'amber'];
+    const scenes: VideoScene[] = rawScenes.slice(0, 6).map((item, idx) => {
+      const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const rawKind = String(s.visualKind || 'hero') as VideoSceneVisualKind;
+      const visualKind: VideoSceneVisualKind = allowedKinds.includes(rawKind)
+        ? rawKind
+        : idx === 0
+          ? 'hero'
+          : idx === rawScenes.length - 1
+            ? 'cta'
+            : 'features';
+      return {
+        id: `ai-sc-${idx + 1}`,
+        label: String(s.label || `SCENE ${idx + 1}`).slice(0, 24).toUpperCase(),
+        headline: String(s.headline || 'Highlight').slice(0, 80),
+        body: String(s.body || '').slice(0, 140),
+        bullets: Array.isArray(s.bullets)
+          ? s.bullets.slice(0, 4).map((b) => String(b).slice(0, 64))
+          : undefined,
+        accentMetric: typeof s.accentMetric === 'string' ? s.accentMetric.slice(0, 16) : undefined,
+        accentLabel: typeof s.accentLabel === 'string' ? s.accentLabel.slice(0, 28) : undefined,
+        visualKind,
+      };
+    });
+    const theme = allowedThemes.includes(String(parsed.theme) as VideoThemeKey)
+      ? (String(parsed.theme) as VideoThemeKey)
+      : undefined;
+    return {
+      title: typeof parsed.title === 'string' ? parsed.title.slice(0, 80) : undefined,
+      badgeText: typeof parsed.badgeText === 'string' ? parsed.badgeText.slice(0, 28) : undefined,
+      theme,
+      scenes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Natural-language video editing & rendering command parser.
  * Supports English, Banglish, and Bengali phrases.
  */
@@ -368,20 +773,24 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   const lower = text.toLowerCase();
 
   const videoKeyword =
-    /\b(video|vid|reel|reels|short|shorts|tiktok|remotion|ffmpeg|render|export|edit\s+video|make\s+video|video\s+studio)\b|ভিডিও|রিল|শর্টস|এডিট|রেন্ডার/i.test(
+    /\b(video|vid|vdo|reel|reels|short|shorts|tiktok|remotion|ffmpeg|render|export|edit\s+video|make\s+video|video\s+studio|banao|banano|baniye|banaw|banate)\b|ভিডিও|রিল|শর্টস|এডিট|রেন্ডার|বানাও|বানাতে|বানিয়ে/i.test(
       text
     );
-  const resKeyword = /\b(4k|2160p|2k|1440p|1080p|full\s*hd|720p)\b/i.test(text);
+  const resKeyword = /\b(4k|2160p?|2k|1440p?|1080p?|full\s*hd|720p?)\b|৪কে|২কে/i.test(text);
+  const previewOrCodeKeyword =
+    /\b(preview|proview|play|code|scene|template)\b|প্রিভিউ|প্লে|কোড/i.test(text);
   const downloadKeyword =
-    /\b(download|save\s+to\s+downloads|downloads\s+folder)\b|ডাউনলোড/i.test(text);
+    /\b(download|downlod|save\s+to\s+downloads|downloads?\s+folder|export|render)\b|ডাউনলোড|এক্সপোর্ট|রেন্ডার/i.test(
+      text
+    );
 
-  if (!videoKeyword && !(resKeyword && downloadKeyword)) {
+  if (!videoKeyword && !(resKeyword && (downloadKeyword || previewOrCodeKeyword))) {
     return { matched: false, autoRender: false, openStudio: false, summary: '' };
   }
 
   let resolution: VideoResolutionKey | undefined;
-  if (/\b(4k|2160p|uhd)\b|৪কে/i.test(text)) resolution = '4k';
-  else if (/\b(2k|1440p|qhd)\b|২কে/i.test(text)) resolution = '2k';
+  if (/\b(4k|2160p?|uhd)\b|৪কে/i.test(text)) resolution = '4k';
+  else if (/\b(2k|1440p?|qhd)\b|২কে/i.test(text)) resolution = '2k';
   else if (/\b(1080p?|full\s*hd|fhd)\b/i.test(text)) resolution = '1080p';
   else if (/\b(720p?|hd)\b/i.test(text)) resolution = '720p';
 
@@ -397,7 +806,7 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   let durationSec: number | undefined;
   const durMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:sec|secs|second|seconds|s|সেকেন্ড)\b/i);
   if (durMatch) {
-    durationSec = Math.round(clampNumber(Number(durMatch[1]), 2, 120, 8));
+    durationSec = Math.round(clampNumber(Number(durMatch[1]), 4, 120, 12));
   }
 
   let speed: number | undefined;
@@ -435,27 +844,54 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   else if (/\b(gold|amber|orange)\b/i.test(lower)) theme = 'amber';
   else if (/\b(blue|cyan|cyber)\b/i.test(lower)) theme = 'cyber';
 
+  let outputFormat: 'mp4' | 'webm' | undefined;
+  if (/\bwebm\b/i.test(lower)) outputFormat = 'webm';
+  else if (/\bmp4\b|এমপি৪/i.test(text)) outputFormat = 'mp4';
+
   let title: string | undefined;
+  let subtitle: string | undefined;
+  let badgeTextTopic: string | undefined;
+  let scenes: VideoScene[] | undefined;
+
   const quotedTitle = text.match(/(?:title|text|caption|headline|নাম|টাইটেল)\s*(?:is|as|:|=)?\s*["'“”]([^"'“”]{2,64})["'“”]/i);
   if (quotedTitle) {
     title = quotedTitle[1].trim();
   }
 
+  const extractedTopic = extractVideoTopic(text);
+  const topic = title || extractedTopic;
+  if (topic) {
+    const board = buildTopicStoryboard(topic, theme);
+    title = title || board.title;
+    subtitle = board.subtitle;
+    theme = theme || board.theme;
+    scenes = board.scenes;
+    badgeTextTopic = board.badgeText;
+    void badgeTextTopic;
+  }
+
+  const wantsPreviewOnly =
+    previewOrCodeKeyword &&
+    !/\b(render|export|download|downlod|save|save\s+to\s+downloads)\b|ডাউনলোড|সেভ|রেন্ডার|এক্সপোর্ট/i.test(
+      text
+    );
   const autoRender =
-    /\b(render|export|download|save|save\s+to\s+downloads|make\s+and\s+download|rakho|dao)\b|ডাউনলোড|সেভ|রেন্ডার|এক্সপোর্ট|বানাও|করে\s*দাও/i.test(
+    !wantsPreviewOnly &&
+    /\b(render|export|download|downlod|save|save\s+to\s+downloads|make\s+and\s+download|rakho|dao|banao|baniye|banaw|banate)\b|ডাউনলোড|সেভ|রেন্ডার|এক্সপোর্ট|বানাও|বানাতে|বানিয়ে|করে\s*দাও/i.test(
       text
     );
 
   const parts: string[] = [];
+  if (topic) parts.push(`Topic "${topic}"`);
   if (resolution) parts.push(RESOLUTION_LABELS[resolution]);
   if (aspect) parts.push(ASPECT_LABELS[aspect]);
+  if (outputFormat) parts.push(outputFormat.toUpperCase());
   if (durationSec) parts.push(`${durationSec}s`);
   if (speed && speed !== 1) parts.push(`${speed}x`);
   if (muteAudio) parts.push('Muted');
   if (trimStartSec !== undefined && trimEndSec !== undefined) {
     parts.push(`Trim ${trimStartSec}s–${trimEndSec}s`);
   }
-  if (title) parts.push(`Title "${title}"`);
 
   return {
     matched: true,
@@ -469,7 +905,11 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
     trimStartSec,
     trimEndSec,
     title,
+    subtitle,
+    topic: topic || undefined,
+    scenes,
     theme,
+    outputFormat,
     summary: parts.length > 0 ? parts.join(' · ') : 'Open Video Studio',
   };
 }

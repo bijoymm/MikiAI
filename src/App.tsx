@@ -26,6 +26,12 @@ import {
   verifyStoredCommandPin,
 } from './services/commandPin';
 import { parseUiCommand } from './services/uiCommandParser';
+import {
+  buildLiveStatusReply,
+  detectDirectDesktopPcCommand,
+  detectLiveStatusQuery,
+  executeDesktopPcCommand,
+} from './services/desktopControl';
 import { UpdateCenterModal } from './components/UpdateCenterModal';
 import { VoiceLockModal } from './components/VoiceLockModal';
 import {
@@ -71,6 +77,7 @@ import {
 import { ProgressNarrator } from './services/progressNarrator';
 import {
   DEFAULT_VIDEO_SPEC,
+  parseAiStoryboardJson,
   parseVideoCommandIntent,
   type VideoEngineStatus,
   type VideoProjectSpec,
@@ -386,7 +393,12 @@ export default function App() {
   const [bridgeUrlOverrides, setBridgeUrlOverrides] = useState<Partial<PcBridgeUrls>>(() =>
     loadBridgeUrlOverrides()
   );
-  const [localPcOnline, setLocalPcOnline] = useState(false);
+  const [localPcOnline, setLocalPcOnline] = useState(
+    () => typeof window !== 'undefined' && Boolean(window.mikiDesktop)
+  );
+  const electronDesktopOnlineRef = useRef<boolean>(
+    typeof window !== 'undefined' && Boolean(window.mikiDesktop)
+  );
   const [bridgeVersion, setBridgeVersion] = useState<string | undefined>(undefined);
   const [bridgeReconnectNonce, setBridgeReconnectNonce] = useState(0);
   const [latestPreviewItem, setLatestPreviewItem] = useState<PreviewItem | null>(null);
@@ -425,6 +437,23 @@ export default function App() {
   }, [videoSpec]);
   const [videoEngineStatus, setVideoEngineStatus] = useState<VideoEngineStatus | null>(null);
   const [activeVideoJob, setActiveVideoJob] = useState<VideoRenderJob | null>(null);
+  const activeVideoJobRef = useRef<VideoRenderJob | null>(null);
+  useEffect(() => {
+    activeVideoJobRef.current = activeVideoJob;
+  }, [activeVideoJob]);
+  const updateStatusRef = useRef<UpdateStatus>(updateStatus);
+  useEffect(() => {
+    updateStatusRef.current = updateStatus;
+  }, [updateStatus]);
+  const updateProgressRef = useRef<DownloadProgressSnapshot | null>(updateProgress);
+  useEffect(() => {
+    updateProgressRef.current = updateProgress;
+  }, [updateProgress]);
+  const updateEvaluationRef = useRef<UpdateEvaluation | null>(updateEvaluation);
+  useEffect(() => {
+    updateEvaluationRef.current = updateEvaluation;
+  }, [updateEvaluation]);
+  const [dismissedGlobalJobId, setDismissedGlobalJobId] = useState<string | null>(null);
   const browserExportAbortRef = useRef<AbortController | null>(null);
   const [activeTaskLabels, setActiveTaskLabels] = useState<string[]>([]);
   const narratorRef = useRef<ProgressNarrator | null>(null);
@@ -776,7 +805,11 @@ export default function App() {
       try {
         const snap = await window.mikiDesktop!.getTelemetry();
         if (disposed) return;
+        electronDesktopOnlineRef.current = true;
         setLocalPcOnline(true);
+        setProviders((list) =>
+          list.map((p) => (p.id === 'ollama-14b' ? { ...p, status: 'connected' } : p))
+        );
         setTelemetry((prev) => ({
           ...prev,
           cpuPercent: snap.cpuPercent,
@@ -1122,7 +1155,8 @@ export default function App() {
               ? 'home'
               : null;
 
-      const isAnyOnline = nextOnlineDevice !== null;
+      const desktopNativeOnline = electronDesktopOnlineRef.current;
+      const isAnyOnline = nextOnlineDevice !== null || desktopNativeOnline;
       setLocalPcOnline(isAnyOnline);
       if (nextOnlineDevice) {
         setActivePc(nextOnlineDevice);
@@ -1149,6 +1183,12 @@ export default function App() {
             'OK',
             'MIKI',
             `${PC_DEVICE_LABELS[nextOnlineDevice]} Online (Live) — auto-connected.`
+          );
+        } else if (desktopNativeOnline) {
+          pushLog(
+            'OK',
+            'MIKI',
+            'Desktop Native PC Control (.exe) Online — auto-connected.'
           );
         } else {
           pushLog(
@@ -1471,57 +1511,79 @@ export default function App() {
         `${spec.resolution.toUpperCase()} ${spec.aspect} ভিডিও রেন্ডার`
       );
 
+      setDismissedGlobalJobId(null);
+
       if (chosenEngine === 'ffmpeg' && isElectron && window.mikiDesktop?.video) {
         const res = await window.mikiDesktop.video.renderFfmpeg({ ...spec });
         if (!res.ok) {
-          narratorRef.current?.finish('video-render');
-          setActiveVideoJob({
-            id: `ff-err-${Date.now()}`,
-            engine: 'ffmpeg',
-            status: 'error',
-            progress: 0,
-            stage: res.output,
-            resolution: spec.resolution,
-            aspect: spec.aspect,
-            error: res.output,
-            startedAt: Date.now(),
-          });
-          pushLog('WARN', 'Video Studio', res.output);
+          pushLog('WARN', 'Video Studio', `FFmpeg fallback: ${res.output}`);
+          pushVideoActivity('render', `FFmpeg চালু হয়নি (${res.output}) — সরাসরি WebM এক্সপোর্টে যাচ্ছি...`);
+          if (mode !== 'auto') {
+            narratorRef.current?.finish('video-render');
+            setActiveVideoJob({
+              id: `ff-err-${Date.now()}`,
+              engine: 'ffmpeg',
+              status: 'error',
+              progress: 0,
+              stage: res.output,
+              resolution: spec.resolution,
+              aspect: spec.aspect,
+              error: res.output,
+              startedAt: Date.now(),
+            });
+            return;
+          }
+        } else {
+          return;
         }
-        return;
       }
 
       if (chosenEngine === 'remotion' && isElectron && window.mikiDesktop?.video) {
         const res = await window.mikiDesktop.video.renderRemotion({ ...spec });
         if (!res.ok) {
-          narratorRef.current?.finish('video-render');
-          setActiveVideoJob({
-            id: `rm-err-${Date.now()}`,
-            engine: 'remotion',
-            status: 'error',
-            progress: 0,
-            stage: res.output,
-            resolution: spec.resolution,
-            aspect: spec.aspect,
-            error: res.output,
-            startedAt: Date.now(),
-          });
-          pushLog('WARN', 'Video Studio', res.output);
+          pushLog('WARN', 'Video Studio', `Native Remotion fallback: ${res.output}`);
+          pushVideoActivity('render', `Native Remotion প্রস্তুত নয় (${res.output}) — সরাসরি WebM এক্সপোর্টে যাচ্ছি...`);
+          if (mode !== 'auto') {
+            narratorRef.current?.finish('video-render');
+            setActiveVideoJob({
+              id: `rm-err-${Date.now()}`,
+              engine: 'remotion',
+              status: 'error',
+              progress: 0,
+              stage: res.output,
+              resolution: spec.resolution,
+              aspect: spec.aspect,
+              error: res.output,
+              startedAt: Date.now(),
+            });
+            return;
+          }
+        } else {
+          return;
         }
-        return;
       }
 
-      // Real browser Canvas + MediaRecorder WebM export (works on Web, Cloudflare, Android & Desktop)
+      const wantsMp4ViaFfmpeg =
+        mode !== 'browser-webm' &&
+        (spec.outputFormat ?? 'mp4') !== 'webm' &&
+        isElectron &&
+        Boolean(videoEngineStatus?.ffmpegAvailable) &&
+        typeof window.mikiDesktop?.video?.convertToMp4 === 'function';
+
+      // Multi-scene topic renderer -> real H.264 MP4 via bundled FFmpeg on Windows (.exe),
+      // or direct WebM download on Web preview.
       browserExportAbortRef.current?.abort();
       const abortCtrl = new AbortController();
       browserExportAbortRef.current = abortCtrl;
-      const jobId = `webm-${Date.now().toString(36)}`;
+      const jobId = `vid-${Date.now().toString(36)}`;
       setActiveVideoJob({
         id: jobId,
-        engine: 'browser-webm',
+        engine: wantsMp4ViaFfmpeg ? 'ffmpeg' : 'browser-webm',
         status: 'preparing',
         progress: 1,
-        stage: `Preparing ${spec.resolution.toUpperCase()} ${spec.aspect} WebM export...`,
+        stage: wantsMp4ViaFfmpeg
+          ? `Preparing ${spec.resolution.toUpperCase()} ${spec.aspect} MP4 render...`
+          : `Preparing ${spec.resolution.toUpperCase()} ${spec.aspect} WebM export...`,
         resolution: spec.resolution,
         aspect: spec.aspect,
         startedAt: Date.now(),
@@ -1531,14 +1593,81 @@ export default function App() {
         const { blob, filename } = await exportBrowserWebmVideo(
           spec,
           (pct, stage) => {
+            const scaledPct = wantsMp4ViaFfmpeg ? Math.max(1, Math.round(pct * 0.64)) : pct;
             setActiveVideoJob((prev) =>
               prev && prev.id === jobId
-                ? { ...prev, status: 'rendering', progress: pct, stage }
+                ? {
+                    ...prev,
+                    status: 'rendering',
+                    progress: scaledPct,
+                    stage: wantsMp4ViaFfmpeg
+                      ? `Rendering scenes · ${scaledPct}% (${spec.resolution.toUpperCase()})`
+                      : stage,
+                  }
                 : prev
             );
           },
           abortCtrl.signal
         );
+
+        if (wantsMp4ViaFfmpeg && window.mikiDesktop?.video?.convertToMp4) {
+          setActiveVideoJob((prev) =>
+            prev && prev.id === jobId
+              ? {
+                  ...prev,
+                  engine: 'ffmpeg',
+                  status: 'rendering',
+                  progress: 65,
+                  stage: `Encoding H.264 MP4 with FFmpeg (${spec.resolution.toUpperCase()})...`,
+                }
+              : prev
+          );
+          const arrayBuf = await blob.arrayBuffer();
+          const bytes = new Uint8Array(arrayBuf);
+          let binary = '';
+          const chunkSize = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          const webmBase64 = btoa(binary);
+          const mp4Res = await window.mikiDesktop.video.convertToMp4({
+            webmBase64,
+            title: spec.title,
+            outputFilename: spec.outputFilename || spec.title,
+            resolution: spec.resolution,
+            aspect: spec.aspect,
+            fps: spec.fps,
+            durationSec: spec.durationSec,
+          });
+          if (mp4Res.ok) {
+            const savedName = String(mp4Res.data?.filename || `${spec.title}.mp4`);
+            const outputPath = typeof mp4Res.data?.outputPath === 'string' ? mp4Res.data.outputPath : null;
+            setActiveVideoJob({
+              id: jobId,
+              engine: 'ffmpeg',
+              status: 'completed',
+              progress: 100,
+              stage: `Saved ${savedName} to Downloads`,
+              resolution: spec.resolution,
+              aspect: spec.aspect,
+              filename: savedName,
+              outputPath,
+              startedAt: Date.now(),
+              finishedAt: Date.now(),
+            });
+            pushLog('OK', 'Video Studio', `Saved MP4: ${savedName}`);
+            pushVideoActivity('done', `MP4 সম্পন্ন: ${savedName} (Downloads ফোল্ডারে সেভ হয়েছে)`);
+            announceCompletion(
+              'ভিডিও MP4 সম্পন্ন',
+              `${savedName} আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
+              `বস, "${savedName}" MP4 ভিডিওটি Downloads ফোল্ডারে সেভ হয়ে গেছে!`
+            );
+            return;
+          }
+          pushLog('WARN', 'Video Studio', `MP4 conversion failed, saving WebM fallback: ${mp4Res.output}`);
+          pushVideoActivity('render', `MP4 কনভার্ট হয়নি (${mp4Res.output}) — WebM ফাইল সেভ করছি।`);
+        }
+
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -1608,21 +1737,65 @@ export default function App() {
         ...(intent.trimStartSec !== undefined ? { trimStartSec: intent.trimStartSec } : {}),
         ...(intent.trimEndSec !== undefined ? { trimEndSec: intent.trimEndSec } : {}),
         ...(intent.title ? { title: intent.title } : {}),
+        ...(intent.subtitle ? { subtitle: intent.subtitle } : {}),
+        ...(intent.topic ? { topic: intent.topic, badgeText: intent.topic.toUpperCase().slice(0, 22) } : {}),
+        ...(intent.scenes && intent.scenes.length > 0 ? { scenes: intent.scenes } : {}),
         ...(intent.theme ? { theme: intent.theme } : {}),
+        outputFormat: intent.outputFormat ?? (runtimePlatform === 'desktop-electron' ? 'mp4' : 'mp4'),
       };
       setVideoSpec(nextSpec);
       setLastVideoCodeUpdatedAt(Date.now());
       setActiveSection('video-studio');
+      setLatestPreviewItem({
+        id: `prev-vid-${Date.now()}`,
+        title: `Video Studio · ${nextSpec.title.slice(0, 32)}`,
+        modelUsed: 'MIKI Topic Video Engine',
+        timestamp: formatLogTime(new Date()),
+        content: `Topic: ${nextSpec.topic || nextSpec.title}\nScenes: ${(nextSpec.scenes ?? []).map((s, i) => `${i + 1}. [${s.label}] ${s.headline}`).join('\n')}\nOutput: ${nextSpec.resolution.toUpperCase()} (${nextSpec.aspect}) · ${(nextSpec.outputFormat || 'mp4').toUpperCase()}\nStatus: ${intent.autoRender ? 'Rendering & saving MP4...' : 'Live preview updated.'}`,
+        kind: 'code',
+      });
       pushLog('OK', 'Video Studio', `Configured: ${intent.summary}`);
-      pushVideoActivity('code', `কমান্ড থেকে ভিডিও কোড ও প্রিভিউ আপডেট: ${intent.summary}`);
+      pushVideoActivity('code', `টপিক অনুযায়ী ${nextSpec.scenes?.length || 4}টি সিন তৈরি: ${intent.summary}`);
       if (intent.autoRender) {
-        pushVideoActivity('render', `রেন্ডার শুরু হচ্ছে (${intent.summary}) — পাশে অন্য কাজ করতে পারেন`);
+        pushVideoActivity('render', `MP4 রেন্ডার শুরু হচ্ছে (${intent.summary}) — পাশে অন্য কাজ করতে পারেন`);
         void handleStartVideoRender('auto', nextSpec);
-        return { ok: true, summary: `Opening Video Studio and rendering (${intent.summary})...` };
+        return { ok: true, summary: `Opening Video Studio and rendering MP4 (${intent.summary})...` };
       }
-      return { ok: true, summary: `Updated Video Studio preview (${intent.summary}).` };
+
+      // Optional AI storyboard enrichment when online for preview-only requests
+      if (intent.topic) {
+        const topicForAi = intent.topic;
+        void callCloudFallback(
+          `Write a crisp 4-scene video storyboard ONLY as JSON inside \`\`\`json ... \`\`\` for the topic: "${topicForAi}". Schema: {"title":"...","badgeText":"...","theme":"cyber|emerald|violet|amber","scenes":[{"label":"INTRO","headline":"...","body":"...","visualKind":"hero"},{"label":"DATA","headline":"...","body":"...","accentMetric":"...","accentLabel":"...","visualKind":"stats"},{"label":"POINTS","headline":"...","body":"...","bullets":["...","...","..."],"visualKind":"features"},{"label":"OUTRO","headline":"...","body":"...","visualKind":"cta"}]}. Do NOT include any MIKI avatar or brand unless requested.`,
+          undefined,
+          multiAiRoutingRef.current.general.proxyEndpoint || undefined,
+          { taskRole: 'general' }
+        )
+          .then((res) => {
+            const aiBoard = parseAiStoryboardJson(res.reply);
+            if (!aiBoard) return;
+            setVideoSpec((cur) =>
+              cur.topic === topicForAi
+                ? {
+                    ...cur,
+                    title: aiBoard.title || cur.title,
+                    badgeText: aiBoard.badgeText || cur.badgeText,
+                    theme: aiBoard.theme || cur.theme,
+                    scenes: aiBoard.scenes,
+                  }
+                : cur
+            );
+            setLastVideoCodeUpdatedAt(Date.now());
+            pushVideoActivity('code', `AI দিয়ে "${topicForAi}" এর কাস্টম সিন স্ক্রিপ্ট আপডেট হয়েছে।`);
+          })
+          .catch(() => {
+            // Keep instant offline topic storyboard
+          });
+      }
+
+      return { ok: true, summary: `Updated Video Studio storyboard (${intent.summary}).` };
     },
-    [handleStartVideoRender, pushLog, pushVideoActivity]
+    [handleStartVideoRender, pushLog, pushVideoActivity, runtimePlatform]
   );
 
   useEffect(() => {
@@ -1715,7 +1888,9 @@ export default function App() {
             `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
-            `- Edit/create/render/download videos in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
+            `- Edit/create/render/download multi-scene topic videos as MP4 in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
+            `- Control Windows PC directly inside .exe: open apps/websites, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock screen, screenshot, live web search, live webpage read, and organize Downloads/Desktop/Documents folders (agent="system" or "browser" or "research").`,
+            `- Check live video render progress %, update download progress %, or PC online status (agent="app", action="status", prompt="the user question"). Always call this whenever Boss asks "koto percent", "progress", "render status", "download status", or "PC online?".`,
             `- Navigate to ANY page or add/edit/delete items on the MIKI interface — Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio — AND switch agent AI models live (agent="app", action="navigate"|"agent_edit"|"agent_toggle"|"task_add"|"task_edit"|"task_toggle"|"task_delete"|"calendar_add"|"calendar_delete"|"memory_add"|"memory_delete"|"knowledge_add"|"knowledge_delete"|"tool_toggle"|"workflow_toggle"|"workflow_run"|"model_switch", prompt="exact request"). IMPORTANT: This works directly in the web/desktop UI even WITHOUT a PC connection! Never tell the user you cannot open pages or edit items in the MIKI interface.`,
             `- For long tasks, reassure Boss warmly in Bengali ("বস, কাজটা করছি, একটু সময় লাগছে—সাথেই থাকুন, আর কোনো কাজ থাকলে বলতে পারেন").`,
             savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
@@ -2100,6 +2275,24 @@ export default function App() {
                 return { ok: true, summary: 'Switched target telemetry to Home PC.' };
               }
 
+              if (normAction === 'status' || normAction === 'progress' || detectLiveStatusQuery(`${action} ${prompt}`)) {
+                return {
+                  ok: true,
+                  summary: buildLiveStatusReply({
+                    activeVideoJob: activeVideoJobRef.current,
+                    videoSpec: videoSpecRef.current,
+                    updateStatus: updateStatusRef.current,
+                    updateProgress: updateProgressRef.current,
+                    targetUpdateVersion: updateEvaluationRef.current?.targetVersion,
+                    localPcOnline: localPcOnlineRef.current,
+                    isElectron: Boolean(window.mikiDesktop),
+                    cpuPercent: telemetryRef.current.cpuPercent,
+                    ramPercent: telemetryRef.current.ramPercent,
+                    diskPercent: telemetryRef.current.diskPercent,
+                  }),
+                };
+              }
+
               if (normAction === 'video_edit' || normAction === 'video' || normAction === 'render_video') {
                 return applyVideoCommandRef.current
                   ? applyVideoCommandRef.current(prompt || action)
@@ -2137,13 +2330,15 @@ export default function App() {
               }
               return {
                 ok: false,
-                summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio. I can navigate, add/edit/delete items on every page, switch agent AI models live, toggle Focus Mode, or switch Male/Female voice.`,
+                summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio. I can navigate, add/edit/delete items on every page, switch agent AI models live, report render/download progress %, toggle Focus Mode, or switch Male/Female voice.`,
               };
             },
             sendPcCommand: bridgeHandleRef.current
               ? (args, timeoutMs) =>
                   bridgeHandleRef.current!.sendAgentCommand(args, timeoutMs)
-              : undefined,
+              : window.mikiDesktop
+                ? (args) => executeDesktopPcCommand(window.mikiDesktop!, args)
+                : undefined,
             onAgentActivity: (agentId, detail) => {
               finishAgentWorking(agentId, detail);
               pushLog('OK', AGENT_DISPLAY_NAMES[agentId], detail);
@@ -2995,6 +3190,34 @@ export default function App() {
       return;
     }
 
+    if (detectLiveStatusQuery(text)) {
+      const replyText = buildLiveStatusReply({
+        activeVideoJob: activeVideoJobRef.current,
+        videoSpec: videoSpecRef.current,
+        updateStatus: updateStatusRef.current,
+        updateProgress: updateProgressRef.current,
+        targetUpdateVersion: updateEvaluationRef.current?.targetVersion,
+        localPcOnline: localPcOnlineRef.current,
+        isElectron: Boolean(window.mikiDesktop),
+        cpuPercent: telemetryRef.current.cpuPercent,
+        ramPercent: telemetryRef.current.ramPercent,
+        diskPercent: telemetryRef.current.diskPercent,
+      });
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: replyText,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Live Monitor',
+        },
+      ]);
+      pushLog('INFO', 'MIKI', replyText);
+      return;
+    }
+
     const videoIntent = parseVideoCommandIntent(text);
     if (videoIntent.matched) {
       const outcome = handleApplyVideoCommand(text);
@@ -3025,6 +3248,28 @@ export default function App() {
           modelUsed: 'MIKI UI Controller',
         },
       ]);
+      return;
+    }
+
+    const directPcCmd = detectDirectDesktopPcCommand(text);
+    if (directPcCmd && (window.mikiDesktop || bridgeHandleRef.current)) {
+      const execPromise = bridgeHandleRef.current
+        ? bridgeHandleRef.current.sendAgentCommand(directPcCmd, 15000)
+        : executeDesktopPcCommand(window.mikiDesktop!, directPcCmd);
+      void execPromise.then((res) => {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `msg-miki-${Date.now() + 1}`,
+            sender: 'miki',
+            text: res.output,
+            timestamp: formatLogTime(new Date()),
+            mode: 'text',
+            modelUsed: res.modelUsed,
+          },
+        ]);
+        pushLog(res.ok ? 'OK' : 'WARN', 'PC Control', res.output.slice(0, 140));
+      });
       return;
     }
 
@@ -3076,7 +3321,7 @@ export default function App() {
           ...prev,
         ].slice(0, MAX_USAGE_ENTRIES)
       );
-      if (!routed.localPcOnline && localPcOnline) {
+      if (!routed.localPcOnline && localPcOnline && !electronDesktopOnlineRef.current) {
         setLocalPcOnline(false);
         setProviders((list) =>
           list.map((p) =>
@@ -4076,6 +4321,122 @@ export default function App() {
             >
               এখনই ইনস্টল ও রিস্টার্ট
             </button>
+          </div>
+        ) : null}
+
+        {/* Global Live Video Render Progress Bar (visible on every page) */}
+        {activeVideoJob &&
+        activeVideoJob.status !== 'idle' &&
+        activeVideoJob.id !== dismissedGlobalJobId &&
+        (activeVideoJob.status === 'preparing' ||
+          activeVideoJob.status === 'rendering' ||
+          activeVideoJob.status === 'completed' ||
+          activeVideoJob.status === 'error') ? (
+          <div className="mx-3 lg:mx-4 mb-1.5 rounded-xl border border-sky-400/35 bg-[#081326]/95 px-3.5 py-2 text-xs text-slate-100 backdrop-blur-md shadow-[0_10px_28px_-12px_rgba(2,6,23,0.9)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                {(activeVideoJob.status === 'preparing' || activeVideoJob.status === 'rendering') ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300 shrink-0" />
+                ) : null}
+                <span className="truncate font-medium">
+                  {activeVideoJob.status === 'completed'
+                    ? `ভিডিও তৈরি সম্পন্ন: ${activeVideoJob.filename || `${activeVideoJob.resolution.toUpperCase()} ${activeVideoJob.aspect}`}`
+                    : activeVideoJob.stage}
+                </span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-[11px] tabular-nums text-sky-300">
+                  {Math.round(activeVideoJob.progress)}%
+                </span>
+                {(activeVideoJob.status === 'preparing' || activeVideoJob.status === 'rendering') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleCancelVideoRender();
+                    }}
+                    className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/25"
+                  >
+                    বাতিল
+                  </button>
+                ) : (
+                  <>
+                    {activeVideoJob.status === 'completed' &&
+                    activeVideoJob.outputPath &&
+                    runtimePlatform === 'desktop-electron' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleRevealVideoOutput(activeVideoJob.outputPath!);
+                        }}
+                        className="rounded-md border border-emerald-400/45 bg-emerald-500/18 px-2 py-0.5 text-[10.5px] font-medium text-emerald-100 hover:bg-emerald-500/28"
+                      >
+                        Downloads খুলুন
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setDismissedGlobalJobId(activeVideoJob.id)}
+                      className="rounded-md border border-slate-500/40 bg-slate-700/30 px-2 py-0.5 text-[10.5px] text-slate-200 hover:bg-slate-600/40"
+                    >
+                      বন্ধ
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+              <div
+                className={`h-full transition-[width] duration-200 ${
+                  activeVideoJob.status === 'error'
+                    ? 'bg-rose-500'
+                    : activeVideoJob.status === 'completed'
+                      ? 'bg-emerald-400'
+                      : 'bg-sky-400'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(0, activeVideoJob.progress))}%` }}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {/* Global Live Update Download Progress Bar (visible on every page) */}
+        {(updateStatus === 'downloading' || updateStatus === 'verifying') ? (
+          <div className="mx-3 lg:mx-4 mb-1.5 rounded-xl border border-cyan-400/35 bg-[#071525]/95 px-3.5 py-2 text-xs text-cyan-100 backdrop-blur-md">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 truncate">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300 shrink-0" />
+                <span className="truncate">
+                  {updateStatus === 'verifying'
+                    ? `আপডেট যাচাই হচ্ছে${updateEvaluation?.targetVersion ? ` v${updateEvaluation.targetVersion}` : ''}...`
+                    : `আপডেট ডাউনলোড হচ্ছে${updateEvaluation?.targetVersion ? ` v${updateEvaluation.targetVersion}` : ''}`}
+                  {updateProgress && updateProgress.totalBytes > 0
+                    ? ` (${(updateProgress.transferredBytes / (1024 * 1024)).toFixed(1)}/${(updateProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB)`
+                    : ''}
+                </span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-[11px] tabular-nums text-cyan-300">
+                  {Math.round(updateProgress?.percent ?? 0)}%
+                </span>
+                {updateStatus === 'downloading' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleCancelUpdateDownload();
+                    }}
+                    className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-100 hover:bg-rose-500/25"
+                  >
+                    বাতিল
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+              <div
+                className="h-full bg-cyan-400 transition-[width] duration-200"
+                style={{ width: `${Math.min(100, Math.max(0, updateProgress?.percent ?? 0))}%` }}
+              />
+            </div>
           </div>
         ) : null}
 

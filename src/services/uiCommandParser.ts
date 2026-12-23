@@ -133,8 +133,10 @@ export function parseUiCommand(rawText: string): UiCommandAction {
       const query = extractQuotedOrAfter(text, /(?:complete|done|finish|mark|task)\s+(.+)$/i);
       if (query) return { kind: 'task_toggle', query, completed: true };
     }
-    if (/\b(add|create|new|make)\b|যোগ|অ্যাড|বানাও|রাখো/i.test(text)) {
-      const title = extractQuotedOrAfter(text, /(?:add|create|new)\s+(?:a\s+)?(?:high\s+|low\s+|medium\s+)?task\s*(?:to|:)?\s+(.+)$/i)
+    if (/\b(add|create|new|make|jog|rakho)\b|যোগ|অ্যাড|বানাও|রাখো/i.test(text)) {
+      const title =
+        extractQuotedOrAfter(text, /(?:add|create|new)\s+(?:a\s+)?(?:high\s+|low\s+|medium\s+)?task\s*(?:to|:)?\s+(.+)$/i)
+        || extractQuotedOrAfter(text, /task\s+(?:add|create|new)\s*(?:koro|kor|dao|daw|karo|:)?\s+(.+)$/i)
         || extractQuotedOrAfter(text, /টাস্ক\s*(?:যোগ|অ্যাড)\s*(?:করো|:)?\s+(.+)$/i);
       if (title) {
         const priority = /\bhigh|urgent|জরুরি\b/i.test(text)
@@ -182,8 +184,10 @@ export function parseUiCommand(rawText: string): UiCommandAction {
       const query = extractQuotedOrAfter(text, /(?:delete|remove|forget)\s+(?:memory)?\s*(.+)$/i);
       if (query) return { kind: 'memory_delete', query };
     }
-    if (/\b(add|save|remember|store|create)\b|সেভ|মনে\s*রাখো|যোগ/i.test(text)) {
-      const content = extractQuotedOrAfter(text, /(?:save|remember|add)\s+(?:in\s+memory|memory|that)?\s*[:\-]?\s*(.+)$/i);
+    if (/\b(add|save|remember|store|create|rakho)\b|সেভ|মনে\s*রাখো|যোগ/i.test(text)) {
+      const content =
+        extractQuotedOrAfter(text, /(?:save|remember|add)\s+(?:in\s+memory|memory|that)?\s*[:\-]?\s*(.+)$/i)
+        || extractQuotedOrAfter(text, /memory\s*(?:te|e|a)?\s*(?:add|save|rakho|store)\s*(?:koro|kor|dao|daw|:)?\s+(.+)$/i);
       if (content) {
         return {
           kind: 'memory_add',
@@ -232,8 +236,11 @@ export function parseUiCommand(rawText: string): UiCommandAction {
     }
   }
 
-  // 8. Navigation intent (explicit go/open/show/switch OR Bengali যাও/খোলো/দেখাও)
-  const navVerb = /\b(go\s+to|open|show|switch\s+to|navigate\s+to|view)\b|যাও|খোলো|দেখাও|ওপেন|চল/i.test(text);
+  // 8. Navigation intent (EN, Banglish, Bengali: go/open/show/switch/jaw/jao/kholo/dekhao/যাও/খোলো/দেখাও)
+  const navVerb =
+    /\b(go\s+to|open|show|switch\s+to|navigate\s+to|view|jao|jaw|jau|cholo|kholo|khule\s*dao|dekhao|dekhaw|e\s+jao|e\s+jaw|a\s+jao|a\s+jaw|te\s+jao|te\s+jaw)\b|যাও|খোলো|দেখাও|ওপেন|চল/i.test(
+      text
+    );
   if (navVerb) {
     const match = NAV_RULES.find((r) => r.re.test(text));
     if (match) {

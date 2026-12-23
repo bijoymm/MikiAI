@@ -21,6 +21,7 @@ import { MikiVideoComposition } from '../../remotion/MikiVideoComposition';
 import {
   ASPECT_LABELS,
   buildSafeOutputFilename,
+  DEFAULT_VIDEO_SCENES,
   getVideoDimensions,
   parseVideoCommandIntent,
   RESOLUTION_LABELS,
@@ -30,6 +31,7 @@ import {
   type VideoProjectSpec,
   type VideoRenderJob,
   type VideoResolutionKey,
+  type VideoScene,
   type VideoThemeKey,
 } from '../../services/videoStudio';
 
@@ -70,6 +72,10 @@ function generateLiveCompositionCode(spec: VideoProjectSpec): string {
   const safeTitle = JSON.stringify(spec.title);
   const safeSubtitle = JSON.stringify(spec.subtitle);
   const safeBadge = JSON.stringify(spec.badgeText);
+  const scenesJson = JSON.stringify(spec.scenes ?? DEFAULT_VIDEO_SCENES, null, 2)
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `      ${line}`))
+    .join('\n');
   const ffmpegLine = spec.sourceName
     ? `\n// Local FFmpeg source: ${JSON.stringify(spec.sourceName)}\n// Trim: ${spec.trimStartSec}s -> ${spec.trimEndSec ?? 'end'} | Speed: ${spec.speed}x | Audio: ${spec.muteAudio ? 'MUTED' : `${Math.round(spec.volume * 100)}%`}`
     : '';
@@ -77,19 +83,20 @@ function generateLiveCompositionCode(spec: VideoProjectSpec): string {
   return `import { Composition } from 'remotion';
 import { MikiVideoComposition } from './MikiVideoComposition';${ffmpegLine}
 
-export const MikiLiveScene = () => (
+export const TopicVideoScene = () => (
   <Composition
     id="MikiStudioComposition"
     component={MikiVideoComposition}
     width={${dims.width}}
     height={${dims.height}}
     fps={${spec.fps}}
-    durationInFrames={${frames}} // ${spec.durationSec}s
+    durationInFrames={${frames}} // ${spec.durationSec}s · ${(spec.outputFormat || 'mp4').toUpperCase()}
     defaultProps={{
       title: ${safeTitle},
       subtitle: ${safeSubtitle},
       badgeText: ${safeBadge},
       theme: "${spec.theme}",
+      scenes: ${scenesJson},
     }}
   />
 );`;
@@ -138,101 +145,348 @@ export async function exportBrowserWebmVideo(
     if (ev.data && ev.data.size > 0) chunks.push(ev.data);
   };
 
-  const durationMs = Math.max(2000, Math.min(30000, Math.round(spec.durationSec * 1000)));
+  const activeScenes: VideoScene[] =
+    Array.isArray(spec.scenes) && spec.scenes.length > 0
+      ? spec.scenes
+      : [
+          { ...DEFAULT_VIDEO_SCENES[0], headline: spec.title, body: spec.subtitle },
+          ...DEFAULT_VIDEO_SCENES.slice(1),
+        ];
+  const sceneCount = activeScenes.length;
+  const durationMs = Math.max(4000, Math.min(45000, Math.round(spec.durationSec * 1000)));
+  const sceneDurMs = durationMs / sceneCount;
   const minDim = Math.min(cw, ch);
   const isPortrait = ch > cw;
 
+  const drawWrapped = (
+    text: string,
+    x: number,
+    y: number,
+    maxWidth: number,
+    lineHeight: number,
+    maxLines = 3,
+    align: CanvasTextAlign = 'center'
+  ): number => {
+    ctx.textAlign = align;
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    const lines: string[] = [];
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width > maxWidth && current) {
+        lines.push(current);
+        current = word;
+        if (lines.length === maxLines - 1) break;
+      } else {
+        current = test;
+      }
+    }
+    if (current) lines.push(current);
+    lines.forEach((line, idx) => ctx.fillText(line, x, y + idx * lineHeight));
+    return y + lines.length * lineHeight;
+  };
+
+  const drawRoundedRect = (x: number, y: number, w: number, h: number, r: number) => {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  };
+
   const drawFrame = (t: number) => {
     const progress = Math.min(1, t / durationMs);
-    const fadeOut = progress > 0.9 ? (1 - progress) / 0.1 : 1;
+    const sceneIdx = Math.min(sceneCount - 1, Math.floor(t / sceneDurMs));
+    const localMs = t - sceneIdx * sceneDurMs;
+    const localRatio = Math.min(1, Math.max(0, localMs / sceneDurMs));
+    const scene = activeScenes[sceneIdx];
 
-    ctx.clearRect(0, 0, cw, ch);
-    ctx.save();
-    ctx.globalAlpha = fadeOut;
+    const fadeIn = Math.min(1, localRatio / 0.14);
+    const fadeOut = localRatio > 0.86 ? (1 - localRatio) / 0.14 : 1;
+    const sceneAlpha = Math.max(0, Math.min(1, fadeIn, fadeOut));
+    const slideOffset = (1 - Math.min(1, localRatio / 0.22)) * (minDim * 0.045);
 
+    // 1. Background gradient
     const grad = ctx.createLinearGradient(0, 0, cw, ch);
     grad.addColorStop(0, palette.bgStart);
     grad.addColorStop(1, palette.bgEnd);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, cw, ch);
 
-    const step = Math.round(minDim * 0.065);
-    ctx.strokeStyle = `${palette.primary}18`;
+    // 2. Subtle animated grid
+    const step = Math.round(minDim * 0.068);
+    const driftX = Math.sin((t / 1000) * 0.45) * 14;
+    const driftY = Math.cos((t / 1000) * 0.35) * 10;
+    ctx.strokeStyle = `${palette.primary}15`;
     ctx.lineWidth = 1;
-    for (let x = 0; x < cw; x += step) {
+    for (let x = -step; x < cw + step; x += step) {
       ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, ch);
+      ctx.moveTo(x + driftX, 0);
+      ctx.lineTo(x + driftX, ch);
       ctx.stroke();
     }
-    for (let y = 0; y < ch; y += step) {
+    for (let y = -step; y < ch + step; y += step) {
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(cw, y);
+      ctx.moveTo(0, y + driftY);
+      ctx.lineTo(cw, y + driftY);
       ctx.stroke();
     }
 
-    const rad = ctx.createRadialGradient(cw / 2, ch * 0.42, 0, cw / 2, ch * 0.42, minDim * 0.56);
-    rad.addColorStop(0, palette.glow);
-    rad.addColorStop(1, 'rgba(4,9,20,0)');
-    ctx.fillStyle = rad;
+    // 3. Dual ambient glows (shift per scene)
+    const g1 = ctx.createRadialGradient(
+      cw * (0.28 + sceneIdx * 0.14),
+      ch * 0.25,
+      0,
+      cw * (0.28 + sceneIdx * 0.14),
+      ch * 0.25,
+      minDim * 0.65
+    );
+    g1.addColorStop(0, palette.glow);
+    g1.addColorStop(1, 'rgba(4,9,20,0)');
+    ctx.fillStyle = g1;
     ctx.fillRect(0, 0, cw, ch);
 
-    const cy = ch * (isPortrait ? 0.36 : 0.38);
-    const r = minDim * 0.14;
-    const angle = (t / 1000) * 0.7;
-    ctx.save();
-    ctx.translate(cw / 2, cy);
-    ctx.rotate(angle);
-    ctx.strokeStyle = palette.primary;
-    ctx.lineWidth = Math.max(2, minDim * 0.004);
-    ctx.setLineDash([r * 0.9, r * 0.45, r * 0.35, r * 0.4]);
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 1.15, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.restore();
+    // 4. Subtle bokeh particles
+    for (let i = 0; i < 8; i++) {
+      const px = cw * ((((i * 19 + sceneIdx * 13) % 92) + 4) / 100);
+      const py = ch * ((((i * 29 + (t / 40) + sceneIdx * 17) % 88) + 6) / 100);
+      ctx.fillStyle = i % 2 === 0 ? `${palette.primary}3d` : `${palette.secondary}3d`;
+      ctx.beginPath();
+      ctx.arc(px, py, Math.max(3, minDim * (0.004 + (i % 3) * 0.002)), 0, Math.PI * 2);
+      ctx.fill();
+    }
 
-    ctx.fillStyle = 'rgba(6,13,26,0.72)';
-    ctx.strokeStyle = `${palette.primary}88`;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(cw / 2, cy, r * 0.85, 0, Math.PI * 2);
+    // 5. Top metadata badge + scene counter
+    const padX = cw * 0.075;
+    const badgeFont = Math.max(14, Math.round(minDim * 0.02));
+    ctx.font = `700 ${badgeFont}px "JetBrains Mono", monospace`;
+    const labelText = scene.label || spec.badgeText || 'STORY';
+    const badgeW = ctx.measureText(labelText).width + badgeFont * 2;
+    const badgeH = badgeFont * 2.1;
+    ctx.fillStyle = 'rgba(6, 13, 26, 0.72)';
+    ctx.strokeStyle = `${palette.primary}66`;
+    ctx.lineWidth = 1.5;
+    drawRoundedRect(padX, ch * 0.055, badgeW, badgeH, badgeH / 2);
     ctx.fill();
     ctx.stroke();
-
-    for (let i = 0; i < 7; i++) {
-      const barH = r * (0.28 + Math.abs(Math.sin((t / 1000) * 3.2 + i * 0.85)) * 0.62);
-      const bx = cw / 2 + (i - 3) * (r * 0.17);
-      ctx.fillStyle = i % 2 === 0 ? palette.primary : palette.secondary;
-      ctx.fillRect(bx - r * 0.035, cy - barH / 2, r * 0.07, barH);
-    }
-
-    const badgeY = cy - r * 1.65;
-    ctx.font = `700 ${Math.max(14, Math.round(minDim * 0.022))}px "JetBrains Mono", monospace`;
     ctx.fillStyle = palette.primary;
-    ctx.textAlign = 'center';
-    ctx.fillText(spec.badgeText || 'MIKI · STUDIO', cw / 2, badgeY);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(labelText, padX + badgeFont, ch * 0.055 + badgeH / 2);
 
-    ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.08 : 0.072))}px "Plus Jakarta Sans", sans-serif`;
-    ctx.fillStyle = '#F8FAFC';
-    ctx.fillText(spec.title || 'MIKI AI Studio', cw / 2, ch * (isPortrait ? 0.56 : 0.64), cw * 0.84);
+    ctx.fillStyle = '#94A3B8';
+    ctx.textAlign = 'right';
+    ctx.fillText(`0${sceneIdx + 1} / 0${sceneCount}`, cw - padX, ch * 0.055 + badgeH / 2);
+    ctx.textBaseline = 'alphabetic';
 
-    if (spec.subtitle) {
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
+    // 6. Active scene content (5 distinct templates, ZERO MIKI orb avatar!)
+    ctx.save();
+    ctx.globalAlpha = sceneAlpha;
+    ctx.translate(0, slideOffset);
+
+    if (scene.visualKind === 'stats') {
+      const metric = scene.accentMetric || '10×';
+      const metricLabel = scene.accentLabel || 'KEY METRIC';
+      const cardW = isPortrait ? cw * 0.74 : cw * 0.34;
+      const cardH = isPortrait ? ch * 0.22 : ch * 0.34;
+      const cardX = isPortrait ? (cw - cardW) / 2 : padX;
+      const cardY = isPortrait ? ch * 0.2 : ch * 0.32;
+      ctx.fillStyle = 'rgba(6, 13, 26, 0.8)';
+      ctx.strokeStyle = `${palette.primary}70`;
+      ctx.lineWidth = 2;
+      drawRoundedRect(cardX, cardY, cardW, cardH, minDim * 0.03);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = palette.primary;
+      ctx.font = `900 ${Math.round(minDim * 0.14)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(metric, cardX + cardW / 2, cardY + cardH * 0.56);
       ctx.fillStyle = '#CBD5E1';
-      ctx.fillText(spec.subtitle, cw / 2, ch * (isPortrait ? 0.63 : 0.72), cw * 0.78);
-    }
+      ctx.font = `700 ${Math.round(badgeFont * 0.96)}px "JetBrains Mono", monospace`;
+      ctx.fillText(metricLabel, cardX + cardW / 2, cardY + cardH * 0.79);
 
-    const barW = cw * 0.78;
-    const barX = cw * 0.11;
-    const barY = ch * 0.92;
-    ctx.fillStyle = 'rgba(148,163,184,0.22)';
-    ctx.fillRect(barX, barY, barW, Math.max(4, minDim * 0.006));
-    ctx.fillStyle = palette.primary;
-    ctx.fillRect(barX, barY, barW * progress, Math.max(4, minDim * 0.006));
+      const tx = isPortrait ? cw / 2 : cardX + cardW + cw * 0.05;
+      const tMax = isPortrait ? cw * 0.82 : cw - padX - tx;
+      const ty = isPortrait ? cardY + cardH + ch * 0.08 : ch * 0.39;
+      const align: CanvasTextAlign = isPortrait ? 'center' : 'left';
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.064))}px "Plus Jakarta Sans", sans-serif`;
+      const afterTitle = drawWrapped(scene.headline, tx, ty, tMax, minDim * 0.078, 2, align);
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
+      drawWrapped(scene.body, tx, afterTitle + minDim * 0.016, tMax, minDim * 0.042, 3, align);
+
+      // Rising bar chart
+      const barBaseY = isPortrait ? ch * 0.82 : ch * 0.72;
+      const barStartX = isPortrait ? cw * 0.25 : tx;
+      const barW = Math.round(minDim * 0.044);
+      const barGap = Math.round(minDim * 0.022);
+      const barGrow = Math.min(1, localRatio / 0.38);
+      [0.36, 0.54, 0.74, 0.62, 0.96].forEach((h, i) => {
+        const bh = minDim * 0.11 * h * barGrow;
+        const bx = barStartX + i * (barW + barGap);
+        const bg = ctx.createLinearGradient(0, barBaseY - bh, 0, barBaseY);
+        bg.addColorStop(0, palette.primary);
+        bg.addColorStop(1, palette.secondary);
+        ctx.fillStyle = bg;
+        drawRoundedRect(bx, barBaseY - bh, barW, Math.max(4, bh), 8);
+        ctx.fill();
+      });
+    } else if (scene.visualKind === 'features') {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.066))}px "Plus Jakarta Sans", sans-serif`;
+      const afterTitle = drawWrapped(scene.headline, padX, ch * 0.25, cw - padX * 2, minDim * 0.078, 2, 'left');
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
+      const afterBody = drawWrapped(scene.body, padX, afterTitle + 8, cw - padX * 2, minDim * 0.04, 2, 'left');
+
+      const bullets = scene.bullets && scene.bullets.length ? scene.bullets : ['Key Point 1', 'Key Point 2', 'Key Point 3'];
+      const topY = afterBody + minDim * 0.038;
+      const cols = isPortrait ? 1 : bullets.length;
+      const gap = minDim * 0.024;
+      const cardW = (cw - padX * 2 - gap * (cols - 1)) / cols;
+      const cardH = isPortrait ? ch * 0.13 : ch * 0.28;
+      bullets.forEach((b, idx) => {
+        const col = isPortrait ? 0 : idx;
+        const row = isPortrait ? idx : 0;
+        const cx = padX + col * (cardW + gap);
+        const cy = topY + row * (cardH + gap);
+        const cardAlpha = Math.max(0, Math.min(1, (localRatio - idx * 0.07) / 0.16));
+        ctx.save();
+        ctx.globalAlpha = sceneAlpha * cardAlpha;
+        ctx.fillStyle = 'rgba(6, 13, 26, 0.8)';
+        ctx.strokeStyle = `${idx % 2 === 0 ? palette.primary : palette.secondary}55`;
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(cx, cy, cardW, cardH, minDim * 0.022);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = idx % 2 === 0 ? palette.primary : palette.secondary;
+        ctx.font = `800 ${Math.round(badgeFont * 1.25)}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'left';
+        ctx.fillText(`0${idx + 1}`, cx + minDim * 0.028, cy + minDim * 0.056);
+
+        ctx.fillStyle = '#F8FAFC';
+        ctx.font = `700 ${Math.round(minDim * (isPortrait ? 0.036 : 0.03))}px "Plus Jakarta Sans", sans-serif`;
+        drawWrapped(b, cx + minDim * 0.028, cy + minDim * 0.105, cardW - minDim * 0.056, minDim * 0.042, 3, 'left');
+        ctx.restore();
+      });
+    } else if (scene.visualKind === 'timeline') {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.066))}px "Plus Jakarta Sans", sans-serif`;
+      const afterTitle = drawWrapped(scene.headline, padX, ch * 0.25, cw - padX * 2, minDim * 0.078, 2, 'left');
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
+      const afterBody = drawWrapped(scene.body, padX, afterTitle + 8, cw - padX * 2, minDim * 0.04, 2, 'left');
+
+      const steps = scene.bullets && scene.bullets.length ? scene.bullets : ['Step 1', 'Step 2', 'Step 3'];
+      const rowH = minDim * 0.1;
+      const gap = minDim * 0.024;
+      steps.forEach((st, idx) => {
+        const sy = afterBody + minDim * 0.036 + idx * (rowH + gap);
+        const stepAlpha = Math.max(0, Math.min(1, (localRatio - idx * 0.09) / 0.18));
+        ctx.save();
+        ctx.globalAlpha = sceneAlpha * stepAlpha;
+        ctx.fillStyle = 'rgba(6, 13, 26, 0.78)';
+        ctx.strokeStyle = `${palette.primary}44`;
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(padX, sy, cw - padX * 2, rowH, minDim * 0.02);
+        ctx.fill();
+        ctx.stroke();
+
+        const cr = rowH * 0.32;
+        const ccx = padX + minDim * 0.052;
+        const ccy = sy + rowH / 2;
+        const cg = ctx.createLinearGradient(ccx - cr, ccy - cr, ccx + cr, ccy + cr);
+        cg.addColorStop(0, palette.primary);
+        cg.addColorStop(1, palette.secondary);
+        ctx.fillStyle = cg;
+        ctx.beginPath();
+        ctx.arc(ccx, ccy, cr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#040914';
+        ctx.font = `900 ${Math.round(minDim * 0.03)}px "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), ccx, ccy);
+
+        ctx.fillStyle = '#F8FAFC';
+        ctx.font = `700 ${Math.round(minDim * (isPortrait ? 0.036 : 0.032))}px "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.fillText(st, ccx + cr + minDim * 0.032, ccy, cw - padX * 2 - minDim * 0.14);
+        ctx.textBaseline = 'alphabetic';
+        ctx.restore();
+      });
+    } else if (scene.visualKind === 'cta') {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `900 ${Math.round(minDim * (isPortrait ? 0.088 : 0.082))}px "Plus Jakarta Sans", sans-serif`;
+      const afterTitle = drawWrapped(scene.headline, cw / 2, ch * 0.42, cw * 0.84, minDim * 0.095, 2, 'center');
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.036 : 0.03))}px "Plus Jakarta Sans", sans-serif`;
+      const afterBody = drawWrapped(scene.body, cw / 2, afterTitle + minDim * 0.02, cw * 0.72, minDim * 0.044, 2, 'center');
+
+      const pillText = (spec.badgeText || 'WATCH NOW').toUpperCase();
+      ctx.font = `800 ${Math.round(minDim * 0.026)}px "Plus Jakarta Sans", sans-serif`;
+      const pw = ctx.measureText(pillText).width + minDim * 0.11;
+      const ph = minDim * 0.075;
+      const px = (cw - pw) / 2;
+      const py = Math.min(ch * 0.78, afterBody + minDim * 0.045);
+      const pg = ctx.createLinearGradient(px, py, px + pw, py);
+      pg.addColorStop(0, palette.primary);
+      pg.addColorStop(1, palette.secondary);
+      ctx.fillStyle = pg;
+      drawRoundedRect(px, py, pw, ph, ph / 2);
+      ctx.fill();
+      ctx.fillStyle = '#040914';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pillText, cw / 2, py + ph / 2);
+      ctx.textBaseline = 'alphabetic';
+    } else {
+      // HERO scene: bold kinetic headline + glowing accent bar (NO MIKI orb!)
+      const barW = minDim * 0.16 * Math.min(1, localRatio / 0.25);
+      const bg = ctx.createLinearGradient(cw / 2 - barW / 2, 0, cw / 2 + barW / 2, 0);
+      bg.addColorStop(0, palette.primary);
+      bg.addColorStop(1, palette.secondary);
+      ctx.fillStyle = bg;
+      drawRoundedRect(cw / 2 - barW / 2, ch * 0.34, Math.max(8, barW), Math.max(5, minDim * 0.01), 99);
+      ctx.fill();
+
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `900 ${Math.round(minDim * (isPortrait ? 0.095 : 0.092))}px "Plus Jakarta Sans", sans-serif`;
+      const afterTitle = drawWrapped(scene.headline, cw / 2, ch * 0.48, cw * 0.86, minDim * 0.105, 3, 'center');
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.038 : 0.032))}px "Plus Jakarta Sans", sans-serif`;
+      drawWrapped(scene.body, cw / 2, afterTitle + minDim * 0.022, cw * 0.76, minDim * 0.048, 3, 'center');
+    }
 
     ctx.restore();
+
+    // 7. Bottom segmented scene timeline rail
+    const railY = ch * 0.92;
+    const railLeft = padX;
+    const railRight = cw - padX;
+    const totalW = railRight - railLeft;
+    const segGap = 8;
+    const segW = (totalW - segGap * (sceneCount - 1)) / sceneCount;
+    const railH = Math.max(4, minDim * 0.006);
+    for (let i = 0; i < sceneCount; i++) {
+      const sx = railLeft + i * (segW + segGap);
+      ctx.fillStyle = 'rgba(148,163,184,0.22)';
+      drawRoundedRect(sx, railY, segW, railH, 99);
+      ctx.fill();
+      const fill = i < sceneIdx ? 1 : i > sceneIdx ? 0 : localRatio;
+      if (fill > 0) {
+        ctx.fillStyle = palette.primary;
+        drawRoundedRect(sx, railY, segW * fill, railH, 99);
+        ctx.fill();
+      }
+    }
+    void progress;
   };
 
   return new Promise<{ blob: Blob; filename: string }>((resolve, reject) => {
@@ -632,22 +886,28 @@ export function VideoStudioView({
             </div>
 
             <div className={playerWrapperClass}>
-              <div className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#040914] shadow-[0_18px_48px_-20px_rgba(2,6,23,0.9)]">
+              <div
+                className="relative w-full overflow-hidden rounded-xl border border-sky-400/25 bg-[#040914] shadow-[0_18px_48px_-20px_rgba(2,6,23,0.9)]"
+                style={{ aspectRatio: `${dims.width} / ${dims.height}` }}
+              >
                 <Player
+                  key={`${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}`}
                   component={MikiVideoComposition}
                   inputProps={{
                     title: spec.title,
                     subtitle: spec.subtitle,
                     badgeText: spec.badgeText,
                     theme: spec.theme,
+                    scenes: spec.scenes,
                   }}
                   durationInFrames={durationInFrames}
                   fps={spec.fps}
                   compositionWidth={dims.width}
                   compositionHeight={dims.height}
+                  autoPlay
                   controls
                   loop
-                  style={{ width: '100%', height: 'auto' }}
+                  style={{ width: '100%', height: '100%' }}
                 />
               </div>
             </div>
@@ -736,13 +996,15 @@ export function VideoStudioView({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => onStartRender('browser-webm')}
+                onClick={() => onStartRender('auto')}
                 className="sm:col-span-2 flex items-center justify-center gap-2 rounded-xl border border-sky-400/45 bg-sky-500/20 px-4 py-2.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
               >
                 <Download className="h-4 w-4" />
                 {isBusy
-                  ? `Exporting ${activeJob?.progress ?? 0}% (অন্য কাজ করতে পারেন)...`
-                  : `Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait' : ''} WebM`}
+                  ? `Rendering ${activeJob?.progress ?? 0}% (অন্য কাজ করতে পারেন)...`
+                  : isElectron && ffmpegReady
+                    ? `Render & Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait ' : ''}MP4`
+                    : `Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait ' : ''}WebM`}
               </button>
             </div>
           </div>

@@ -1,4 +1,5 @@
 import { Composition, registerRoot } from 'remotion';
+import { DEFAULT_VIDEO_SCENES } from '../services/videoStudio';
 import { MikiVideoComposition } from './MikiVideoComposition';
 
 function MikiRemotionRoot() {
@@ -6,15 +7,16 @@ function MikiRemotionRoot() {
     <Composition
       id="MikiStudioComposition"
       component={MikiVideoComposition}
-      durationInFrames={240}
+      durationInFrames={360}
       fps={30}
       width={1920}
       height={1080}
       defaultProps={{
-        title: 'MIKI AI Studio',
-        subtitle: 'Voice-controlled motion rendering across Web & Desktop',
-        badgeText: 'MIKI · STUDIO',
+        title: 'Future of Smart Automation',
+        subtitle: 'Turn any idea or topic into a crisp multi-scene MP4 motion video.',
+        badgeText: 'TOPIC · STORY',
         theme: 'cyber',
+        scenes: DEFAULT_VIDEO_SCENES,
       }}
     />
   );

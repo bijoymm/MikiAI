@@ -60,4 +60,19 @@ test('parseUiCommand handles tasks, calendar, memory, and workflow CRUD', () => 
 
   const mem = parseUiCommand('remember in memory "My studio theme is Cyber Cyan"');
   assert.equal(mem.kind, 'memory_add');
+
+  assert.deepEqual(parseUiCommand('agent page a jaw'), {
+    kind: 'navigate',
+    section: 'agents',
+    label: 'Agents',
+  });
+
+  const banglishTask = parseUiCommand('task add koro Record intro video');
+  assert.equal(banglishTask.kind, 'task_add');
+  if (banglishTask.kind === 'task_add') {
+    assert.equal(banglishTask.title, 'Record intro video');
+  }
+
+  const banglishMem = parseUiCommand('memory te add koro Boss prefers 4K');
+  assert.equal(banglishMem.kind, 'memory_add');
 });

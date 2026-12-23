@@ -544,10 +544,11 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
 
       const serveUrl = await bundle({ entryPoint });
       const inputProps = {
-        title: String(spec.title || 'MIKI AI Studio').slice(0, 80),
-        subtitle: String(spec.subtitle || '').slice(0, 140),
-        badgeText: String(spec.badgeText || 'MIKI · STUDIO').slice(0, 32),
+        title: String(spec.title || 'Video').slice(0, 100),
+        subtitle: String(spec.subtitle || '').slice(0, 180),
+        badgeText: String(spec.badgeText || 'VIDEO').slice(0, 40),
         theme: String(spec.theme || 'cyber'),
+        scenes: Array.isArray(spec.scenes) ? spec.scenes.slice(0, 8) : undefined,
       };
       const composition = await selectComposition({
         serveUrl,
@@ -626,11 +627,161 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     return { ok: true, output: 'Opened in Explorer.' };
   }
 
+  async function convertWebmBufferToMp4(payload) {
+    if (activeProc || activeJobId) {
+      return { ok: false, output: 'Another render is already running. Cancel it first.' };
+    }
+    const ff = detectFfmpeg();
+    if (!ff.available || !ff.path) {
+      return { ok: false, output: 'Bundled FFmpeg binary not available for MP4 conversion.' };
+    }
+    const webmBase64 = typeof payload?.webmBase64 === 'string' ? payload.webmBase64 : '';
+    if (!webmBase64) {
+      return { ok: false, output: 'Empty video buffer received.' };
+    }
+    const resolution = Object.prototype.hasOwnProperty.call(RESOLUTION_TABLE, payload.resolution)
+      ? payload.resolution
+      : '1080p';
+    const aspect =
+      payload.aspect === 'portrait' || payload.aspect === 'square' ? payload.aspect : 'landscape';
+    const dims = resolveDimensions(resolution, aspect);
+    const fps = Math.round(clampNum(payload.fps, 15, 60, 30));
+    const expectedSec = clampNum(payload.durationSec, 1, 180, 8);
+    const filename = buildSafeFilename(payload.outputFilename || payload.title || 'topic-video', resolution, aspect, 'mp4');
+    const outputPath = resolveOutputInDownloads(filename);
+    if (!outputPath) {
+      return { ok: false, output: 'Blocked: invalid output path outside Downloads.' };
+    }
+
+    const jobId = `mp4-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpWebm = path.join(os.tmpdir(), `miki-src-${jobId}.webm`);
+    try {
+      const buf = Buffer.from(webmBase64, 'base64');
+      if (buf.length < 100) {
+        return { ok: false, output: 'Recorded WebM buffer is too small.' };
+      }
+      fs.writeFileSync(tmpWebm, buf);
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Failed to write temp WebM.' };
+    }
+
+    activeJobId = jobId;
+    emitProgress({
+      id: jobId,
+      engine: 'ffmpeg',
+      status: 'rendering',
+      progress: 66,
+      stage: `Converting to H.264 MP4 (${dims.width}×${dims.height})...`,
+      resolution,
+      aspect,
+      filename,
+    });
+
+    const args = [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'info',
+      '-i',
+      tmpWebm,
+      '-vf',
+      `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=#040914,setsar=1,fps=${fps}`,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'fast',
+      '-crf',
+      String(dims.crf),
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      '-an',
+      outputPath,
+    ];
+
+    const cleanupTmp = () => {
+      try {
+        if (fs.existsSync(tmpWebm)) fs.unlinkSync(tmpWebm);
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    };
+
+    return new Promise((resolve) => {
+      let stderrTail = '';
+      let durationSec = expectedSec;
+      const proc = spawn(ff.path, args, { shell: false, windowsHide: true });
+      activeProc = proc;
+
+      proc.stderr.on('data', (chunk) => {
+        const text = String(chunk || '');
+        stderrTail = (stderrTail + text).slice(-2000);
+        const parsedDur = parseTimeSeconds(text, /Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
+        if (parsedDur && parsedDur > 0.5) durationSec = parsedDur;
+        const t = parseTimeSeconds(text, /time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
+        if (t !== null && durationSec > 0) {
+          const ratio = Math.min(1, Math.max(0, t / durationSec));
+          const pct = Math.min(99, Math.round(66 + ratio * 33));
+          emitProgress({
+            id: jobId,
+            engine: 'ffmpeg',
+            status: 'rendering',
+            progress: pct,
+            stage: `Encoding MP4 · ${pct}% (${dims.width}×${dims.height})`,
+            resolution,
+            aspect,
+            filename,
+          });
+        }
+      });
+
+      proc.on('error', (err) => {
+        activeProc = null;
+        activeJobId = null;
+        cleanupTmp();
+        const msg = err.message || 'FFmpeg MP4 conversion failed.';
+        emitProgress({ id: jobId, engine: 'ffmpeg', status: 'error', progress: 0, stage: msg, error: msg, resolution, aspect });
+        resolve({ ok: false, output: msg });
+      });
+
+      proc.on('close', (code) => {
+        const wasCancelled = activeJobId === null;
+        activeProc = null;
+        activeJobId = null;
+        cleanupTmp();
+        if (wasCancelled) {
+          resolve({ ok: false, output: 'MP4 conversion cancelled.' });
+          return;
+        }
+        if (code === 0 && fs.existsSync(outputPath)) {
+          emitProgress({
+            id: jobId,
+            engine: 'ffmpeg',
+            status: 'completed',
+            progress: 100,
+            stage: `Saved ${filename} to Downloads`,
+            resolution,
+            aspect,
+            filename,
+            outputPath,
+          });
+          resolve({ ok: true, output: `Saved ${filename} to Downloads.`, data: { outputPath, filename, jobId } });
+        } else {
+          const msg = `FFmpeg MP4 failed (code ${code}). ${stderrTail.slice(-180).trim()}`;
+          emitProgress({ id: jobId, engine: 'ffmpeg', status: 'error', progress: 0, stage: msg, error: msg, resolution, aspect });
+          resolve({ ok: false, output: msg });
+        }
+      });
+    });
+  }
+
   return {
     getStatus,
     pickSourceVideo,
     renderFfmpeg,
     renderRemotionNative,
+    convertWebmBufferToMp4,
     cancelActiveJob,
     revealOutput,
   };

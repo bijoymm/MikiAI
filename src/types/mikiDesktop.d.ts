@@ -27,15 +27,23 @@ export interface MikiDesktopBridge {
   platform: string;
   getTelemetry: () => Promise<DesktopTelemetrySnapshot>;
   openAllowedApp: (appKey: string) => Promise<DesktopActionResult>;
+  openExternal?: (url: string) => Promise<DesktopActionResult>;
   runAllowedCommand: (command: string) => Promise<DesktopActionResult>;
   captureScreenBase64: () => Promise<{ ok: boolean; mimeType?: string; base64?: string; error?: string }>;
   guiAction: (payload: {
-    action: 'click' | 'move' | 'type' | 'hotkey';
+    action: 'click' | 'right_click' | 'double_click' | 'move' | 'scroll' | 'type' | 'hotkey';
     x?: number;
     y?: number;
+    delta?: number;
     text?: string;
     keys?: string;
   }) => Promise<DesktopActionResult>;
+  pcControl?: (
+    action: 'volume_up' | 'volume_down' | 'volume_mute' | 'media_play_pause' | 'media_next' | 'media_prev' | 'lock_screen' | 'minimize_all'
+  ) => Promise<DesktopActionResult>;
+  organizeFolder?: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
+  liveSearch?: (query: string) => Promise<DesktopActionResult>;
+  liveRead?: (url: string) => Promise<DesktopActionResult>;
   listUserFiles: (folder: 'downloads' | 'documents' | 'desktop', query?: string) => Promise<DesktopActionResult>;
   readUserTextFile: (folder: 'downloads' | 'documents' | 'desktop', filename: string) => Promise<DesktopActionResult>;
   writeUserTextFile: (
@@ -124,6 +132,15 @@ export interface MikiDesktopVideoBridge {
   pickSource: () => Promise<DesktopActionResult & { canceled?: boolean }>;
   renderFfmpeg: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
   renderRemotion: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
+  convertToMp4?: (payload: {
+    webmBase64: string;
+    title?: string;
+    outputFilename?: string;
+    resolution: string;
+    aspect: string;
+    fps?: number;
+    durationSec?: number;
+  }) => Promise<DesktopActionResult>;
   cancel: () => Promise<DesktopActionResult>;
   reveal: (outputPath: string) => Promise<DesktopActionResult>;
   onProgress: (callback: (payload: Record<string, unknown>) => void) => () => void;

@@ -107,6 +107,47 @@ test('parseVideoCommandIntent handles English, Banglish, and Bengali commands', 
   assert.equal(bn.resolution, '2k');
   assert.equal(bn.aspect, 'portrait');
 
+  const previewOnly = parseVideoCommandIntent('2k preview dekhao');
+  assert.equal(previewOnly.matched, true);
+  assert.equal(previewOnly.autoRender, false);
+  assert.equal(previewOnly.resolution, '2k');
+
+  const banglishRender = parseVideoCommandIntent('1080 download koro');
+  assert.equal(banglishRender.matched, true);
+  assert.equal(banglishRender.autoRender, true);
+  assert.equal(banglishRender.resolution, '1080p');
+
+  const banano = parseVideoCommandIntent('4k landscape video banaw');
+  assert.equal(banano.matched, true);
+  assert.equal(banano.autoRender, true);
+  assert.equal(banano.resolution, '4k');
+  assert.equal(banano.aspect, 'landscape');
+
+  const topicCmd = parseVideoCommandIntent('Bangladesh travel niye ekta 1080p mp4 video banao');
+  assert.equal(topicCmd.matched, true);
+  assert.equal(topicCmd.autoRender, true);
+  assert.equal(topicCmd.outputFormat, 'mp4');
+  assert.ok(topicCmd.topic?.toLowerCase().includes('bangladesh'));
+  assert.ok(Array.isArray(topicCmd.scenes) && topicCmd.scenes.length >= 4);
+  assert.equal(topicCmd.theme, 'emerald');
+
   const unrelated = parseVideoCommandIntent('what is the weather today');
   assert.equal(unrelated.matched, false);
+});
+
+test('parseAiStoryboardJson validates AI-generated multi-scene scripts safely', async () => {
+  const { parseAiStoryboardJson, buildTopicStoryboard, extractVideoTopic } = await import('./videoStudio');
+  assert.equal(extractVideoTopic('AI future niye 4k video banao'), 'AI future');
+
+  const board = buildTopicStoryboard('Coffee shop promo');
+  assert.equal(board.theme, 'amber');
+  assert.equal(board.scenes.length, 4);
+
+  const valid = parseAiStoryboardJson(
+    '```json\n{"title":"Solar Power","theme":"emerald","scenes":[{"label":"INTRO","headline":"Solar Energy","body":"Clean future","visualKind":"hero"},{"label":"END","headline":"Go Green","body":"Switch today","visualKind":"cta"}]}\n```'
+  );
+  assert.ok(valid);
+  assert.equal(valid!.title, 'Solar Power');
+  assert.equal(valid!.scenes.length, 2);
+  assert.equal(parseAiStoryboardJson('no json here'), null);
 });
