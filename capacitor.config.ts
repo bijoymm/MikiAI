@@ -4,7 +4,7 @@
  */
 const config = {
   appId: 'com.mavxon.miki',
-  appName: 'MIKI AI',
+  appName: 'MIKI AI Assistant',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

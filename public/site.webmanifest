@@ -1,0 +1,25 @@
+{
+  "name": "MIKI AI Assistant",
+  "short_name": "MIKI AI",
+  "description": "MIKI AI Assistant — Futuristic multi-agent command center, live voice, automation, and Remotion + FFmpeg Video Studio.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#060D1A",
+  "background_color": "#060D1A",
+  "icons": [
+    {
+      "src": "./brand/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./brand/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

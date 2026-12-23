@@ -2,7 +2,6 @@ import { KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   COMMAND_PIN_MAX_LENGTH,
-  COMMAND_PIN_MIN_LENGTH,
   validatePinFormat,
 } from '../services/commandPin';
 
@@ -128,25 +127,24 @@ export function CommandPinModal({
         </button>
 
         <div className="flex flex-col items-center text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-400/40 bg-sky-500/12 text-sky-300 shadow-[0_0_24px_rgba(56,189,248,0.22)]">
-            {mode === 'setup' ? <ShieldCheck className="h-6 w-6" /> : mode === 'change' ? <KeyRound className="h-6 w-6" /> : <Lock className="h-6 w-6" />}
+          <img
+            src="./brand/miki-logo-mark.png"
+            alt="MIKI AI"
+            className="mb-2 h-8 w-auto drop-shadow-[0_0_14px_rgba(56,189,248,0.3)]"
+          />
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-sky-400/40 bg-sky-500/12 text-sky-300 shadow-[0_0_24px_rgba(56,189,248,0.22)]">
+            {mode === 'setup' ? <ShieldCheck className="h-5 w-5" /> : mode === 'change' ? <KeyRound className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
           </div>
           <h2 className="mt-3 text-base font-semibold text-slate-50">
             {mode === 'setup'
-              ? 'MIKI Command PIN সেট করুন'
+              ? 'PIN সেট করুন'
               : mode === 'change'
-                ? 'Command PIN পরিবর্তন করুন'
-                : 'কমান্ড দিতে PIN দিন'}
+                ? 'PIN পরিবর্তন করুন'
+                : 'PIN দিন'}
           </h2>
-          <p className="mt-1 text-xs text-slate-400 leading-relaxed">
-            {mode === 'setup'
-              ? `প্রথমবার ${COMMAND_PIN_MIN_LENGTH}–${COMMAND_PIN_MAX_LENGTH} সংখ্যার একটি গোপন PIN দিন। এরপর PIN ছাড়া কেউ MIKI-কে কমান্ড দিতে পারবে না।`
-              : mode === 'change'
-                ? 'আগের PIN দিয়ে নতুন PIN সেট করুন।'
-                : actionLabel
-                  ? `"${actionLabel}" চালু করতে আপনার Command PIN দিন।`
-                  : 'MIKI-কে যেকোনো ভয়েস বা টেক্সট কমান্ড দিতে PIN আনলক করুন।'}
-          </p>
+          {mode === 'unlock' && actionLabel ? (
+            <p className="mt-1 text-xs text-slate-400">{actionLabel}</p>
+          ) : null}
         </div>
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-3">
@@ -211,15 +209,11 @@ export function CommandPinModal({
             {busy
               ? 'যাচাই হচ্ছে...'
               : mode === 'setup'
-                ? 'PIN সেট করে কমান্ড চালু করুন'
+                ? 'সেট করুন'
                 : mode === 'change'
-                  ? 'PIN আপডেট করুন'
+                  ? 'আপডেট করুন'
                   : 'আনলক করুন'}
           </button>
-
-          <p className="text-center text-[10.5px] text-slate-500">
-            PIN কখনো সাধারণ টেক্সট হিসেবে সেভ হয় না (salted SHA-256 hash)।
-          </p>
         </form>
       </div>
     </div>

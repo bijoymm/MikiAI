@@ -213,28 +213,14 @@ export function AiCoreView({
               <Layers className="h-4 w-4 text-sky-300" />
               <div>
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Multi-AI Task Routing (GPT · Claude · DeepSeek · Gemini · Ollama)
+                  Multi-AI Task Routing
                 </h3>
-                <p className="text-xs text-slate-400">
-                  Assign a provider, model ID, and optional HTTPS proxy URL for each agent role.
-                </p>
               </div>
             </div>
             <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-mono text-emerald-200">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              Keys stay server-side
+              Server-side Keys
             </div>
-          </div>
-
-          <div className="rounded-xl border border-amber-400/25 bg-amber-500/8 px-4 py-3 text-xs text-amber-100/90 leading-relaxed">
-            For security, API keys are never entered in the browser or stored in localStorage.
-            Configure secrets such as{' '}
-            <code className="font-mono text-amber-200">OPENAI_API_KEY</code>,{' '}
-            <code className="font-mono text-amber-200">ANTHROPIC_API_KEY</code>,{' '}
-            <code className="font-mono text-amber-200">DEEPSEEK_API_KEY</code>,{' '}
-            <code className="font-mono text-amber-200">GROQ_API_KEY</code>, or{' '}
-            <code className="font-mono text-amber-200">OPENROUTER_API_KEY</code> on your
-            Cloudflare Worker / backend server, then pick the provider &amp; model below.
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
@@ -247,10 +233,7 @@ export function AiCoreView({
                   className="rounded-xl border border-sky-400/16 bg-[#0A1324]/75 p-4 space-y-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-100">{role.label}</div>
-                      <div className="text-[11px] text-slate-400">{role.description}</div>
-                    </div>
+                    <div className="text-xs font-semibold text-slate-100">{role.label}</div>
                     <span className="font-mono text-[10px] text-sky-300 shrink-0">
                       {meta.serverEnvVar}
                     </span>
@@ -371,11 +354,8 @@ export function AiCoreView({
             <Activity className="h-4 w-4 text-sky-300" />
             <div>
               <h3 className="text-sm font-semibold text-slate-100">
-                Multi-Model Router Health &amp; Real Usage
+                Router Health &amp; Usage
               </h3>
-              <p className="text-xs text-slate-400">
-                Live HTTP reachability checks only — unconfigured proxy providers remain Standby/Not Connected.
-              </p>
             </div>
           </div>
           {onProbeProviders ? (

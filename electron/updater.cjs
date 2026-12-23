@@ -38,7 +38,17 @@ function readAppUpdateYml() {
       Boolean(repo) &&
       !owner.startsWith('REPLACE_WITH_') &&
       !repo.startsWith('REPLACE_WITH_');
-    return { provider: 'github', owner, repo, configured, verifyUpdateCodeSignature: true };
+    let verifySig = false;
+    try {
+      const cfgPath = path.join(__dirname, '..', 'electron-builder.json');
+      if (fs.existsSync(cfgPath)) {
+        const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        verifySig = Boolean(raw.win && raw.win.verifyUpdateCodeSignature === true);
+      }
+    } catch {
+      verifySig = false;
+    }
+    return { provider: 'github', owner, repo, configured, verifyUpdateCodeSignature: verifySig };
   } catch {
     return null;
   }
@@ -97,6 +107,7 @@ function createDesktopUpdater({ app, getMainWindow }) {
   const defaultConfig = {
     channel: 'stable',
     autoCheckOnStartup: true,
+    autoDownload: true,
     checkIntervalHours: 6,
   };
 
@@ -108,6 +119,8 @@ function createDesktopUpdater({ app, getMainWindow }) {
         channel: VALID_CHANNELS.has(parsed.channel) ? parsed.channel : 'stable',
         autoCheckOnStartup:
           typeof parsed.autoCheckOnStartup === 'boolean' ? parsed.autoCheckOnStartup : true,
+        autoDownload:
+          typeof parsed.autoDownload === 'boolean' ? parsed.autoDownload : true,
         checkIntervalHours: VALID_INTERVALS.has(parsed.checkIntervalHours)
           ? parsed.checkIntervalHours
           : 6,
@@ -142,6 +155,7 @@ function createDesktopUpdater({ app, getMainWindow }) {
     releaseNotes: '',
     channel: config.channel,
     autoCheckOnStartup: config.autoCheckOnStartup,
+    autoDownload: config.autoDownload,
     checkIntervalHours: config.checkIntervalHours,
     progress: null,
     lastCheckedAt: null,
@@ -149,7 +163,7 @@ function createDesktopUpdater({ app, getMainWindow }) {
     isPackaged,
     updaterReady: Boolean(autoUpdater && isPackaged && publishMeta && publishMeta.configured),
     provider: publishMeta ? `github:${publishMeta.owner}/${publishMeta.repo}` : 'unconfigured',
-    verifyUpdateCodeSignature: Boolean(publishMeta ? publishMeta.verifyUpdateCodeSignature : true),
+    verifyUpdateCodeSignature: Boolean(publishMeta ? publishMeta.verifyUpdateCodeSignature : false),
   };
 
   function emit(eventName, extra = {}) {
@@ -172,8 +186,8 @@ function createDesktopUpdater({ app, getMainWindow }) {
     autoUpdater.channel = config.channel === 'beta' ? 'beta' : 'latest';
     autoUpdater.allowPrerelease = config.channel === 'beta';
     autoUpdater.allowDowngrade = false;
-    autoUpdater.autoDownload = false; // Download only starts explicitly or via background trigger
-    autoUpdater.autoInstallOnAppQuit = false; // Never install silently without confirmation
+    autoUpdater.autoDownload = Boolean(config.autoDownload);
+    autoUpdater.autoInstallOnAppQuit = false; // Never kill an active render or install without user confirmation
   }
 
   function clearPeriodicTimer() {
@@ -366,6 +380,9 @@ function createDesktopUpdater({ app, getMainWindow }) {
     if (patch.autoCheckOnStartup !== undefined) {
       next.autoCheckOnStartup = Boolean(patch.autoCheckOnStartup);
     }
+    if (patch.autoDownload !== undefined) {
+      next.autoDownload = Boolean(patch.autoDownload);
+    }
     if (patch.checkIntervalHours !== undefined) {
       const hours = Number(patch.checkIntervalHours);
       if (!VALID_INTERVALS.has(hours)) {
@@ -376,6 +393,7 @@ function createDesktopUpdater({ app, getMainWindow }) {
     config = next;
     state.channel = next.channel;
     state.autoCheckOnStartup = next.autoCheckOnStartup;
+    state.autoDownload = next.autoDownload;
     state.checkIntervalHours = next.checkIntervalHours;
     saveConfig(next);
     applyChannelToUpdater();

@@ -252,7 +252,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
   }
 
   async function renderFfmpeg(spec) {
-    if (activeProc) {
+    if (activeProc || activeJobId) {
       return { ok: false, output: 'Another render is already running. Cancel it first.' };
     }
     const ff = detectFfmpeg();
@@ -488,6 +488,9 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
   }
 
   async function renderRemotionNative(spec) {
+    if (activeProc || activeJobId) {
+      return { ok: false, output: 'Another render is already running. Cancel it first.' };
+    }
     if (!detectRemotionNative()) {
       return {
         ok: false,
@@ -515,7 +518,11 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     try {
       const { bundle } = require('@remotion/bundler');
       const { selectComposition, renderMedia } = require('@remotion/renderer');
-      const entryPoint = path.join(__dirname, '..', 'src', 'remotion', 'entry.tsx');
+      const rawEntry = path.join(__dirname, '..', 'src', 'remotion', 'entry.tsx');
+      const unpackedEntry = rawEntry.includes('app.asar')
+        ? rawEntry.replace('app.asar', 'app.asar.unpacked')
+        : rawEntry;
+      const entryPoint = fs.existsSync(unpackedEntry) ? unpackedEntry : rawEntry;
       if (!fs.existsSync(entryPoint)) {
         activeJobId = null;
         return {

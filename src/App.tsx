@@ -432,6 +432,7 @@ export default function App() {
   const executeUiCommandRef = useRef<((rawText: string) => { handled: boolean; ok: boolean; summary: string }) | null>(null);
   const [videoActivityLog, setVideoActivityLog] = useState<VideoStudioActivityItem[]>([]);
   const [lastVideoCodeUpdatedAt, setLastVideoCodeUpdatedAt] = useState<number>(0);
+  const [videoAvatarFullscreenOpen, setVideoAvatarFullscreenOpen] = useState(false);
 
   // Command PIN Gate (main dashboard opens directly; PIN required ONLY to issue commands)
   const [commandPinUnlocked, setCommandPinUnlocked] = useState(false);
@@ -3398,9 +3399,10 @@ export default function App() {
       }
 
       if (event === 'downloaded') {
-        setUpdateMessage(
-          `Update v${dState.availableVersion || ''} downloaded and verified. Click Install & Restart when ready.`
-        );
+        const ver = dState.availableVersion || '';
+        const msg = `Update v${ver} downloaded and verified. Click Install & Restart when ready.`;
+        setUpdateMessage(msg);
+        pushLog('OK', 'Auto-Update', msg);
       } else if (event === 'cancelled') {
         setUpdateMessage('Download cancelled.');
       }
@@ -3409,7 +3411,7 @@ export default function App() {
     return () => {
       unsubscribe();
     };
-  }, [runtimePlatform]);
+  }, [runtimePlatform, pushLog]);
 
   // Check Supabase update admin status when signed in
   useEffect(() => {
@@ -3426,9 +3428,9 @@ export default function App() {
     };
   }, [session]);
 
-  // Startup & configurable periodic update checks (only when signed in)
+  // Startup & configurable periodic update checks (works in both signed-in and Local Mode)
   useEffect(() => {
-    if (!session || !updatePrefs.autoCheckOnStartup) return;
+    if (!updatePrefs.autoCheckOnStartup) return;
     const startupTimer = window.setTimeout(() => {
       void handleCheckForUpdates(false);
     }, 6000);
@@ -3447,7 +3449,7 @@ export default function App() {
       window.clearTimeout(startupTimer);
       if (intervalId !== null) window.clearInterval(intervalId);
     };
-  }, [handleCheckForUpdates, session, updatePrefs.autoCheckOnStartup, updatePrefs.checkIntervalHours]);
+  }, [handleCheckForUpdates, updatePrefs.autoCheckOnStartup, updatePrefs.checkIntervalHours]);
 
   const activeSectionLabel =
     NAV_ITEMS.find((item) => item.id === activeSection)?.label ?? 'Command Center';
@@ -4054,9 +4056,28 @@ export default function App() {
                   handleApplyVideoCommand(commandText);
                 });
               }}
+              onOpenAvatarFullscreen={() => setVideoAvatarFullscreenOpen(true)}
             />
           ) : null}
         </main>
+
+        {/* Ready-to-install automatic update banner (never interrupts active work) */}
+        {updateStatus === 'ready-to-install' && updateEvaluation?.targetVersion ? (
+          <div className="mx-3 lg:mx-4 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/12 px-3.5 py-2 text-xs text-emerald-100 backdrop-blur-md">
+            <span>
+              বস, নতুন আপডেট <strong>v{updateEvaluation.targetVersion}</strong> অটো-ডাউনলোড হয়ে প্রস্তুত। কাজ শেষ হলে রিস্টার্ট করে ইনস্টল করুন।
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void handleInstallUpdate();
+              }}
+              className="rounded-lg border border-emerald-300/60 bg-emerald-400/20 px-3 py-1 font-semibold text-emerald-50 hover:bg-emerald-400/30 transition-colors"
+            >
+              এখনই ইনস্টল ও রিস্টার্ট
+            </button>
+          </div>
+        ) : null}
 
         {/* Subtle Non-Intrusive Active Background Task Strip */}
         {activeTaskLabels.length > 0 ? (
@@ -4085,6 +4106,27 @@ export default function App() {
               </div>
             ))}
           </div>
+        ) : null}
+
+        {videoAvatarFullscreenOpen ? (
+          <AiCoreVisualizer
+            voiceState={voiceState}
+            primaryModel={primaryProvider?.name}
+            onActivateVoice={handleToggleVoice}
+            isMutedByVoice={isMutedByVoice}
+            voiceGender={voiceGender}
+            onSelectVoiceGender={handleSelectVoiceGender}
+            outputLevel={voiceOutputLevel}
+            agents={agents}
+            activeVideoJob={activeVideoJob}
+            activeTaskLabels={activeTaskLabels}
+            startFullscreen
+            onExitFullscreen={() => setVideoAvatarFullscreenOpen(false)}
+            onOpenVideoStudio={() => {
+              setVideoAvatarFullscreenOpen(false);
+              setActiveSection('video-studio');
+            }}
+          />
         ) : null}
 
         <CommandPinModal

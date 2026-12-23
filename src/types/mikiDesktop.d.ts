@@ -73,6 +73,7 @@ export interface DesktopUpdateState {
   releaseNotes: string;
   channel: 'stable' | 'beta';
   autoCheckOnStartup: boolean;
+  autoDownload?: boolean;
   checkIntervalHours: 0 | 1 | 6 | 12 | 24;
   progress: DesktopUpdateProgress | null;
   lastCheckedAt: string | null;
@@ -105,6 +106,7 @@ export interface MikiDesktopUpdateBridge {
   setConfig: (patch: {
     channel?: 'stable' | 'beta';
     autoCheckOnStartup?: boolean;
+    autoDownload?: boolean;
     checkIntervalHours?: 0 | 1 | 6 | 12 | 24;
   }) => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
   onEvent: (callback: (payload: DesktopUpdateEvent) => void) => () => void;

@@ -94,6 +94,33 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}
 
+      - name: Install native Windows video engines (FFmpeg + Remotion Renderer)
+        shell: pwsh
+        run: |
+          $remotionVer = node -p "require('./node_modules/remotion/package.json').version"
+          Write-Host "Installing ffmpeg-static + @remotion/renderer@$remotionVer + @remotion/bundler@$remotionVer..."
+          npm install --no-save --legacy-peer-deps ffmpeg-static "@remotion/renderer@$remotionVer" "@remotion/bundler@$remotionVer"
+
+      - name: Configure auto-update GitHub repository in CI build
+        shell: pwsh
+        env:
+          GITHUB_REPO_FULL: ${{ github.repository }}
+        run: |
+          @'
+          const fs = require('node:fs');
+          const [owner, repo] = (process.env.GITHUB_REPO_FULL || '').split('/');
+          if (!owner || !repo) process.exit(0);
+          const cfg = JSON.parse(fs.readFileSync('electron-builder.json', 'utf8'));
+          const pub = Array.isArray(cfg.publish) ? cfg.publish[0] : cfg.publish;
+          if (pub && (!pub.owner || pub.owner.startsWith('REPLACE_WITH_') || !pub.repo || pub.repo.startsWith('REPLACE_WITH_'))) {
+            pub.owner = owner;
+            pub.repo = repo;
+            cfg.publish = [pub];
+            fs.writeFileSync('electron-builder.json', JSON.stringify(cfg, null, 2) + '\n');
+            console.log('Auto-configured GitHub auto-update target:', owner + '/' + repo);
+          }
+          '@ | node
+
       - name: Build NSIS installer (dry-run when should_publish=false)
         shell: pwsh
         env:

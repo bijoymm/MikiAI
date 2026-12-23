@@ -562,12 +562,7 @@ export function ConversationsView({
   return (
     <section className="miki-panel rounded-2xl flex flex-col h-[calc(100vh-11rem)] min-h-[460px] overflow-hidden relative">
       <div className="flex items-center justify-between border-b border-sky-400/18 px-5 py-3">
-        <div>
-          <h2 className="text-sm font-semibold text-slate-100">Conversations with MIKI</h2>
-          <p className="text-xs text-slate-400">
-            Recent chats stay at top · scroll down for past history · exact model shown per reply.
-          </p>
-        </div>
+        <h2 className="text-sm font-semibold text-slate-100">Conversations</h2>
         <span className="font-mono text-xs text-emerald-300">{primaryModel}</span>
       </div>
 

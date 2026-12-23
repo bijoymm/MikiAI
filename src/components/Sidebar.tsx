@@ -1,5 +1,4 @@
 import {
-  Activity,
   BookOpen,
   Bot,
   CalendarDays,
@@ -94,17 +93,16 @@ export function Sidebar({
       {/* Brand Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-sky-400/15 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/40 bg-sky-400/10 text-sky-300 shadow-[0_0_20px_rgba(56,189,248,0.22)]">
-            <Activity className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="font-semibold text-sm tracking-wide text-slate-50 leading-tight whitespace-nowrap">
-              MIKI
-            </div>
-            <div className="text-[10.5px] font-medium text-sky-300/80 whitespace-nowrap leading-tight">
-              Command Center
-            </div>
-          </div>
+          <img
+            src="./brand/miki-logo-mark.png"
+            alt="MIKI AI"
+            className="h-8 w-auto shrink-0 drop-shadow-[0_0_12px_rgba(56,189,248,0.32)]"
+          />
+          <img
+            src="./brand/miki-wordmark-dark.png"
+            alt="MIKI AI Assistant"
+            className="h-7 w-auto min-w-0 object-contain"
+          />
         </div>
         {mobileOpen && onCloseMobile ? (
           <button

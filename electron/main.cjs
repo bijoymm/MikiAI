@@ -383,7 +383,17 @@ function registerIpcHandlers() {
 }
 
 function createMainWindow() {
+  const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
+  const pngPath = path.join(__dirname, '..', 'build', 'icon.png');
+  const windowIcon = fs.existsSync(icoPath)
+    ? icoPath
+    : fs.existsSync(pngPath)
+      ? pngPath
+      : undefined;
+
   const win = new BrowserWindow({
+    title: 'MIKI AI Assistant',
+    icon: windowIcon,
     width: 1440,
     height: 900,
     minWidth: 1024,

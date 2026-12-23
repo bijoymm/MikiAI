@@ -1,29 +1,40 @@
 {
   "appId": "com.mavxon.miki",
-  "productName": "MIKI AI Command Center",
+  "productName": "MIKI AI Assistant",
   "directories": {
     "output": "release"
   },
   "files": [
     "dist/**/*",
     "electron/**/*",
+    "src/remotion/**/*",
+    "build/icon.png",
+    "build/icon.ico",
     "package.json",
     "electron-builder.json"
   ],
   "asarUnpack": [
-    "**/node_modules/ffmpeg-static/**"
+    "**/node_modules/ffmpeg-static/**",
+    "**/node_modules/@remotion/**",
+    "**/node_modules/esbuild/**",
+    "src/remotion/**"
   ],
   "win": {
+    "icon": "build/icon.ico",
     "target": [
       "nsis"
     ],
     "artifactName": "MIKI-AI-Setup-${version}.${ext}",
-    "verifyUpdateCodeSignature": true
+    "verifyUpdateCodeSignature": false
   },
   "nsis": {
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
-    "deleteAppDataOnUninstall": false
+    "deleteAppDataOnUninstall": false,
+    "installerIcon": "build/icon.ico",
+    "uninstallerIcon": "build/icon.ico",
+    "installerHeaderIcon": "build/icon.ico",
+    "shortcutName": "MIKI AI Assistant"
   },
   "publish": [
     {

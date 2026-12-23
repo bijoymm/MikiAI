@@ -3,18 +3,61 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MIKI AI Command Center</title>
-    <meta name="description" content="A futuristic dark-mode AI command center dashboard for monitoring agents, telemetry, memory, workflows, and voice interactions." />
-    <meta property="og:title" content="MIKI AI Command Center" />
-    <meta property="og:description" content="A futuristic dark-mode AI command center dashboard for monitoring agents, telemetry, memory, workflows, and voice interactions." />
+    <meta name="theme-color" content="#060D1A" />
+    <title>MIKI AI Assistant</title>
+    <meta name="description" content="MIKI AI Assistant — A futuristic dark-mode multi-agent command center for live voice, automation, memory, workflows, and video creation." />
+    <meta property="og:title" content="MIKI AI Assistant" />
+    <meta property="og:description" content="MIKI AI Assistant — A futuristic dark-mode multi-agent command center for live voice, automation, memory, workflows, and video creation." />
     <meta property="og:type" content="website" />
+    <meta property="og:image" content="./brand/icon-512.png" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="MIKI AI Assistant" />
+    <meta name="twitter:image" content="./brand/icon-512.png" />
+    <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="./favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./site.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <style>
+      @keyframes mikiBootBar {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(220%); }
+      }
+      @keyframes mikiBootFloat {
+        0%, 100% { transform: translateY(0px); }
+        50% { transform: translateY(-4px); }
+      }
+    </style>
   </head>
   <body class="bg-[#060D1A] text-slate-100 antialiased selection:bg-sky-400/30 selection:text-sky-100">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        role="status"
+        aria-label="Loading MIKI AI Assistant"
+        style="min-height:100vh;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(circle at 50% 42%,rgba(56,189,248,0.14) 0%,rgba(139,92,246,0.07) 36%,#060D1A 74%);font-family:'Plus Jakarta Sans',system-ui,sans-serif;"
+      >
+        <img
+          src="./brand/miki-logo-mark.png"
+          alt="MIKI AI Logo"
+          width="96"
+          height="65"
+          style="width:96px;height:auto;filter:drop-shadow(0 0 24px rgba(56,189,248,0.38));animation:mikiBootFloat 2.8s ease-in-out infinite;"
+        />
+        <img
+          src="./brand/miki-wordmark-dark.png"
+          alt="MIKI AI Assistant"
+          width="172"
+          height="64"
+          style="width:172px;height:auto;opacity:0.96;"
+        />
+        <div style="width:168px;height:3px;border-radius:999px;background:rgba(56,189,248,0.16);overflow:hidden;">
+          <div style="width:45%;height:100%;border-radius:999px;background:linear-gradient(90deg,#06B6D4,#6366F1,#D946EF);animation:mikiBootBar 1.3s ease-in-out infinite;"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

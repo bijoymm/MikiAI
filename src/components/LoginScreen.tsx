@@ -1,5 +1,4 @@
 import {
-  Activity,
   AlertCircle,
   Eye,
   EyeOff,
@@ -76,18 +75,17 @@ export function LoginScreen() {
       <div className="relative w-full max-w-md miki-panel rounded-2xl border border-sky-400/25 p-7 sm:p-8 shadow-[0_24px_80px_rgba(2,8,23,0.85)]">
         {/* Top Brand Emblem */}
         <div className="flex flex-col items-center text-center mb-7">
-          <div className="relative mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-sky-400/45 bg-sky-400/12 shadow-[0_0_28px_rgba(56,189,248,0.28)]">
-            <Activity className="h-7 w-7 text-sky-300" />
-            <span className="absolute -right-1 -top-1 flex h-3 w-3">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60" />
-              <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-400 border border-[#060D1A]" />
-            </span>
-          </div>
-
-          <h1 className="text-xl sm:text-2xl font-bold tracking-[0.14em] text-slate-50">
-            MIKI COMMAND CENTER
-          </h1>
-          <p className="mt-1.5 text-xs font-mono tracking-wider text-sky-300/85">
+          <img
+            src="./brand/miki-logo-mark.png"
+            alt="MIKI AI Logo"
+            className="mb-3 h-14 w-auto drop-shadow-[0_0_24px_rgba(56,189,248,0.35)]"
+          />
+          <img
+            src="./brand/miki-wordmark-dark.png"
+            alt="MIKI AI Assistant"
+            className="h-12 w-auto object-contain"
+          />
+          <p className="mt-2.5 text-xs font-mono tracking-wider text-sky-300/85">
             Operator Authentication Required
           </p>
         </div>

@@ -514,9 +514,6 @@ export function ToolsSkillsView({
               </div>
               <span className="font-mono text-[10px] text-amber-300">Not Paired</span>
             </div>
-            <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              OpenAPI-style contract for pairing an Android app to PC Bridge v3 with Bearer token auth and Approval Gate callbacks.
-            </p>
           </div>
           {onDownloadCompanionSpec ? (
             <button
@@ -539,9 +536,6 @@ export function ToolsSkillsView({
               </div>
               <span className="font-mono text-[10px] text-amber-300">Local Daemon Required</span>
             </div>
-            <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              Starter config for running local openWakeWord or Vosk ("hey miki") on your PC so audio stays offline before wake detection.
-            </p>
           </div>
           {onDownloadWakeWordConfig ? (
             <button

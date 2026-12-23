@@ -6,6 +6,7 @@ import {
   FileJson2,
   Film,
   FolderOpen,
+  Maximize2,
   MonitorPlay,
   Play,
   SlidersHorizontal,
@@ -51,6 +52,7 @@ interface VideoStudioViewProps {
   onPickSourceVideo: () => void;
   onRevealOutput: (outputPath: string) => void;
   onApplyCommand: (commandText: string) => void;
+  onOpenAvatarFullscreen?: () => void;
 }
 
 const RESOLUTIONS: VideoResolutionKey[] = ['720p', '1080p', '2k', '4k'];
@@ -301,6 +303,7 @@ export function VideoStudioView({
   onPickSourceVideo,
   onRevealOutput,
   onApplyCommand,
+  onOpenAvatarFullscreen,
 }: VideoStudioViewProps) {
   const [commandInput, setCommandInput] = useState('');
   const [lastPreviewHint, setLastPreviewHint] = useState<string | null>(null);
@@ -420,17 +423,9 @@ export function VideoStudioView({
     <div className="space-y-4">
       {/* Header + Engine Status + Parallel Work Badge */}
       <div className="miki-panel rounded-2xl p-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2 text-sky-300">
-            <Film className="h-5 w-5" />
-            <h1 className="text-lg font-semibold text-slate-50">MIKI Video Studio</h1>
-            <span className="font-mono text-[10.5px] uppercase tracking-wider text-emerald-300">
-              Live Code ↔ Preview
-            </span>
-          </div>
-          <p className="text-xs text-slate-400">
-            বাঁ পাশে Agent যে ভিডিও কোড লিখছে তা লাইভ দেখা যাবে, ডান পাশে সাথে সাথে প্রিভিউ আপডেট হবে। রেন্ডার চলাকালীন অন্য কাজও কোনো বাধা ছাড়াই করতে পারবেন।
-          </p>
+        <div className="flex flex-wrap items-center gap-2 text-sky-300">
+          <Film className="h-5 w-5" />
+          <h1 className="text-lg font-semibold text-slate-50">MIKI Video Studio</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
@@ -448,6 +443,16 @@ export function VideoStudioView({
                 ? 'FFmpeg not found'
                 : 'Browser WebM Export'}
           </span>
+          {onOpenAvatarFullscreen ? (
+            <button
+              type="button"
+              onClick={onOpenAvatarFullscreen}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/12 px-2.5 py-1 text-violet-100 hover:bg-violet-500/22"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              Avatar Fullscreen
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => setShowInspector((v) => !v)}

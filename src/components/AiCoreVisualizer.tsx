@@ -34,6 +34,10 @@ interface AiCoreVisualizerProps {
   activeTaskLabels?: string[];
   /** Optional handler to jump to Video Studio from fullscreen dock. */
   onOpenVideoStudio?: () => void;
+  /** Render immediately as a fullscreen network overlay (e.g. launched from Video Studio). */
+  startFullscreen?: boolean;
+  /** Callback invoked when closing a fullscreen overlay launched externally. */
+  onExitFullscreen?: () => void;
 }
 
 const STATE_META: Record<
@@ -260,6 +264,18 @@ function ProceduralMikiOrb({
           {/* Central atmospheric glow */}
           <circle cx="130" cy="130" r="62" fill={`url(#${innerId})`} />
 
+          {/* Official MIKI AI ribbon emblem subtly integrated in the core */}
+          <image
+            href="./brand/miki-logo-mark.png"
+            x="92"
+            y="104"
+            width="76"
+            height="52"
+            preserveAspectRatio="xMidYMid meet"
+            opacity={isSpeaking ? 0.42 + clampedLevel * 0.25 : isLive ? 0.34 : 0.28}
+            style={{ transition: 'opacity 140ms ease-out' }}
+          />
+
           {/* Calm horizontal acoustic wave */}
           <path
             d={`M 56 130 Q 82 ${130 - 10 - clampedLevel * 28}, 106 130 T 156 130 T 204 130`}
@@ -332,9 +348,12 @@ export function AiCoreVisualizer({
   activeVideoJob = null,
   activeTaskLabels = [],
   onOpenVideoStudio,
+  startFullscreen = false,
+  onExitFullscreen,
 }: AiCoreVisualizerProps) {
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(startFullscreen);
   const containerRef = useRef<HTMLElement | null>(null);
+  const enteredNativeFsRef = useRef(false);
   const rawUid = useId();
   const uid = rawUid.replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -348,17 +367,24 @@ export function AiCoreVisualizer({
   const activeAgentCount = agents.filter((a) => a.status === 'active').length;
 
   useEffect(() => {
+    const closeFullscreen = () => {
+      setIsFullscreen(false);
+      if (enteredNativeFsRef.current && document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+      enteredNativeFsRef.current = false;
+      onExitFullscreen?.();
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isFullscreen) {
-        setIsFullscreen(false);
-        if (document.fullscreenElement) {
-          void document.exitFullscreen?.().catch(() => {});
-        }
+        closeFullscreen();
       }
     };
     const onFsChange = () => {
-      if (!document.fullscreenElement) {
+      if (enteredNativeFsRef.current && !document.fullscreenElement) {
+        enteredNativeFsRef.current = false;
         setIsFullscreen(false);
+        onExitFullscreen?.();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -367,22 +393,30 @@ export function AiCoreVisualizer({
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('fullscreenchange', onFsChange);
     };
-  }, [isFullscreen]);
+  }, [isFullscreen, onExitFullscreen]);
 
   const toggleFullscreen = () => {
     if (isFullscreen) {
       setIsFullscreen(false);
-      if (document.fullscreenElement) {
+      if (enteredNativeFsRef.current && document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
+      enteredNativeFsRef.current = false;
+      onExitFullscreen?.();
       return;
     }
     setIsFullscreen(true);
     const el = containerRef.current;
     if (el && el.requestFullscreen) {
-      void el.requestFullscreen().catch(() => {
-        // Fallback fixed viewport overlay already active inside iframe
-      });
+      void el
+        .requestFullscreen()
+        .then(() => {
+          enteredNativeFsRef.current = true;
+        })
+        .catch(() => {
+          // Fixed viewport overlay remains active inside iframe / Electron
+          enteredNativeFsRef.current = false;
+        });
     }
   };
 
@@ -703,20 +737,40 @@ export function AiCoreVisualizer({
             </div>
           </div>
 
-          {/* Optional live Video Studio render badge inside fullscreen */}
-          {isVideoBusy ? (
-            <div className="mt-2 inline-flex items-center gap-3 rounded-xl border border-sky-400/35 bg-[#0A1324]/90 px-3.5 py-2 text-xs text-sky-100 backdrop-blur-md">
-              <Film className="h-4 w-4 text-sky-300 shrink-0" />
-              <span className="truncate max-w-[260px]">{activeVideoJob.stage}</span>
-              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className="h-full bg-sky-400 transition-[width] duration-300"
-                  style={{ width: `${Math.min(100, Math.max(0, activeVideoJob.progress))}%` }}
-                />
-              </div>
-              <span className="font-mono text-[10.5px] tabular-nums">{activeVideoJob.progress}%</span>
-            </div>
-          ) : null}
+          {/* Live Video Studio node card inside fullscreen (always visible) */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsFullscreen(false);
+              if (enteredNativeFsRef.current && document.fullscreenElement) {
+                void document.exitFullscreen?.().catch(() => {});
+              }
+              enteredNativeFsRef.current = false;
+              onExitFullscreen?.();
+              onOpenVideoStudio?.();
+            }}
+            className="mt-2 inline-flex items-center gap-3 rounded-xl border border-sky-400/35 bg-[#0A1324]/90 px-3.5 py-2 text-xs text-sky-100 hover:bg-sky-500/15 backdrop-blur-md transition-colors"
+          >
+            <Film className="h-4 w-4 text-sky-300 shrink-0" />
+            <span className="truncate max-w-[280px]">
+              {isVideoBusy && activeVideoJob
+                ? activeVideoJob.stage
+                : 'Video Studio · Remotion + FFmpeg (720p / 1080p / 2K / 4K)'}
+            </span>
+            {isVideoBusy && activeVideoJob ? (
+              <>
+                <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full bg-sky-400 transition-[width] duration-300"
+                    style={{ width: `${Math.min(100, Math.max(0, activeVideoJob.progress))}%` }}
+                  />
+                </div>
+                <span className="font-mono text-[10.5px] tabular-nums">{activeVideoJob.progress}%</span>
+              </>
+            ) : (
+              <span className="font-mono text-[10px] text-emerald-300 uppercase">READY</span>
+            )}
+          </button>
         </div>
       )}
 

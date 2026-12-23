@@ -591,17 +591,9 @@ export function UpdateCenterModal({
           ) : !isUpdateAdmin ? (
             <div className="rounded-2xl border border-amber-400/25 bg-amber-500/8 p-6 text-center space-y-2">
               <Lock className="mx-auto h-7 w-7 text-amber-300" />
-              <h3 className="text-sm font-semibold text-slate-100">Admin Access Protected</h3>
-              <p className="mx-auto max-w-md text-xs leading-relaxed text-slate-300">
-                Release publishing is strictly restricted by Supabase Row Level Security. Run{' '}
-                <code className="rounded bg-[#060D1A] px-1.5 py-0.5 font-mono text-[11px] text-sky-200">
-                  supabase/migrations/003_app_updates.sql
-                </code>{' '}
-                and add your account UUID to{' '}
-                <code className="rounded bg-[#060D1A] px-1.5 py-0.5 font-mono text-[11px] text-sky-200">
-                  public.app_update_admins
-                </code>
-                . Private GitHub tokens and signing keys must never be entered in the browser.
+              <h3 className="text-sm font-semibold text-slate-100">Admin Access Required</h3>
+              <p className="mx-auto max-w-sm text-xs text-slate-400">
+                রিলিজ পাবলিশ শুধুমাত্র অনুমোদিত অ্যাডমিন অ্যাকাউন্টের জন্য।
               </p>
             </div>
           ) : (
