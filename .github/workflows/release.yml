@@ -200,9 +200,13 @@ jobs:
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}
 
       - name: Decode release keystore from GitHub Secret
-        if: steps.check_android.outputs.exists == 'true' && secrets.ANDROID_KEYSTORE_BASE64 != ''
+        if: steps.check_android.outputs.exists == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/miki-release.keystore
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/miki-release.keystore
+          fi
 
       - name: Assemble release APK
         if: steps.check_android.outputs.exists == 'true'
@@ -268,65 +272,3 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           CHANNEL: ${{ needs.meta.outputs.channel }}
-          MANDATORY: ${{ github.event.inputs.mandatory || 'false' }}
-        run: |
-          node - <<'EOF'
-          const fs = require('node:fs');
-          const repo = process.env.REPO;
-          const tag = process.env.TAG;
-          const version = process.env.VERSION;
-          const channel = process.env.CHANNEL === 'beta' ? 'beta' : 'stable';
-          const mandatory = process.env.MANDATORY === 'true';
-          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
-
-          const platforms = {
-            web: {
-              version,
-              url: 'https://miki.mavxon.com',
-            },
-          };
-
-          if (fs.existsSync('artifacts/windows/windows-meta.json')) {
-            const w = JSON.parse(fs.readFileSync('artifacts/windows/windows-meta.json', 'utf8'));
-            platforms.windows = {
-              version: w.version || version,
-              url: `${baseUrl}/${w.fileName}`,
-              sha256: w.sha256,
-              sizeBytes: w.sizeBytes,
-            };
-          }
-
-          if (fs.existsSync('artifacts/android/android-meta.json')) {
-            const a = JSON.parse(fs.readFileSync('artifacts/android/android-meta.json', 'utf8'));
-            platforms.android = {
-              version: a.version || version,
-              versionCode: a.versionCode || 100,
-              url: `${baseUrl}/${a.fileName}`,
-              sha256: a.sha256,
-              sizeBytes: a.sizeBytes,
-              packageId: 'com.mavxon.miki',
-            };
-          }
-
-          const manifest = {
-            schemaVersion: 1,
-            appId: 'com.mavxon.miki',
-            appVersion: version,
-            minimumSupportedVersion: '1.0.0',
-            latestStableVersion: channel === 'stable' ? version : '1.0.0',
-            latestBetaVersion: channel === 'beta' ? version : null,
-            mandatory,
-            releaseNotes: `MIKI AI ${tag} (${channel}) automated build.`,
-            publishedAt: new Date().toISOString(),
-            channel,
-            platforms,
-          };
-
-          fs.writeFileSync('update-manifest.json', JSON.stringify(manifest, null, 2));
-          EOF
-
-      - name: Upload unified manifest artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: miki-update-manifest
-          path: update-manifest.json
