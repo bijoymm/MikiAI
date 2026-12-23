@@ -1,6 +1,6 @@
 {
   "appId": "com.mavxon.miki",
-  "productName": "MIKI AI Assistant",
+  "productName": "miki ai assistant",
   "directories": {
     "output": "release"
   },
@@ -8,8 +8,6 @@
     "dist/**/*",
     "electron/**/*",
     "src/remotion/**/*",
-    "build/icon.png",
-    "build/icon.ico",
     "package.json",
     "electron-builder.json"
   ],
@@ -20,7 +18,7 @@
     "src/remotion/**"
   ],
   "win": {
-    "icon": "build/icon.ico",
+    "icon": "electron/assets/icon.ico",
     "target": [
       "nsis"
     ],
@@ -31,9 +29,9 @@
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "deleteAppDataOnUninstall": false,
-    "installerIcon": "build/icon.ico",
-    "uninstallerIcon": "build/icon.ico",
-    "installerHeaderIcon": "build/icon.ico",
+    "installerIcon": "electron/assets/icon.ico",
+    "uninstallerIcon": "electron/assets/icon.ico",
+    "installerHeaderIcon": "electron/assets/icon.ico",
     "shortcutName": "MIKI AI Assistant"
   },
   "publish": [

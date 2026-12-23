@@ -383,8 +383,8 @@ function registerIpcHandlers() {
 }
 
 function createMainWindow() {
-  const icoPath = path.join(__dirname, '..', 'build', 'icon.ico');
-  const pngPath = path.join(__dirname, '..', 'build', 'icon.png');
+  const icoPath = path.join(__dirname, 'assets', 'icon.ico');
+  const pngPath = path.join(__dirname, 'assets', 'icon.png');
   const windowIcon = fs.existsSync(icoPath)
     ? icoPath
     : fs.existsSync(pngPath)
