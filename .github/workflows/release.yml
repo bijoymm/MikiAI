@@ -1,4 +1,4 @@
-name: MIKI AI Release Build (Windows + Android)
+name: MIKI AI Release Build
 
 on:
   push:
@@ -15,12 +15,12 @@ on:
           - stable
           - beta
       publish_release:
-        description: 'Publish artifacts to GitHub Releases (false = dry-run artifacts only)'
+        description: 'Publish artifacts to GitHub Releases'
         required: true
-        default: false
+        default: true
         type: boolean
       mandatory:
-        description: 'Mark release as mandatory in generated update-manifest.json'
+        description: 'Mark release as mandatory'
         required: false
         default: false
         type: boolean
@@ -94,14 +94,13 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}
 
-      - name: Install native Windows video engines (FFmpeg + Remotion Renderer)
+      - name: Install native Windows video engines
         shell: pwsh
         run: |
           $remotionVer = node -p "require('./node_modules/remotion/package.json').version"
-          Write-Host "Installing ffmpeg-static + @remotion/renderer@$remotionVer + @remotion/bundler@$remotionVer..."
           npm install --no-save --legacy-peer-deps ffmpeg-static "@remotion/renderer@$remotionVer" "@remotion/bundler@$remotionVer"
 
-      - name: Configure auto-update GitHub repository in CI build
+      - name: Configure auto-update GitHub repository
         shell: pwsh
         env:
           GITHUB_REPO_FULL: ${{ github.repository }}
@@ -117,11 +116,10 @@ jobs:
             pub.repo = repo;
             cfg.publish = [pub];
             fs.writeFileSync('electron-builder.json', JSON.stringify(cfg, null, 2) + '\n');
-            console.log('Auto-configured GitHub auto-update target:', owner + '/' + repo);
           }
           '@ | node
 
-      - name: Build NSIS installer (dry-run when should_publish=false)
+      - name: Build NSIS installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,7 +172,6 @@ jobs:
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Android build: commit android/ (run npx cap add android + apply android-plugin/README.md)."
           fi
 
       - uses: actions/setup-node@v4
@@ -272,3 +269,13 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           CHANNEL: ${{ needs.meta.outputs.channel }}
+          MANDATORY: ${{ github.event.inputs.mandatory || 'false' }}
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const repo = process.env.REPO;
+          const tag = process.env.TAG;
+          const version = process.env.VERSION;
+          const channel = process.env.CHANNEL === "beta" ? "beta" : "stable";
+          const mandatory = process.env.MANDATORY === "true";
+          const baseUrl = "https://github.com" + repo + "/releases/download/" + tag;
