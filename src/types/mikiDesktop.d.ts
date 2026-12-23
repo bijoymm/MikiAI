@@ -45,6 +45,7 @@ export interface MikiDesktopBridge {
   ) => Promise<DesktopActionResult>;
   findDuplicateFiles: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
   update?: MikiDesktopUpdateBridge;
+  video?: MikiDesktopVideoBridge;
 }
 
 export interface DesktopUpdateProgress {
@@ -107,6 +108,23 @@ export interface MikiDesktopUpdateBridge {
     checkIntervalHours?: 0 | 1 | 6 | 12 | 24;
   }) => Promise<{ ok: boolean; error?: string; state?: DesktopUpdateState }>;
   onEvent: (callback: (payload: DesktopUpdateEvent) => void) => () => void;
+}
+
+export interface MikiDesktopVideoBridge {
+  getStatus: () => Promise<{
+    platform: 'electron';
+    ffmpegAvailable: boolean;
+    ffmpegPath: string | null;
+    ffmpegSource: 'bundled' | 'system' | 'none';
+    remotionAvailable: boolean;
+    downloadsDir: string | null;
+  } | null>;
+  pickSource: () => Promise<DesktopActionResult & { canceled?: boolean }>;
+  renderFfmpeg: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
+  renderRemotion: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
+  cancel: () => Promise<DesktopActionResult>;
+  reveal: (outputPath: string) => Promise<DesktopActionResult>;
+  onProgress: (callback: (payload: Record<string, unknown>) => void) => () => void;
 }
 
 declare global {

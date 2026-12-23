@@ -26,6 +26,7 @@ export const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
   { id: 'knowledge-base', label: 'Knowledge Base' },
   { id: 'tools-skills', label: 'Tools & Skills' },
   { id: 'workflows', label: 'Workflows' },
+  { id: 'video-studio', label: 'Video Studio' },
 ];
 
 export function clamp(value: number, min: number, max: number): number {

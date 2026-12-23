@@ -1,0 +1,917 @@
+import { Player } from '@remotion/player';
+import {
+  CheckCircle2,
+  Code2,
+  Download,
+  FileJson2,
+  Film,
+  FolderOpen,
+  MonitorPlay,
+  Play,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Upload,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { MikiVideoComposition } from '../../remotion/MikiVideoComposition';
+import {
+  ASPECT_LABELS,
+  buildSafeOutputFilename,
+  getVideoDimensions,
+  parseVideoCommandIntent,
+  RESOLUTION_LABELS,
+  THEME_PALETTES,
+  type VideoAspectKey,
+  type VideoEngineStatus,
+  type VideoProjectSpec,
+  type VideoRenderJob,
+  type VideoResolutionKey,
+  type VideoThemeKey,
+} from '../../services/videoStudio';
+
+export interface VideoStudioActivityItem {
+  id: string;
+  time: string;
+  text: string;
+  kind: 'code' | 'preview' | 'render' | 'done';
+}
+
+interface VideoStudioViewProps {
+  spec: VideoProjectSpec;
+  onChangeSpec: (patch: Partial<VideoProjectSpec>) => void;
+  engineStatus: VideoEngineStatus | null;
+  activeJob: VideoRenderJob | null;
+  activityLog?: VideoStudioActivityItem[];
+  lastCodeUpdatedAt?: number;
+  onStartRender: (mode: 'auto' | 'ffmpeg' | 'remotion' | 'browser-webm') => void;
+  onCancelRender: () => void;
+  onPickSourceVideo: () => void;
+  onRevealOutput: (outputPath: string) => void;
+  onApplyCommand: (commandText: string) => void;
+}
+
+const RESOLUTIONS: VideoResolutionKey[] = ['720p', '1080p', '2k', '4k'];
+const ASPECTS: VideoAspectKey[] = ['landscape', 'portrait', 'square'];
+const THEMES: VideoThemeKey[] = ['cyber', 'emerald', 'violet', 'amber'];
+
+/**
+ * Generates readable live Remotion TSX source mirroring the current spec
+ * so the operator can watch MIKI write/edit the video code side-by-side
+ * with the real-time Remotion preview.
+ */
+function generateLiveCompositionCode(spec: VideoProjectSpec): string {
+  const dims = getVideoDimensions(spec.resolution, spec.aspect);
+  const frames = Math.max(60, Math.round(spec.durationSec * spec.fps));
+  const safeTitle = JSON.stringify(spec.title);
+  const safeSubtitle = JSON.stringify(spec.subtitle);
+  const safeBadge = JSON.stringify(spec.badgeText);
+  const ffmpegLine = spec.sourceName
+    ? `\n// Local FFmpeg source: ${JSON.stringify(spec.sourceName)}\n// Trim: ${spec.trimStartSec}s -> ${spec.trimEndSec ?? 'end'} | Speed: ${spec.speed}x | Audio: ${spec.muteAudio ? 'MUTED' : `${Math.round(spec.volume * 100)}%`}`
+    : '';
+
+  return `import { Composition } from 'remotion';
+import { MikiVideoComposition } from './MikiVideoComposition';${ffmpegLine}
+
+export const MikiLiveScene = () => (
+  <Composition
+    id="MikiStudioComposition"
+    component={MikiVideoComposition}
+    width={${dims.width}}
+    height={${dims.height}}
+    fps={${spec.fps}}
+    durationInFrames={${frames}} // ${spec.durationSec}s
+    defaultProps={{
+      title: ${safeTitle},
+      subtitle: ${safeSubtitle},
+      badgeText: ${safeBadge},
+      theme: "${spec.theme}",
+    }}
+  />
+);`;
+}
+
+/**
+ * Genuine browser Canvas + MediaRecorder WebM exporter so Web & Cloudflare
+ * users can download playable videos at the selected resolution/aspect without
+ * requiring server-side FFmpeg or Chromium binaries.
+ */
+export async function exportBrowserWebmVideo(
+  spec: VideoProjectSpec,
+  onProgress: (pct: number, stage: string) => void,
+  signal: AbortSignal
+): Promise<{ blob: Blob; filename: string }> {
+  const dims = getVideoDimensions(spec.resolution, spec.aspect);
+  const palette = THEME_PALETTES[spec.theme] ?? THEME_PALETTES.cyber;
+
+  const maxEdge = Math.max(dims.width, dims.height);
+  const scale = maxEdge > 2560 ? 2560 / maxEdge : 1;
+  const cw = Math.round((dims.width * scale) / 2) * 2;
+  const ch = Math.round((dims.height * scale) / 2) * 2;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Browser canvas context unavailable.');
+  }
+  if (typeof canvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+    throw new Error('This browser does not support MediaRecorder WebM export.');
+  }
+
+  const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+  const fps = 30;
+  const stream = canvas.captureStream(fps);
+  const recorder = new MediaRecorder(stream, {
+    mimeType,
+    videoBitsPerSecond: Math.min(18_000_000, dims.videoBitrateKbps * 1000),
+  });
+
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const durationMs = Math.max(2000, Math.min(30000, Math.round(spec.durationSec * 1000)));
+  const minDim = Math.min(cw, ch);
+  const isPortrait = ch > cw;
+
+  const drawFrame = (t: number) => {
+    const progress = Math.min(1, t / durationMs);
+    const fadeOut = progress > 0.9 ? (1 - progress) / 0.1 : 1;
+
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.save();
+    ctx.globalAlpha = fadeOut;
+
+    const grad = ctx.createLinearGradient(0, 0, cw, ch);
+    grad.addColorStop(0, palette.bgStart);
+    grad.addColorStop(1, palette.bgEnd);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const step = Math.round(minDim * 0.065);
+    ctx.strokeStyle = `${palette.primary}18`;
+    ctx.lineWidth = 1;
+    for (let x = 0; x < cw; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, ch);
+      ctx.stroke();
+    }
+    for (let y = 0; y < ch; y += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(cw, y);
+      ctx.stroke();
+    }
+
+    const rad = ctx.createRadialGradient(cw / 2, ch * 0.42, 0, cw / 2, ch * 0.42, minDim * 0.56);
+    rad.addColorStop(0, palette.glow);
+    rad.addColorStop(1, 'rgba(4,9,20,0)');
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const cy = ch * (isPortrait ? 0.36 : 0.38);
+    const r = minDim * 0.14;
+    const angle = (t / 1000) * 0.7;
+    ctx.save();
+    ctx.translate(cw / 2, cy);
+    ctx.rotate(angle);
+    ctx.strokeStyle = palette.primary;
+    ctx.lineWidth = Math.max(2, minDim * 0.004);
+    ctx.setLineDash([r * 0.9, r * 0.45, r * 0.35, r * 0.4]);
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.15, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    ctx.fillStyle = 'rgba(6,13,26,0.72)';
+    ctx.strokeStyle = `${palette.primary}88`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cw / 2, cy, r * 0.85, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    for (let i = 0; i < 7; i++) {
+      const barH = r * (0.28 + Math.abs(Math.sin((t / 1000) * 3.2 + i * 0.85)) * 0.62);
+      const bx = cw / 2 + (i - 3) * (r * 0.17);
+      ctx.fillStyle = i % 2 === 0 ? palette.primary : palette.secondary;
+      ctx.fillRect(bx - r * 0.035, cy - barH / 2, r * 0.07, barH);
+    }
+
+    const badgeY = cy - r * 1.65;
+    ctx.font = `700 ${Math.max(14, Math.round(minDim * 0.022))}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = palette.primary;
+    ctx.textAlign = 'center';
+    ctx.fillText(spec.badgeText || 'MIKI · STUDIO', cw / 2, badgeY);
+
+    ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.08 : 0.072))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillText(spec.title || 'MIKI AI Studio', cw / 2, ch * (isPortrait ? 0.56 : 0.64), cw * 0.84);
+
+    if (spec.subtitle) {
+      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#CBD5E1';
+      ctx.fillText(spec.subtitle, cw / 2, ch * (isPortrait ? 0.63 : 0.72), cw * 0.78);
+    }
+
+    const barW = cw * 0.78;
+    const barX = cw * 0.11;
+    const barY = ch * 0.92;
+    ctx.fillStyle = 'rgba(148,163,184,0.22)';
+    ctx.fillRect(barX, barY, barW, Math.max(4, minDim * 0.006));
+    ctx.fillStyle = palette.primary;
+    ctx.fillRect(barX, barY, barW * progress, Math.max(4, minDim * 0.006));
+
+    ctx.restore();
+  };
+
+  return new Promise<{ blob: Blob; filename: string }>((resolve, reject) => {
+    let rafId = 0;
+    const start = performance.now();
+
+    const cleanup = () => {
+      cancelAnimationFrame(rafId);
+      stream.getTracks().forEach((tr) => tr.stop());
+    };
+
+    recorder.onerror = () => {
+      cleanup();
+      reject(new Error('MediaRecorder failed while recording WebM.'));
+    };
+
+    recorder.onstop = () => {
+      cleanup();
+      if (signal.aborted) {
+        reject(new Error('Export cancelled.'));
+        return;
+      }
+      const blob = new Blob(chunks, { type: mimeType });
+      const filename = buildSafeOutputFilename(
+        spec.outputFilename || spec.title,
+        spec.resolution,
+        spec.aspect,
+        'webm'
+      );
+      resolve({ blob, filename });
+    };
+
+    signal.addEventListener('abort', () => {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    });
+
+    recorder.start(250);
+    onProgress(1, `Recording WebM (${cw}×${ch})...`);
+
+    const step = (now: number) => {
+      if (signal.aborted) return;
+      const elapsed = now - start;
+      drawFrame(elapsed);
+      const pct = Math.min(99, Math.round((elapsed / durationMs) * 100));
+      onProgress(pct, `Exporting WebM · ${pct}% (${cw}×${ch})`);
+      if (elapsed >= durationMs) {
+        recorder.stop();
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+  });
+}
+
+export function VideoStudioView({
+  spec,
+  onChangeSpec,
+  engineStatus,
+  activeJob,
+  activityLog = [],
+  lastCodeUpdatedAt = 0,
+  onStartRender,
+  onCancelRender,
+  onPickSourceVideo,
+  onRevealOutput,
+  onApplyCommand,
+}: VideoStudioViewProps) {
+  const [commandInput, setCommandInput] = useState('');
+  const [lastPreviewHint, setLastPreviewHint] = useState<string | null>(null);
+  const [codeTab, setCodeTab] = useState<'tsx' | 'json'>('tsx');
+  const [jsonDraft, setJsonDraft] = useState('');
+  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [showInspector, setShowInspector] = useState(true);
+  const [justUpdatedCode, setJustUpdatedCode] = useState(false);
+
+  const dims = getVideoDimensions(spec.resolution, spec.aspect);
+  const isElectron = engineStatus?.platform === 'electron';
+  const ffmpegReady = Boolean(engineStatus?.ffmpegAvailable);
+  const remotionNativeReady = Boolean(engineStatus?.remotionAvailable);
+  const isBusy =
+    activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
+
+  const cmdInputRef = useRef<HTMLInputElement | null>(null);
+  const liveCode = useMemo(() => generateLiveCompositionCode(spec), [spec]);
+
+  // Sync JSON editor draft whenever spec changes externally (voice command or controls)
+  useEffect(() => {
+    const editable = {
+      title: spec.title,
+      subtitle: spec.subtitle,
+      badgeText: spec.badgeText,
+      resolution: spec.resolution,
+      aspect: spec.aspect,
+      durationSec: spec.durationSec,
+      theme: spec.theme,
+      speed: spec.speed,
+      muteAudio: spec.muteAudio,
+      trimStartSec: spec.trimStartSec,
+      trimEndSec: spec.trimEndSec,
+    };
+    setJsonDraft(JSON.stringify(editable, null, 2));
+    setJsonError(null);
+  }, [spec]);
+
+  // Brief calm highlight when agent updates video code live
+  useEffect(() => {
+    if (!lastCodeUpdatedAt) return;
+    setJustUpdatedCode(true);
+    const t = window.setTimeout(() => setJustUpdatedCode(false), 1800);
+    return () => window.clearTimeout(t);
+  }, [lastCodeUpdatedAt]);
+
+  useEffect(() => {
+    if (!commandInput.trim()) {
+      setLastPreviewHint(null);
+      return;
+    }
+    const intent = parseVideoCommandIntent(commandInput);
+    setLastPreviewHint(intent.matched ? intent.summary : null);
+  }, [commandInput]);
+
+  const handleSubmitCommand = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = commandInput.trim();
+    if (!text) return;
+    onApplyCommand(text);
+    setCommandInput('');
+  };
+
+  const handleJsonChange = (val: string) => {
+    setJsonDraft(val);
+    try {
+      const parsed = JSON.parse(val) as Partial<VideoProjectSpec>;
+      if (!parsed || typeof parsed !== 'object') {
+        setJsonError('Must be a valid JSON object.');
+        return;
+      }
+      const patch: Partial<VideoProjectSpec> = {};
+      if (typeof parsed.title === 'string') patch.title = parsed.title.slice(0, 80);
+      if (typeof parsed.subtitle === 'string') patch.subtitle = parsed.subtitle.slice(0, 140);
+      if (typeof parsed.badgeText === 'string') patch.badgeText = parsed.badgeText.slice(0, 32);
+      if (parsed.resolution && RESOLUTIONS.includes(parsed.resolution)) patch.resolution = parsed.resolution;
+      if (parsed.aspect && ASPECTS.includes(parsed.aspect)) patch.aspect = parsed.aspect;
+      if (parsed.theme && THEMES.includes(parsed.theme)) patch.theme = parsed.theme;
+      if (typeof parsed.durationSec === 'number' && Number.isFinite(parsed.durationSec)) {
+        patch.durationSec = Math.min(60, Math.max(2, Math.round(parsed.durationSec)));
+      }
+      if (typeof parsed.speed === 'number' && Number.isFinite(parsed.speed)) {
+        patch.speed = Math.min(4, Math.max(0.25, parsed.speed));
+      }
+      if (typeof parsed.muteAudio === 'boolean') patch.muteAudio = parsed.muteAudio;
+      if (typeof parsed.trimStartSec === 'number' && Number.isFinite(parsed.trimStartSec)) {
+        patch.trimStartSec = Math.max(0, parsed.trimStartSec);
+      }
+      if (parsed.trimEndSec === null || (typeof parsed.trimEndSec === 'number' && Number.isFinite(parsed.trimEndSec))) {
+        patch.trimEndSec = parsed.trimEndSec;
+      }
+      setJsonError(null);
+      onChangeSpec(patch);
+    } catch {
+      setJsonError('Waiting for valid JSON...');
+    }
+  };
+
+  // Real live pipeline step tracker
+  const pipelineSteps = [
+    { key: 'intent', label: '1. Command', done: activityLog.length > 0 || justUpdatedCode || Boolean(activeJob), active: false },
+    { key: 'code', label: '2. Scene Code', done: Boolean(lastCodeUpdatedAt) || Boolean(activeJob), active: justUpdatedCode },
+    { key: 'preview', label: '3. Live Preview', done: true, active: !isBusy && activeJob?.status !== 'completed' },
+    { key: 'render', label: '4. Render / Export', done: activeJob?.status === 'completed', active: isBusy },
+    { key: 'save', label: '5. Saved', done: activeJob?.status === 'completed', active: false },
+  ];
+
+  const durationInFrames = Math.max(60, Math.round(spec.durationSec * spec.fps));
+  const playerWrapperClass =
+    spec.aspect === 'portrait'
+      ? 'mx-auto w-full max-w-[270px]'
+      : spec.aspect === 'square'
+        ? 'mx-auto w-full max-w-[360px]'
+        : 'mx-auto w-full max-w-[640px]';
+
+  return (
+    <div className="space-y-4">
+      {/* Header + Engine Status + Parallel Work Badge */}
+      <div className="miki-panel rounded-2xl p-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-sky-300">
+            <Film className="h-5 w-5" />
+            <h1 className="text-lg font-semibold text-slate-50">MIKI Video Studio</h1>
+            <span className="font-mono text-[10.5px] uppercase tracking-wider text-emerald-300">
+              Live Code ↔ Preview
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            বাঁ পাশে Agent যে ভিডিও কোড লিখছে তা লাইভ দেখা যাবে, ডান পাশে সাথে সাথে প্রিভিউ আপডেট হবে। রেন্ডার চলাকালীন অন্য কাজও কোনো বাধা ছাড়াই করতে পারবেন।
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
+              ffmpegReady
+                ? 'border-emerald-400/40 bg-emerald-500/12 text-emerald-200'
+                : 'border-amber-400/35 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            <MonitorPlay className="h-3.5 w-3.5" />
+            {ffmpegReady
+              ? `FFmpeg (${engineStatus?.ffmpegSource})`
+              : isElectron
+                ? 'FFmpeg not found'
+                : 'Browser WebM Export'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowInspector((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-sky-200 hover:bg-sky-500/20"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            {showInspector ? 'Hide Settings' : 'Show Settings'}
+          </button>
+        </div>
+      </div>
+
+      {/* Live Pipeline Step Tracker */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        {pipelineSteps.map((step) => (
+          <div
+            key={step.key}
+            className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] font-mono transition-colors ${
+              step.active
+                ? 'border-sky-300/60 bg-sky-500/16 text-sky-100'
+                : step.done
+                  ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                  : 'border-sky-400/12 bg-[#060D1A]/60 text-slate-500'
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full shrink-0 ${
+                step.active
+                  ? 'bg-sky-300'
+                  : step.done
+                    ? 'bg-emerald-400'
+                    : 'bg-slate-600'
+              }`}
+            />
+            <span className="truncate">{step.label}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Quick Voice/Text Command Bar */}
+      <form
+        onSubmit={handleSubmitCommand}
+        className="miki-panel rounded-2xl p-3 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center"
+      >
+        <input
+          ref={cmdInputRef}
+          type="text"
+          value={commandInput}
+          onChange={(e) => setCommandInput(e.target.value)}
+          placeholder='Say or type: "4k portrait reel 10s title \"MIKI Launch\" and save to downloads"'
+          className="flex-1 rounded-xl border border-sky-400/20 bg-[#060D1A]/80 px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+        />
+        {lastPreviewHint ? (
+          <span className="text-[11px] font-mono text-emerald-300 px-1 truncate max-w-[260px]">
+            {lastPreviewHint}
+          </span>
+        ) : null}
+        <button
+          type="submit"
+          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/25 transition-colors"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Apply Live
+        </button>
+      </form>
+
+      {/* Main Split Workspace: [Live Code + Agent Activity] | [Live Remotion Preview] */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+        {/* LEFT PANE: Live Remotion Code Screen + Live Activity Trace */}
+        <section
+          className={`miki-panel rounded-2xl p-4 flex flex-col gap-3 min-w-0 transition-colors ${
+            justUpdatedCode ? 'border-emerald-400/55' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Code2 className="h-4 w-4 text-sky-300" />
+              <span className="text-xs font-semibold text-slate-100">
+                Agent Live Code Screen
+              </span>
+              {justUpdatedCode ? (
+                <span className="font-mono text-[10px] text-emerald-300">
+                  ● UPDATED LIVE
+                </span>
+              ) : null}
+            </div>
+            <div className="inline-flex rounded-lg border border-sky-400/20 bg-[#060D1A]/80 p-0.5 text-[10.5px] font-mono">
+              <button
+                type="button"
+                onClick={() => setCodeTab('tsx')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
+                  codeTab === 'tsx' ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400'
+                }`}
+              >
+                <Code2 className="h-3 w-3" />
+                Scene TSX
+              </button>
+              <button
+                type="button"
+                onClick={() => setCodeTab('json')}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
+                  codeTab === 'json' ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400'
+                }`}
+              >
+                <FileJson2 className="h-3 w-3" />
+                Edit JSON
+              </button>
+            </div>
+          </div>
+
+          {codeTab === 'tsx' ? (
+            <pre className="flex-1 min-h-[260px] max-h-[340px] overflow-auto rounded-xl border border-sky-400/18 bg-[#040914] p-3.5 font-mono text-[11.5px] leading-relaxed text-sky-100/95">
+              <code>{liveCode}</code>
+            </pre>
+          ) : (
+            <div className="flex flex-1 flex-col gap-1.5">
+              <textarea
+                value={jsonDraft}
+                onChange={(e) => handleJsonChange(e.target.value)}
+                spellCheck={false}
+                className="flex-1 min-h-[260px] max-h-[340px] w-full resize-none rounded-xl border border-sky-400/22 bg-[#040914] p-3.5 font-mono text-[11.5px] leading-relaxed text-emerald-100 focus:border-sky-400/55 focus:outline-none"
+              />
+              {jsonError ? (
+                <span className="text-[11px] font-mono text-amber-300">{jsonError}</span>
+              ) : (
+                <span className="text-[10.5px] font-mono text-emerald-300/80">
+                  Live synced — edits apply straight to the preview on the right.
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Compact Live Activity Log */}
+          <div className="rounded-xl border border-sky-400/15 bg-[#060D1A]/75 p-3 space-y-1.5 max-h-[140px] overflow-y-auto">
+            <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-400">
+              <span>Live Work Log</span>
+              <span>{activityLog.length} events</span>
+            </div>
+            {activityLog.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                ভয়েস বা টেক্সটে ভিডিও এডিটের কমান্ড দিন — কোথায় কী কাজ হচ্ছে এখানে লাইভ দেখা যাবে।
+              </p>
+            ) : (
+              activityLog.slice(0, 8).map((item) => (
+                <div key={item.id} className="flex items-start gap-2 text-[11px]">
+                  <span className="font-mono text-slate-500 shrink-0">{item.time}</span>
+                  <span
+                    className={
+                      item.kind === 'done'
+                        ? 'text-emerald-300'
+                        : item.kind === 'render'
+                          ? 'text-sky-300'
+                          : item.kind === 'code'
+                            ? 'text-violet-300'
+                            : 'text-slate-200'
+                    }
+                  >
+                    {item.text}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT PANE: Real-time Remotion Video Preview + Render Progress */}
+        <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between gap-4 min-w-0">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Play className="h-4 w-4 text-emerald-300" />
+                <span className="text-xs font-semibold text-slate-100">Live Remotion Preview</span>
+                <span className="font-mono text-[11px] text-sky-300">{dims.label}</span>
+              </div>
+              <span className="font-mono text-[11px] text-slate-400">
+                {spec.durationSec}s · {spec.fps} fps
+              </span>
+            </div>
+
+            <div className={playerWrapperClass}>
+              <div className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#040914] shadow-[0_18px_48px_-20px_rgba(2,6,23,0.9)]">
+                <Player
+                  component={MikiVideoComposition}
+                  inputProps={{
+                    title: spec.title,
+                    subtitle: spec.subtitle,
+                    badgeText: spec.badgeText,
+                    theme: spec.theme,
+                  }}
+                  durationInFrames={durationInFrames}
+                  fps={spec.fps}
+                  compositionWidth={dims.width}
+                  compositionHeight={dims.height}
+                  controls
+                  loop
+                  style={{ width: '100%', height: 'auto' }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Active Render Progress + Action Buttons */}
+          <div className="space-y-3">
+            {activeJob && activeJob.status !== 'idle' ? (
+              <div className="rounded-xl border border-sky-400/25 bg-[#060D1A]/85 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-2 font-medium text-slate-100 truncate">
+                    {activeJob.status === 'completed' ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                    ) : null}
+                    {activeJob.stage}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-sky-300 shrink-0">
+                    {activeJob.progress}%
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full transition-[width] duration-200 ${
+                      activeJob.status === 'error'
+                        ? 'bg-rose-500'
+                        : activeJob.status === 'completed'
+                          ? 'bg-emerald-400'
+                          : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, activeJob.progress))}%` }}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[10.5px] text-slate-400">
+                    {activeJob.engine} · {activeJob.resolution.toUpperCase()} {activeJob.aspect}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {isBusy ? (
+                      <button
+                        type="button"
+                        onClick={onCancelRender}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20"
+                      >
+                        <Square className="h-3 w-3" />
+                        Cancel
+                      </button>
+                    ) : null}
+                    {activeJob.status === 'completed' && activeJob.outputPath && isElectron ? (
+                      <button
+                        type="button"
+                        onClick={() => onRevealOutput(activeJob.outputPath!)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        Show in Downloads
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {isElectron && spec.sourcePath && ffmpegReady ? (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onStartRender('ffmpeg')}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-4 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" />
+                  Render {spec.resolution.toUpperCase()} MP4
+                </button>
+              ) : null}
+              {isElectron && remotionNativeReady ? (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onStartRender('remotion')}
+                  className="flex items-center justify-center gap-2 rounded-xl border border-violet-400/45 bg-violet-500/18 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/28 disabled:opacity-50"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  Remotion MP4
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onStartRender('browser-webm')}
+                className="sm:col-span-2 flex items-center justify-center gap-2 rounded-xl border border-sky-400/45 bg-sky-500/20 px-4 py-2.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                {isBusy
+                  ? `Exporting ${activeJob?.progress ?? 0}% (অন্য কাজ করতে পারেন)...`
+                  : `Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait' : ''} WebM`}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Collapsible Full Export & Edit Controls Bar */}
+      {showInspector ? (
+        <section className="miki-panel rounded-2xl p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="space-y-2">
+            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              Resolution
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {RESOLUTIONS.map((res) => (
+                <button
+                  key={res}
+                  type="button"
+                  onClick={() => onChangeSpec({ resolution: res })}
+                  className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold ${
+                    spec.resolution === res
+                      ? 'border-sky-300 bg-sky-400/20 text-sky-100'
+                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
+                  }`}
+                >
+                  {res.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <div className="text-[10.5px] font-mono text-slate-400">
+              {RESOLUTION_LABELS[spec.resolution]} · {dims.width}×{dims.height}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              Orientation & Theme
+            </label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {ASPECTS.map((asp) => (
+                <button
+                  key={asp}
+                  type="button"
+                  onClick={() => onChangeSpec({ aspect: asp })}
+                  className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                    spec.aspect === asp
+                      ? 'border-sky-300 bg-sky-400/20 text-sky-100'
+                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
+                  }`}
+                >
+                  {asp === 'landscape' ? '16:9' : asp === 'portrait' ? '9:16' : '1:1'}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {THEMES.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => onChangeSpec({ theme: t })}
+                  className={`rounded-lg border px-1 py-1 text-[10px] capitalize ${
+                    spec.theme === t
+                      ? 'border-sky-300 bg-sky-400/20 text-slate-100'
+                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
+                  }`}
+                >
+                  {t}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              Title, Subtitle & Duration ({spec.durationSec}s)
+            </label>
+            <input
+              type="text"
+              maxLength={80}
+              value={spec.title}
+              onChange={(e) => onChangeSpec({ title: e.target.value })}
+              placeholder="Video title"
+              className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+            />
+            <input
+              type="text"
+              maxLength={140}
+              value={spec.subtitle}
+              onChange={(e) => onChangeSpec({ subtitle: e.target.value })}
+              placeholder="Subtitle"
+              className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+            />
+            <input
+              type="range"
+              min={3}
+              max={30}
+              step={1}
+              value={spec.durationSec}
+              onChange={(e) => onChangeSpec({ durationSec: Number(e.target.value) })}
+              className="w-full accent-sky-400"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                FFmpeg Clip Edit
+              </label>
+              {isElectron ? (
+                <button
+                  type="button"
+                  onClick={onPickSourceVideo}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] text-sky-200"
+                >
+                  <Upload className="h-3 w-3" />
+                  Pick
+                </button>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="number"
+                min={0}
+                step={0.5}
+                value={spec.trimStartSec}
+                onChange={(e) => onChangeSpec({ trimStartSec: Math.max(0, Number(e.target.value) || 0) })}
+                placeholder="Start s"
+                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100"
+              />
+              <input
+                type="number"
+                min={0}
+                step={0.5}
+                value={spec.trimEndSec ?? ''}
+                onChange={(e) =>
+                  onChangeSpec({
+                    trimEndSec: e.target.value === '' ? null : Math.max(0.5, Number(e.target.value) || 0),
+                  })
+                }
+                placeholder="End s"
+                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100 placeholder:text-slate-500"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={spec.speed}
+                onChange={(e) => onChangeSpec({ speed: Number(e.target.value) })}
+                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100"
+              >
+                {[0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((spd) => (
+                  <option key={spd} value={spd}>
+                    {spd}x
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => onChangeSpec({ muteAudio: !spec.muteAudio })}
+                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                  spec.muteAudio
+                    ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                    : 'border-sky-400/20 bg-[#060D1A]/80 text-slate-300'
+                }`}
+              >
+                {spec.muteAudio ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                {spec.muteAudio ? 'Muted' : 'Audio On'}
+              </button>
+            </div>
+            <div className="text-[10.5px] text-slate-500 truncate">
+              {spec.sourceName ? `Source: ${spec.sourceName}` : ASPECT_LABELS[spec.aspect]}
+            </div>
+          </div>
+        </section>
+      ) : null}
+    </div>
+  );
+}

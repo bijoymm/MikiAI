@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Cpu,
   Database,
+  Film,
   FolderOpen,
   GitBranch,
   LayoutDashboard,
@@ -55,6 +56,7 @@ const SECTION_ICONS: Record<NavSection, typeof LayoutDashboard> = {
   'knowledge-base': BookOpen,
   'tools-skills': Wrench,
   workflows: GitBranch,
+  'video-studio': Film,
 };
 
 const CMD_ICONS: Record<MikiQuickCommand['id'], typeof ShieldCheck> = {

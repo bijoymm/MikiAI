@@ -177,13 +177,33 @@
   transform-origin: bottom center;
 }
 
+@keyframes miki-circuit-flow {
+  from { stroke-dashoffset: 64; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes miki-orb-drift {
+  0%, 100% { transform: scale(1) rotate(0deg); }
+  50% { transform: scale(1.03) rotate(6deg); }
+}
+
+.animate-miki-circuit-flow {
+  animation: miki-circuit-flow 2.8s linear infinite;
+}
+
+.animate-miki-orb-drift {
+  animation: miki-orb-drift 10s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-miki-spin,
   .animate-miki-spin-fast,
   .animate-miki-spin-reverse,
   .animate-miki-breathe,
   .animate-miki-listen,
-  .animate-miki-wave {
+  .animate-miki-wave,
+  .animate-miki-circuit-flow,
+  .animate-miki-orb-drift {
     animation: none !important;
   }
 }

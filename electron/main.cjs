@@ -8,18 +8,20 @@
  *   - No shell string concatenation (execFile with explicit arg arrays)
  *   - Filesystem paths confined via path.resolve + trailing path.sep boundary check
  */
-const { app, BrowserWindow, desktopCapturer, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, shell } = require('electron');
 const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createDesktopUpdater } = require('./updater.cjs');
+const { createVideoEngine } = require('./videoEngine.cjs');
 
 const IS_DEV = !app.isPackaged;
 const DEV_URL = process.env.MIKI_DEV_URL || 'http://localhost:3000';
 let mainWindowRef = null;
 let desktopUpdater = null;
+let desktopVideoEngine = null;
 
 function isTrustedSender(event) {
   if (!event || !event.senderFrame) return false;
@@ -348,6 +350,36 @@ function registerIpcHandlers() {
   guardedHandle('miki:update-set-config', async (_event, patch) =>
     desktopUpdater ? desktopUpdater.setConfig(patch) : { ok: false, error: 'Updater unavailable.' }
   );
+
+  // Native Video Studio IPC Handlers (FFmpeg + optional Remotion, shell-free & Downloads-confined)
+  guardedHandle('miki:video-status', async () =>
+    desktopVideoEngine ? desktopVideoEngine.getStatus() : null
+  );
+  guardedHandle('miki:video-pick-source', async () =>
+    desktopVideoEngine
+      ? desktopVideoEngine.pickSourceVideo()
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
+  guardedHandle('miki:video-render-ffmpeg', async (_event, spec) =>
+    desktopVideoEngine
+      ? desktopVideoEngine.renderFfmpeg(spec)
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
+  guardedHandle('miki:video-render-remotion', async (_event, spec) =>
+    desktopVideoEngine
+      ? desktopVideoEngine.renderRemotionNative(spec)
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
+  guardedHandle('miki:video-cancel', async () =>
+    desktopVideoEngine
+      ? desktopVideoEngine.cancelActiveJob()
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
+  guardedHandle('miki:video-reveal', async (_event, outputPath) =>
+    desktopVideoEngine
+      ? desktopVideoEngine.revealOutput(outputPath)
+      : { ok: false, output: 'Video engine unavailable.' }
+  );
 }
 
 function createMainWindow() {
@@ -404,6 +436,12 @@ app.whenReady().then(() => {
   desktopUpdater = createDesktopUpdater({
     app,
     getMainWindow: () => mainWindowRef,
+  });
+  desktopVideoEngine = createVideoEngine({
+    app,
+    dialog,
+    getMainWindow: () => mainWindowRef,
+    shell,
   });
   registerIpcHandlers();
   createMainWindow();

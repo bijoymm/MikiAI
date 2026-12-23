@@ -33,4 +33,18 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
       return () => ipcRenderer.removeListener('miki:update-event', listener);
     },
   },
+  video: {
+    getStatus: () => ipcRenderer.invoke('miki:video-status'),
+    pickSource: () => ipcRenderer.invoke('miki:video-pick-source'),
+    renderFfmpeg: (spec) => ipcRenderer.invoke('miki:video-render-ffmpeg', spec),
+    renderRemotion: (spec) => ipcRenderer.invoke('miki:video-render-remotion', spec),
+    cancel: () => ipcRenderer.invoke('miki:video-cancel'),
+    reveal: (outputPath) => ipcRenderer.invoke('miki:video-reveal', outputPath),
+    onProgress: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('miki:video-progress', listener);
+      return () => ipcRenderer.removeListener('miki:video-progress', listener);
+    },
+  },
 });

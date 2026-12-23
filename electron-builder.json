@@ -10,6 +10,9 @@
     "package.json",
     "electron-builder.json"
   ],
+  "asarUnpack": [
+    "**/node_modules/ffmpeg-static/**"
+  ],
   "win": {
     "target": [
       "nsis"

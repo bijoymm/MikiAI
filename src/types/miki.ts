@@ -14,7 +14,8 @@ export type NavSection =
   | 'conversations'
   | 'knowledge-base'
   | 'tools-skills'
-  | 'workflows';
+  | 'workflows'
+  | 'video-studio';
 
 export type VoiceState = 'idle' | 'listening' | 'thinking' | 'speaking';
 

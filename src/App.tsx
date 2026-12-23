@@ -19,6 +19,13 @@ import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
 import { ApprovalGateModal } from './components/ApprovalGateModal';
 import { AuditTrailModal } from './components/AuditTrailModal';
+import { CommandPinModal } from './components/CommandPinModal';
+import {
+  createOrUpdateCommandPin,
+  hasStoredCommandPin,
+  verifyStoredCommandPin,
+} from './services/commandPin';
+import { parseUiCommand } from './services/uiCommandParser';
 import { UpdateCenterModal } from './components/UpdateCenterModal';
 import { VoiceLockModal } from './components/VoiceLockModal';
 import {
@@ -56,6 +63,19 @@ import {
 } from './services/deviceBridge';
 import { detectMikiPlatform, getPlatformLabel } from './utils/platform';
 import { AgentsView, AiCoreView } from './components/views/CoreAndAgentsViews';
+import {
+  exportBrowserWebmVideo,
+  type VideoStudioActivityItem,
+  VideoStudioView,
+} from './components/views/VideoStudioView';
+import { ProgressNarrator } from './services/progressNarrator';
+import {
+  DEFAULT_VIDEO_SPEC,
+  parseVideoCommandIntent,
+  type VideoEngineStatus,
+  type VideoProjectSpec,
+  type VideoRenderJob,
+} from './services/videoStudio';
 import {
   KnowledgeBaseView,
   ToolsSkillsView,
@@ -157,6 +177,7 @@ import {
   parseAgentToolCallArgs,
 } from './services/agentDispatcher';
 import {
+  getProviderMeta,
   loadMultiAiRouting,
   type MultiAiProviderId,
   type MultiAiRoutingMap,
@@ -395,6 +416,38 @@ export default function App() {
     logId: string;
     text: string;
   } | null>(null);
+
+  // Video Studio & Proactive Progress Narrator state
+  const [videoSpec, setVideoSpec] = useState<VideoProjectSpec>(DEFAULT_VIDEO_SPEC);
+  const videoSpecRef = useRef<VideoProjectSpec>(videoSpec);
+  useEffect(() => {
+    videoSpecRef.current = videoSpec;
+  }, [videoSpec]);
+  const [videoEngineStatus, setVideoEngineStatus] = useState<VideoEngineStatus | null>(null);
+  const [activeVideoJob, setActiveVideoJob] = useState<VideoRenderJob | null>(null);
+  const browserExportAbortRef = useRef<AbortController | null>(null);
+  const [activeTaskLabels, setActiveTaskLabels] = useState<string[]>([]);
+  const narratorRef = useRef<ProgressNarrator | null>(null);
+  const applyVideoCommandRef = useRef<((commandText: string) => { ok: boolean; summary: string }) | null>(null);
+  const executeUiCommandRef = useRef<((rawText: string) => { handled: boolean; ok: boolean; summary: string }) | null>(null);
+  const [videoActivityLog, setVideoActivityLog] = useState<VideoStudioActivityItem[]>([]);
+  const [lastVideoCodeUpdatedAt, setLastVideoCodeUpdatedAt] = useState<number>(0);
+
+  // Command PIN Gate (main dashboard opens directly; PIN required ONLY to issue commands)
+  const [commandPinUnlocked, setCommandPinUnlocked] = useState(false);
+  const commandPinUnlockedRef = useRef(false);
+  useEffect(() => {
+    commandPinUnlockedRef.current = commandPinUnlocked;
+  }, [commandPinUnlocked]);
+  const [commandPinModalOpen, setCommandPinModalOpen] = useState(false);
+  const [commandPinModalMode, setCommandPinModalMode] = useState<'setup' | 'unlock' | 'change'>('unlock');
+  const [commandPinActionLabel, setCommandPinActionLabel] = useState<string | undefined>(undefined);
+  const pendingPinCallbackRef = useRef<(() => void) | null>(null);
+
+  // Non-blocking concurrent task completion toasts
+  const [completionToasts, setCompletionToasts] = useState<
+    Array<{ id: string; title: string; detail: string; kind: 'ok' | 'info' }>
+  >([]);
 
   useEffect(() => {
     voiceLockRef.current = voiceLock;
@@ -1199,8 +1252,368 @@ export default function App() {
         liveClientRef.current.stop();
         liveClientRef.current = null;
       }
+      browserExportAbortRef.current?.abort();
+      narratorRef.current?.clear();
     };
   }, []);
+
+  // Initialize proactive Bengali progress narrator for long-running concurrent tasks
+  useEffect(() => {
+    const narrator = new ProgressNarrator({
+      firstDelayMs: 6000,
+      secondDelayMs: 18000,
+      repeatDelayMs: 20000,
+      maxNudgesPerTask: 4,
+      cooldownMs: 5500,
+      onNarrate: (ev) => {
+        pushLog('INFO', 'MIKI', ev.message);
+        setLastTranscript(ev.message);
+        // Speak warmly through live voice session if active (without interrupting tools)
+        const client = liveClientRef.current;
+        if (client && !client.getMutedByVoice()) {
+          client.sendTextTurn(
+            `[STATUS UPDATE — DO NOT CALL ANY TOOL. Speak this single short reassuring Bengali update warmly right now]: ${ev.message}`
+          );
+        }
+      },
+      onActiveChange: (list) => {
+        setActiveTaskLabels(list.map((t) => t.label));
+      },
+    });
+    narratorRef.current = narrator;
+    return () => {
+      narrator.clear();
+      narratorRef.current = null;
+    };
+  }, [pushLog]);
+
+  // Detect native Electron Video Engine (FFmpeg + optional Remotion) and stream real render progress
+  useEffect(() => {
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.video) {
+      void window.mikiDesktop.video
+        .getStatus()
+        .then((status) => {
+          if (status) setVideoEngineStatus(status);
+        })
+        .catch(() => {
+          setVideoEngineStatus({
+            platform: 'web',
+            ffmpegAvailable: false,
+            ffmpegPath: null,
+            ffmpegSource: 'none',
+            remotionAvailable: false,
+            downloadsDir: null,
+          });
+        });
+
+      const unsub = window.mikiDesktop.video.onProgress((payload) => {
+        const job: VideoRenderJob = {
+          id: String(payload.id || 'video-job'),
+          engine:
+            payload.engine === 'remotion'
+              ? 'remotion'
+              : payload.engine === 'browser-webm'
+                ? 'browser-webm'
+                : 'ffmpeg',
+          status: (payload.status as VideoRenderJob['status']) || 'rendering',
+          progress: Number(payload.progress ?? 0),
+          stage: String(payload.stage || 'Processing video...'),
+          resolution: (payload.resolution as VideoRenderJob['resolution']) || videoSpecRef.current.resolution,
+          aspect: (payload.aspect as VideoRenderJob['aspect']) || videoSpecRef.current.aspect,
+          outputPath: typeof payload.outputPath === 'string' ? payload.outputPath : null,
+          filename: typeof payload.filename === 'string' ? payload.filename : null,
+          error: typeof payload.error === 'string' ? payload.error : null,
+          startedAt: Date.now(),
+        };
+        setActiveVideoJob(job);
+        if (job.status === 'completed') {
+          narratorRef.current?.finish('video-render');
+          pushLog('OK', 'Video Studio', job.stage);
+          pushVideoActivity('done', `সেভ হয়েছে: ${job.filename || 'MP4'} (Downloads ফোল্ডার)`);
+          announceCompletion(
+            'ভিডিও রেন্ডার সম্পন্ন',
+            `${job.filename || 'Video'} আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
+            `বস, ভিডিও রেন্ডার শেষ! ${job.filename || 'ভিডিও'} ডাউনলোড ফোল্ডারে সেভ হয়েছে।`
+          );
+        } else if (job.status === 'error' || job.status === 'cancelled') {
+          narratorRef.current?.finish('video-render');
+          pushLog(job.status === 'error' ? 'WARN' : 'INFO', 'Video Studio', job.stage);
+          pushVideoActivity('render', job.stage);
+        }
+      });
+      return () => {
+        unsub();
+      };
+    }
+
+    setVideoEngineStatus({
+      platform: 'web',
+      ffmpegAvailable: false,
+      ffmpegPath: null,
+      ffmpegSource: 'none',
+      remotionAvailable: false,
+      downloadsDir: null,
+    });
+  }, [runtimePlatform, pushLog]);
+
+  const pushVideoActivity = useCallback((kind: VideoStudioActivityItem['kind'], text: string) => {
+    const entry: VideoStudioActivityItem = {
+      id: `va-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      time: formatLogTime(new Date()),
+      kind,
+      text,
+    };
+    setVideoActivityLog((prev) => [entry, ...prev].slice(0, 24));
+  }, []);
+
+  const announceCompletion = useCallback(
+    (title: string, detail: string, spokenText?: string) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setCompletionToasts((prev) => [{ id, title, detail, kind: 'ok' as const }, ...prev].slice(0, 4));
+      window.setTimeout(() => {
+        setCompletionToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 7500);
+      if (spokenText && liveClientRef.current && !liveClientRef.current.getMutedByVoice()) {
+        liveClientRef.current.sendTextTurn(
+          `[STATUS UPDATE — DO NOT CALL ANY TOOL. Speak warmly in 1 short Bengali sentence]: ${spokenText}`
+        );
+      }
+    },
+    []
+  );
+
+  const requireCommandPin = useCallback((actionLabel: string, callback: () => void) => {
+    if (commandPinUnlockedRef.current) {
+      callback();
+      return;
+    }
+    pendingPinCallbackRef.current = callback;
+    setCommandPinActionLabel(actionLabel);
+    setCommandPinModalMode(hasStoredCommandPin() ? 'unlock' : 'setup');
+    setCommandPinModalOpen(true);
+  }, []);
+
+  const handleChangeVideoSpec = useCallback(
+    (patch: Partial<VideoProjectSpec>) => {
+      setVideoSpec((prev) => ({ ...prev, ...patch }));
+      setLastVideoCodeUpdatedAt(Date.now());
+      const keys = Object.keys(patch).join(', ');
+      if (keys) {
+        pushVideoActivity('code', `লাইভ কোড আপডেট হয়েছে: ${keys} → প্রিভিউ সিঙ্ক সম্পন্ন`);
+      }
+    },
+    [pushVideoActivity]
+  );
+
+  const handlePickSourceVideo = useCallback(async () => {
+    if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop?.video) return;
+    const res = await window.mikiDesktop.video.pickSource();
+    if (res.ok && res.data) {
+      const sourcePath = String(res.data.sourcePath || '');
+      const sourceName = String(res.data.sourceName || 'Selected video');
+      setVideoSpec((prev) => ({ ...prev, sourcePath, sourceName }));
+      pushLog('OK', 'Video Studio', `Loaded source video: ${sourceName}`);
+    } else if (!res.canceled && res.output) {
+      pushLog('WARN', 'Video Studio', res.output);
+    }
+  }, [runtimePlatform, pushLog]);
+
+  const handleCancelVideoRender = useCallback(async () => {
+    browserExportAbortRef.current?.abort();
+    browserExportAbortRef.current = null;
+    narratorRef.current?.finish('video-render');
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.video) {
+      await window.mikiDesktop.video.cancel();
+    }
+    setActiveVideoJob((prev) =>
+      prev ? { ...prev, status: 'cancelled', stage: 'Export cancelled.', progress: 0 } : null
+    );
+  }, [runtimePlatform]);
+
+  const handleRevealVideoOutput = useCallback(async (outputPath: string) => {
+    if (runtimePlatform === 'desktop-electron' && window.mikiDesktop?.video) {
+      await window.mikiDesktop.video.reveal(outputPath);
+    }
+  }, [runtimePlatform]);
+
+  const handleStartVideoRender = useCallback(
+    async (
+      mode: 'auto' | 'ffmpeg' | 'remotion' | 'browser-webm',
+      overrideSpec?: VideoProjectSpec
+    ) => {
+      const spec = overrideSpec ?? videoSpecRef.current;
+      const isElectron = runtimePlatform === 'desktop-electron' && Boolean(window.mikiDesktop?.video);
+      const chosenEngine: VideoRenderJob['engine'] =
+        mode === 'auto'
+          ? isElectron && spec.sourcePath && videoEngineStatus?.ffmpegAvailable
+            ? 'ffmpeg'
+            : isElectron && videoEngineStatus?.remotionAvailable
+              ? 'remotion'
+              : 'browser-webm'
+          : mode;
+
+      narratorRef.current?.start(
+        'video-render',
+        `${spec.resolution.toUpperCase()} ${spec.aspect} ভিডিও রেন্ডার`
+      );
+
+      if (chosenEngine === 'ffmpeg' && isElectron && window.mikiDesktop?.video) {
+        const res = await window.mikiDesktop.video.renderFfmpeg({ ...spec });
+        if (!res.ok) {
+          narratorRef.current?.finish('video-render');
+          setActiveVideoJob({
+            id: `ff-err-${Date.now()}`,
+            engine: 'ffmpeg',
+            status: 'error',
+            progress: 0,
+            stage: res.output,
+            resolution: spec.resolution,
+            aspect: spec.aspect,
+            error: res.output,
+            startedAt: Date.now(),
+          });
+          pushLog('WARN', 'Video Studio', res.output);
+        }
+        return;
+      }
+
+      if (chosenEngine === 'remotion' && isElectron && window.mikiDesktop?.video) {
+        const res = await window.mikiDesktop.video.renderRemotion({ ...spec });
+        if (!res.ok) {
+          narratorRef.current?.finish('video-render');
+          setActiveVideoJob({
+            id: `rm-err-${Date.now()}`,
+            engine: 'remotion',
+            status: 'error',
+            progress: 0,
+            stage: res.output,
+            resolution: spec.resolution,
+            aspect: spec.aspect,
+            error: res.output,
+            startedAt: Date.now(),
+          });
+          pushLog('WARN', 'Video Studio', res.output);
+        }
+        return;
+      }
+
+      // Real browser Canvas + MediaRecorder WebM export (works on Web, Cloudflare, Android & Desktop)
+      browserExportAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      browserExportAbortRef.current = abortCtrl;
+      const jobId = `webm-${Date.now().toString(36)}`;
+      setActiveVideoJob({
+        id: jobId,
+        engine: 'browser-webm',
+        status: 'preparing',
+        progress: 1,
+        stage: `Preparing ${spec.resolution.toUpperCase()} ${spec.aspect} WebM export...`,
+        resolution: spec.resolution,
+        aspect: spec.aspect,
+        startedAt: Date.now(),
+      });
+
+      try {
+        const { blob, filename } = await exportBrowserWebmVideo(
+          spec,
+          (pct, stage) => {
+            setActiveVideoJob((prev) =>
+              prev && prev.id === jobId
+                ? { ...prev, status: 'rendering', progress: pct, stage }
+                : prev
+            );
+          },
+          abortCtrl.signal
+        );
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+        setActiveVideoJob({
+          id: jobId,
+          engine: 'browser-webm',
+          status: 'completed',
+          progress: 100,
+          stage: `Downloaded ${filename}`,
+          resolution: spec.resolution,
+          aspect: spec.aspect,
+          filename,
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
+        });
+        pushLog('OK', 'Video Studio', `Downloaded ${filename} (${Math.round(blob.size / 1024)} KB).`);
+        pushVideoActivity('done', `ডাউনলোড সম্পন্ন: ${filename} (${Math.round(blob.size / 1024)} KB)`);
+        announceCompletion(
+          'ভিডিও ডাউনলোড সম্পন্ন',
+          `${filename} (${Math.round(blob.size / 1024)} KB) আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
+          `বস, "${filename}" ভিডিওটি ডাউনলোড ফোল্ডারে সেভ হয়ে গেছে!`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Video export failed.';
+        setActiveVideoJob({
+          id: jobId,
+          engine: 'browser-webm',
+          status: abortCtrl.signal.aborted ? 'cancelled' : 'error',
+          progress: 0,
+          stage: msg,
+          resolution: spec.resolution,
+          aspect: spec.aspect,
+          error: abortCtrl.signal.aborted ? null : msg,
+          startedAt: Date.now(),
+        });
+        pushLog(abortCtrl.signal.aborted ? 'INFO' : 'WARN', 'Video Studio', msg);
+        pushVideoActivity('render', msg);
+      } finally {
+        browserExportAbortRef.current = null;
+        narratorRef.current?.finish('video-render');
+      }
+    },
+    [runtimePlatform, videoEngineStatus, pushLog, pushVideoActivity, announceCompletion]
+  );
+
+  const handleApplyVideoCommand = useCallback(
+    (commandText: string): { ok: boolean; summary: string } => {
+      const intent = parseVideoCommandIntent(commandText);
+      if (!intent.matched) {
+        setActiveSection('video-studio');
+        pushVideoActivity('preview', `Video Studio খোলা হয়েছে`);
+        return { ok: true, summary: 'Opened Video Studio.' };
+      }
+      const nextSpec: VideoProjectSpec = {
+        ...videoSpecRef.current,
+        ...(intent.resolution ? { resolution: intent.resolution } : {}),
+        ...(intent.aspect ? { aspect: intent.aspect } : {}),
+        ...(intent.durationSec ? { durationSec: intent.durationSec } : {}),
+        ...(intent.speed ? { speed: intent.speed } : {}),
+        ...(intent.muteAudio !== undefined ? { muteAudio: intent.muteAudio } : {}),
+        ...(intent.trimStartSec !== undefined ? { trimStartSec: intent.trimStartSec } : {}),
+        ...(intent.trimEndSec !== undefined ? { trimEndSec: intent.trimEndSec } : {}),
+        ...(intent.title ? { title: intent.title } : {}),
+        ...(intent.theme ? { theme: intent.theme } : {}),
+      };
+      setVideoSpec(nextSpec);
+      setLastVideoCodeUpdatedAt(Date.now());
+      setActiveSection('video-studio');
+      pushLog('OK', 'Video Studio', `Configured: ${intent.summary}`);
+      pushVideoActivity('code', `কমান্ড থেকে ভিডিও কোড ও প্রিভিউ আপডেট: ${intent.summary}`);
+      if (intent.autoRender) {
+        pushVideoActivity('render', `রেন্ডার শুরু হচ্ছে (${intent.summary}) — পাশে অন্য কাজ করতে পারেন`);
+        void handleStartVideoRender('auto', nextSpec);
+        return { ok: true, summary: `Opening Video Studio and rendering (${intent.summary})...` };
+      }
+      return { ok: true, summary: `Updated Video Studio preview (${intent.summary}).` };
+    },
+    [handleStartVideoRender, pushLog, pushVideoActivity]
+  );
+
+  useEffect(() => {
+    applyVideoCommandRef.current = handleApplyVideoCommand;
+  }, [handleApplyVideoCommand]);
 
   const handleLogout = useCallback(async () => {
     stopVoiceSession();
@@ -1288,6 +1701,8 @@ export default function App() {
             `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
+            `- Edit/create/render/download videos in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
+            `- For long tasks, reassure Boss warmly in Bengali ("বস, কাজটা করছি, একটু সময় লাগছে—সাথেই থাকুন, আর কোনো কাজ থাকলে বলতে পারেন").`,
             savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
             vaultNotes ? `Agency & Project Knowledge Vault:\n${vaultNotes}` : '',
           ]
@@ -1532,7 +1947,14 @@ export default function App() {
             url: parsedArgs.url,
           });
 
-          const result = await dispatchAgentCommand(parsedArgs, {
+          const taskTrackId = `voice-${previewId}`;
+          narratorRef.current?.start(
+            taskTrackId,
+            `${AGENT_DISPLAY_NAMES[parsedArgs.agent]} · ${parsedArgs.prompt.slice(0, 32)}`
+          );
+          let result;
+          try {
+            result = await dispatchAgentCommand(parsedArgs, {
             localPcOnline: localPcOnlineRef.current,
             pcLabel: PC_DEVICE_LABELS[activePcRef.current],
             getTelemetry: () => telemetryRef.current,
@@ -1663,6 +2085,23 @@ export default function App() {
                 return { ok: true, summary: 'Switched target telemetry to Home PC.' };
               }
 
+              if (normAction === 'video_edit' || normAction === 'video' || normAction === 'render_video') {
+                return applyVideoCommandRef.current
+                  ? applyVideoCommandRef.current(prompt || action)
+                  : { ok: false, summary: 'Video Studio is initializing.' };
+              }
+              const videoIntent = parseVideoCommandIntent(`${action} ${prompt}`);
+              if (videoIntent.matched) {
+                return applyVideoCommandRef.current
+                  ? applyVideoCommandRef.current(`${action} ${prompt}`)
+                  : { ok: false, summary: 'Video Studio is initializing.' };
+              }
+
+              const uiExec = executeUiCommandRef.current?.(`${action} ${prompt}`);
+              if (uiExec?.handled) {
+                return { ok: uiExec.ok, summary: uiExec.summary };
+              }
+
               const navMap: Array<{ section: NavSection; label: string; keys: RegExp }> = [
                 { section: 'command-center', label: 'Command Center', keys: /command\s*center|dashboard|main|home\s*screen/ },
                 { section: 'ai-core', label: 'AI Core', keys: /ai\s*core|voice\s*settings|settings/ },
@@ -1674,6 +2113,7 @@ export default function App() {
                 { section: 'knowledge-base', label: 'Knowledge Base', keys: /knowledge|docs?|নলেজ/ },
                 { section: 'tools-skills', label: 'Tools & Skills', keys: /tools?|skills?|টুল/ },
                 { section: 'workflows', label: 'Workflows', keys: /workflow|pipeline|ওয়ার্কফ্লো/ },
+                { section: 'video-studio', label: 'Video Studio', keys: /video|remotion|ffmpeg|ভিডিও/ },
               ];
               const match = navMap.find((item) => item.keys.test(p));
               if (match) {
@@ -1682,7 +2122,7 @@ export default function App() {
               }
               return {
                 ok: false,
-                summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows. I can also toggle Focus Mode, switch Male/Female voice, or switch Home/Office PC.`,
+                summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio. I can navigate, add/edit/delete items on every page, switch agent AI models live, toggle Focus Mode, or switch Male/Female voice.`,
               };
             },
             sendPcCommand: bridgeHandleRef.current
@@ -1694,6 +2134,9 @@ export default function App() {
               pushLog('OK', AGENT_DISPLAY_NAMES[agentId], detail);
             },
           });
+          } finally {
+            narratorRef.current?.finish(taskTrackId);
+          }
 
           if (!result.ok) {
             finishAgentWorking(parsedArgs.agent, result.summary);
@@ -1990,8 +2433,10 @@ export default function App() {
       pushLog('INFO', 'MIKI', 'Voice session stopped.');
       return;
     }
-    startLiveAudioSession(voiceGender);
-  }, [pushLog, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
+    requireCommandPin('Voice Command', () => {
+      startLiveAudioSession(voiceGender);
+    });
+  }, [pushLog, requireCommandPin, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
 
   const handleSelectVoiceGender = useCallback(
     (gender: MikiVoiceGender) => {
@@ -2036,11 +2481,13 @@ export default function App() {
   };
 
   const handleDispatchAgent = (agent: AgentInfo) => {
-    pushLog(
-      'INFO',
-      agent.name,
-      `Manual run requested for "${agent.currentTask}". Send a command via chat or voice to execute.`
-    );
+    requireCommandPin(`Dispatch ${agent.name}`, () => {
+      pushLog(
+        'INFO',
+        agent.name,
+        `Manual run requested for "${agent.currentTask}". Send a command via chat or voice to execute.`
+      );
+    });
   };
 
   const handleToggleMission = (id: string) => {
@@ -2197,7 +2644,296 @@ export default function App() {
     []
   );
 
-  const handleSendMessage = (text: string) => {
+  const executeUiCommand = useCallback(
+    (rawText: string): { handled: boolean; ok: boolean; summary: string } => {
+      const cmd = parseUiCommand(rawText);
+      if (cmd.kind === 'none') return { handled: false, ok: false, summary: '' };
+
+      if (cmd.kind === 'navigate') {
+        setActiveSection(cmd.section);
+        const msg = `${cmd.label} পেজ খোলা হয়েছে।`;
+        pushLog('OK', 'UI Control', msg);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'model_switch') {
+        const provMeta = getProviderMeta(cmd.providerId);
+        const nextModel = cmd.modelId || provMeta.defaultModels[cmd.role];
+        handleUpdateMultiAiRoute(cmd.role, { providerId: cmd.providerId, modelId: nextModel });
+        setActiveSection('ai-core');
+        const msg = `${cmd.role} এজেন্টের মডেল এখন ${provMeta.label} (${nextModel}) — চলমান কাজ বন্ধ হবে না।`;
+        pushLog('OK', 'AI Router', msg);
+        announceCompletion('মডেল আপডেট সম্পন্ন', msg, `বস, ${cmd.role} এজেন্ট এখন ${provMeta.label} এ শিফট হয়েছে।`);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'agent_toggle') {
+        let matchedName = '';
+        setAgents((prev) =>
+          prev.map((a) => {
+            if (!a.name.toLowerCase().includes(cmd.agentNameQuery.toLowerCase())) return a;
+            matchedName = a.name;
+            const nextStatus =
+              cmd.status === 'toggle'
+                ? a.status === 'active'
+                  ? 'standby'
+                  : 'active'
+                : cmd.status;
+            return { ...a, status: nextStatus };
+          })
+        );
+        setActiveSection('agents');
+        const msg = matchedName
+          ? `${matchedName} এজেন্ট আপডেট করা হয়েছে (${cmd.status})।`
+          : `এজেন্ট "${cmd.agentNameQuery}" পাওয়া যায়নি।`;
+        pushLog(matchedName ? 'OK' : 'WARN', 'Agents', msg);
+        return { handled: true, ok: Boolean(matchedName), summary: msg };
+      }
+
+      if (cmd.kind === 'agent_edit') {
+        let matchedName = '';
+        setAgents((prev) =>
+          prev.map((a) => {
+            if (!a.name.toLowerCase().includes(cmd.agentNameQuery.toLowerCase())) return a;
+            matchedName = a.name;
+            return { ...a, currentTask: cmd.newTask.slice(0, 64), status: 'active' };
+          })
+        );
+        setActiveSection('agents');
+        const msg = matchedName
+          ? `${matchedName} এজেন্টের কাজ আপডেট হয়েছে: "${cmd.newTask}"`
+          : `এজেন্ট "${cmd.agentNameQuery}" পাওয়া যায়নি।`;
+        pushLog(matchedName ? 'OK' : 'WARN', 'Agents', msg);
+        if (matchedName) announceCompletion('এজেন্ট আপডেট হয়েছে', msg);
+        return { handled: true, ok: Boolean(matchedName), summary: msg };
+      }
+
+      if (cmd.kind === 'task_add') {
+        const newTask: TaskItem = {
+          id: `task-${Date.now()}`,
+          title: cmd.title.slice(0, 120),
+          category: cmd.category || 'General',
+          priority: cmd.priority || 'medium',
+          dueTime: 'Today',
+          completed: false,
+          assignedAgent: 'Task Agent',
+        };
+        setTasks((prev) => [newTask, ...prev]);
+        setActiveSection('tasks');
+        const msg = `Tasks পেজে যোগ হয়েছে: "${newTask.title}"`;
+        pushLog('OK', 'Tasks', msg);
+        announceCompletion('নতুন টাস্ক যোগ হয়েছে', msg);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'task_edit') {
+        const needle = cmd.query.toLowerCase();
+        let updated = false;
+        setTasks((prev) =>
+          prev.map((t, idx) => {
+            const matchIdx = /^\d+$/.test(needle) && idx === Number(needle) - 1;
+            if (!updated && (matchIdx || t.title.toLowerCase().includes(needle))) {
+              updated = true;
+              return { ...t, title: cmd.newTitle.slice(0, 120) };
+            }
+            return t;
+          })
+        );
+        setActiveSection('tasks');
+        const msg = updated
+          ? `টাস্ক আপডেট হয়েছে: "${cmd.newTitle}"`
+          : `টাস্ক "${cmd.query}" পাওয়া যায়নি।`;
+        pushLog(updated ? 'OK' : 'WARN', 'Tasks', msg);
+        return { handled: true, ok: updated, summary: msg };
+      }
+
+      if (cmd.kind === 'task_toggle') {
+        const needle = cmd.query.toLowerCase();
+        let updatedTitle = '';
+        setTasks((prev) =>
+          prev.map((t, idx) => {
+            const matchIdx = /^\d+$/.test(needle) && idx === Number(needle) - 1;
+            if (!updatedTitle && (matchIdx || t.title.toLowerCase().includes(needle))) {
+              updatedTitle = t.title;
+              return { ...t, completed: cmd.completed ?? !t.completed };
+            }
+            return t;
+          })
+        );
+        setActiveSection('tasks');
+        const msg = updatedTitle
+          ? `টাস্ক "${updatedTitle}" সম্পন্ন হিসেবে মার্ক করা হয়েছে।`
+          : `টাস্ক "${cmd.query}" পাওয়া যায়নি।`;
+        pushLog(updatedTitle ? 'OK' : 'WARN', 'Tasks', msg);
+        return { handled: true, ok: Boolean(updatedTitle), summary: msg };
+      }
+
+      if (cmd.kind === 'task_delete') {
+        const needle = cmd.query.toLowerCase();
+        let deletedTitle = '';
+        setTasks((prev) =>
+          prev.filter((t, idx) => {
+            const matchIdx = /^\d+$/.test(needle) && idx === Number(needle) - 1;
+            if (!deletedTitle && (matchIdx || t.title.toLowerCase().includes(needle))) {
+              deletedTitle = t.title;
+              return false;
+            }
+            return true;
+          })
+        );
+        setActiveSection('tasks');
+        const msg = deletedTitle
+          ? `টাস্ক "${deletedTitle}" ডিলিট করা হয়েছে।`
+          : `টাস্ক "${cmd.query}" পাওয়া যায়নি।`;
+        pushLog(deletedTitle ? 'OK' : 'WARN', 'Tasks', msg);
+        return { handled: true, ok: Boolean(deletedTitle), summary: msg };
+      }
+
+      if (cmd.kind === 'calendar_add') {
+        const ev: CalendarEvent = {
+          id: `cal-${Date.now()}`,
+          day: cmd.day || 'Today',
+          time: cmd.time || '10:00 AM',
+          title: cmd.title.slice(0, 100),
+          type: cmd.eventType || 'meeting',
+          notes: 'Added via MIKI UI Control',
+        };
+        setCalendarEvents((prev) => [ev, ...prev]);
+        setActiveSection('calendar');
+        const msg = `Calendar এ যোগ হয়েছে: "${ev.title}" (${ev.day} ${ev.time})`;
+        pushLog('OK', 'Calendar', msg);
+        announceCompletion('ক্যালেন্ডারে ইভেন্ট যোগ হয়েছে', msg);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'calendar_delete') {
+        const needle = cmd.query.toLowerCase();
+        let deleted = '';
+        setCalendarEvents((prev) =>
+          prev.filter((ev) => {
+            if (!deleted && ev.title.toLowerCase().includes(needle)) {
+              deleted = ev.title;
+              return false;
+            }
+            return true;
+          })
+        );
+        setActiveSection('calendar');
+        const msg = deleted ? `ইভেন্ট "${deleted}" ডিলিট হয়েছে।` : `ইভেন্ট পাওয়া যায়নি।`;
+        pushLog(deleted ? 'OK' : 'WARN', 'Calendar', msg);
+        return { handled: true, ok: Boolean(deleted), summary: msg };
+      }
+
+      if (cmd.kind === 'memory_add') {
+        const mem: MemoryEntry = {
+          id: `mem-${Date.now()}`,
+          title: cmd.title.slice(0, 60),
+          category: cmd.category || 'Preference',
+          content: cmd.content.slice(0, 500),
+          updatedAt: 'Just now',
+          relevance: 95,
+        };
+        setMemories((prev) => [mem, ...prev]);
+        setActiveSection('memory');
+        const msg = `Memory তে সেভ হয়েছে: "${mem.title}"`;
+        pushLog('OK', 'Memory', msg);
+        announceCompletion('মেমোরিতে সেভ হয়েছে', msg);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'memory_delete') {
+        const needle = cmd.query.toLowerCase();
+        let deleted = '';
+        setMemories((prev) =>
+          prev.filter((m) => {
+            if (!deleted && (m.title.toLowerCase().includes(needle) || m.content.toLowerCase().includes(needle))) {
+              deleted = m.title;
+              return false;
+            }
+            return true;
+          })
+        );
+        setActiveSection('memory');
+        const msg = deleted ? `মেমোরি "${deleted}" ডিলিট হয়েছে।` : `মেমোরি পাওয়া যায়নি।`;
+        pushLog(deleted ? 'OK' : 'WARN', 'Memory', msg);
+        return { handled: true, ok: Boolean(deleted), summary: msg };
+      }
+
+      if (cmd.kind === 'knowledge_add') {
+        handleAddKnowledgeDoc({
+          title: cmd.title,
+          source: 'Note',
+          chunks: 1,
+          content: cmd.content,
+        });
+        setActiveSection('knowledge-base');
+        const msg = `Knowledge Base এ সেভ হয়েছে: "${cmd.title}"`;
+        announceCompletion('নলেজ বেসে সেভ হয়েছে', msg);
+        return { handled: true, ok: true, summary: msg };
+      }
+
+      if (cmd.kind === 'knowledge_delete') {
+        const needle = cmd.query.toLowerCase();
+        const found = docsRef.current.find((d) => d.title.toLowerCase().includes(needle));
+        if (found) handleDeleteKnowledgeDoc(found.id);
+        setActiveSection('knowledge-base');
+        const msg = found ? `ডকুমেন্ট "${found.title}" ডিলিট হয়েছে।` : `ডকুমেন্ট পাওয়া যায়নি।`;
+        pushLog(found ? 'OK' : 'WARN', 'Knowledge Base', msg);
+        return { handled: true, ok: Boolean(found), summary: msg };
+      }
+
+      if (cmd.kind === 'tool_toggle') {
+        const needle = cmd.query.toLowerCase();
+        let foundName = '';
+        setTools((prev) =>
+          prev.map((t) => {
+            if (!foundName && t.name.toLowerCase().includes(needle)) {
+              foundName = t.name;
+              return { ...t, enabled: cmd.enabled ?? !t.enabled };
+            }
+            return t;
+          })
+        );
+        setActiveSection('tools-skills');
+        const msg = foundName ? `টুল "${foundName}" আপডেট হয়েছে।` : `টুল "${cmd.query}" পাওয়া যায়নি।`;
+        pushLog(foundName ? 'OK' : 'WARN', 'Tools', msg);
+        return { handled: true, ok: Boolean(foundName), summary: msg };
+      }
+
+      if (cmd.kind === 'workflow_toggle' || cmd.kind === 'workflow_run') {
+        const needle = cmd.query.toLowerCase();
+        let foundName = '';
+        setWorkflows((prev) =>
+          prev.map((w) => {
+            if (!foundName && w.name.toLowerCase().includes(needle)) {
+              foundName = w.name;
+              return cmd.kind === 'workflow_toggle'
+                ? { ...w, active: cmd.active ?? !w.active }
+                : w;
+            }
+            return w;
+          })
+        );
+        setActiveSection('workflows');
+        const msg = foundName
+          ? cmd.kind === 'workflow_run'
+            ? `Workflow "${foundName}" ওপেন করা হয়েছে — Run বাটন দিয়ে এক্সিকিউট করতে পারবেন।`
+            : `Workflow "${foundName}" আপডেট হয়েছে।`
+          : `Workflow "${cmd.query}" পাওয়া যায়নি।`;
+        pushLog(foundName ? 'OK' : 'WARN', 'Workflows', msg);
+        return { handled: true, ok: Boolean(foundName), summary: msg };
+      }
+
+      return { handled: false, ok: false, summary: '' };
+    },
+    [announceCompletion, handleAddKnowledgeDoc, handleDeleteKnowledgeDoc, handleUpdateMultiAiRoute, pushLog]
+  );
+
+  useEffect(() => {
+    executeUiCommandRef.current = executeUiCommand;
+  }, [executeUiCommand]);
+
+  const handleSendMessageInternal = (text: string) => {
     const stamp = formatLogTime(new Date());
     const callStart = Date.now();
     setSessionTurns((n) => n + 1);
@@ -2244,10 +2980,46 @@ export default function App() {
       return;
     }
 
+    const videoIntent = parseVideoCommandIntent(text);
+    if (videoIntent.matched) {
+      const outcome = handleApplyVideoCommand(text);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: `জি বস! ${outcome.summary}`,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Video Studio',
+        },
+      ]);
+      return;
+    }
+
+    const uiResult = executeUiCommand(text);
+    if (uiResult.handled) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: `জি বস! ${uiResult.summary}`,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI UI Controller',
+        },
+      ]);
+      return;
+    }
+
     const generalRoute = multiAiRoutingRef.current.general;
     const isCodeReq = /\b(code|html|css|js|ts|python|script|component|function|api)\b/i.test(text);
     const activeRole: MultiAiTaskRole = isCodeReq ? 'coding' : 'general';
     const route = multiAiRoutingRef.current[activeRole] ?? generalRoute;
+
+    const chatTaskId = `chat-${callStart}`;
+    narratorRef.current?.start(chatTaskId, text.slice(0, 38) || 'AI অনুরোধ');
 
     void routeGeneralCommand(
       text,
@@ -2340,6 +3112,14 @@ export default function App() {
         'MIKI',
         routed.reply.length > 140 ? `${routed.reply.slice(0, 140)}...` : routed.reply
       );
+    }).finally(() => {
+      narratorRef.current?.finish(chatTaskId);
+    });
+  };
+
+  const handleSendMessage = (text: string) => {
+    requireCommandPin('Text Command', () => {
+      handleSendMessageInternal(text);
     });
   };
 
@@ -2662,20 +3442,8 @@ export default function App() {
   const remindersCount = calendarEvents.filter((e) => e.type === 'reminder').length;
   const unreadEmails = logs.filter((l) => l.source === 'Email Monitor' && !l.read).length;
 
-  if (authLoading) {
-    return (
-      <div className="min-h-screen w-full miki-grid-bg text-slate-100 flex items-center justify-center p-4">
-        <div className="flex items-center gap-3 rounded-2xl border border-sky-400/25 bg-[#0F1B2E]/90 px-5 py-3.5 text-sm font-mono text-sky-200">
-          <Loader2 className="h-4 w-4 animate-spin text-sky-300" />
-          <span>Verifying Operator Session...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (!session) {
-    return <LoginScreen />;
-  }
+  // Main dashboard opens directly without a mandatory login wall.
+  // Commands remain locked behind the user's salted SHA-256 Command PIN.
 
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
@@ -2703,7 +3471,11 @@ export default function App() {
         isMutedByVoice={isMutedByVoice}
         providers={providers}
         onSelectPrimaryProvider={handleSelectPrimaryProvider}
-        onRunQuickCommand={handleRunCommand}
+        onRunQuickCommand={(cmd) => {
+          requireCommandPin(cmd.label, () => {
+            handleRunCommand(cmd);
+          });
+        }}
         lastQuickCommandId={lastCommandId}
         localPcOnline={localPcOnline}
       />
@@ -2725,7 +3497,7 @@ export default function App() {
             setLogs((prev) => prev.map((entry) => ({ ...entry, read: true })))
           }
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          userEmail={session.user.email}
+          userEmail={session?.user?.email ?? 'Local Mode'}
           operatorProfile={operatorProfile}
           onOpenProfile={() => setProfileModalOpen(true)}
           onOpenDownloads={() => setDownloadsModalOpen(true)}
@@ -2735,9 +3507,25 @@ export default function App() {
           onOpenUpdates={() => setUpdateModalOpen(true)}
           hasAvailableUpdate={Boolean(updateEvaluation?.hasUpdate)}
           mandatoryUpdate={Boolean(updateEvaluation?.isMandatory)}
-          onLogout={() => {
-            void handleLogout();
+          commandPinUnlocked={commandPinUnlocked}
+          onClickCommandPin={() => {
+            if (commandPinUnlocked) {
+              setCommandPinUnlocked(false);
+              stopVoiceSession();
+              pushLog('INFO', 'Security', 'Command PIN locked.');
+            } else {
+              setCommandPinActionLabel(undefined);
+              setCommandPinModalMode(hasStoredCommandPin() ? 'unlock' : 'setup');
+              setCommandPinModalOpen(true);
+            }
           }}
+          onLogout={
+            session
+              ? () => {
+                  void handleLogout();
+                }
+              : undefined
+          }
         />
 
         <main
@@ -2814,11 +3602,16 @@ export default function App() {
                   <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0 overflow-hidden">
                     <AiCoreVisualizer
                       voiceState={voiceState}
+                      primaryModel={primaryProvider?.name}
                       onActivateVoice={handleToggleVoice}
                       isMutedByVoice={isMutedByVoice}
                       voiceGender={voiceGender}
                       onSelectVoiceGender={handleSelectVoiceGender}
                       outputLevel={voiceOutputLevel}
+                      agents={agents}
+                      activeVideoJob={activeVideoJob}
+                      activeTaskLabels={activeTaskLabels}
+                      onOpenVideoStudio={() => setActiveSection('video-studio')}
                     />
                     <LivePreviewPanel
                       item={latestPreviewItem}
@@ -3216,7 +4009,108 @@ export default function App() {
               }}
             />
           ) : null}
+          {activeSection === 'video-studio' ? (
+            <VideoStudioView
+              spec={videoSpec}
+              onChangeSpec={handleChangeVideoSpec}
+              engineStatus={videoEngineStatus}
+              activeJob={activeVideoJob}
+              activityLog={videoActivityLog}
+              lastCodeUpdatedAt={lastVideoCodeUpdatedAt}
+              onStartRender={(mode) => {
+                requireCommandPin('Video Render', () => {
+                  void handleStartVideoRender(mode);
+                });
+              }}
+              onCancelRender={() => {
+                void handleCancelVideoRender();
+              }}
+              onPickSourceVideo={() => {
+                requireCommandPin('Pick Local Video', () => {
+                  void handlePickSourceVideo();
+                });
+              }}
+              onRevealOutput={(outputPath) => {
+                void handleRevealVideoOutput(outputPath);
+              }}
+              onApplyCommand={(commandText) => {
+                requireCommandPin('Video Edit Command', () => {
+                  handleApplyVideoCommand(commandText);
+                });
+              }}
+            />
+          ) : null}
         </main>
+
+        {/* Subtle Non-Intrusive Active Background Task Strip */}
+        {activeTaskLabels.length > 0 ? (
+          <div className="mx-3 lg:mx-4 mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-violet-400/25 bg-[#0A1324]/92 px-3 py-1.5 text-[11px] text-violet-100 backdrop-blur-md">
+            <span className="inline-flex items-center gap-2 truncate">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-300 shrink-0" />
+              <span className="truncate">
+                {activeTaskLabels.length === 1
+                  ? `চলছে: ${activeTaskLabels[0]} — চাইলে অন্য কাজও বলতে পারেন`
+                  : `একসাথে ${activeTaskLabels.length}টি কাজ চলছে: ${activeTaskLabels[0]}`}
+              </span>
+            </span>
+          </div>
+        ) : null}
+
+        {/* Non-blocking concurrent task completion toasts */}
+        {completionToasts.length > 0 ? (
+          <div className="fixed bottom-20 right-4 z-[90] flex flex-col gap-2 max-w-[340px]">
+            {completionToasts.map((toast) => (
+              <div
+                key={toast.id}
+                className="rounded-xl border border-emerald-400/40 bg-[#0A1324]/95 px-3.5 py-2.5 shadow-[0_12px_32px_-12px_rgba(2,6,23,0.9)] backdrop-blur-md"
+              >
+                <div className="text-xs font-semibold text-emerald-200">{toast.title}</div>
+                <div className="mt-0.5 text-[11px] text-slate-300 leading-snug">{toast.detail}</div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        <CommandPinModal
+          open={commandPinModalOpen}
+          mode={commandPinModalMode}
+          actionLabel={commandPinActionLabel}
+          onClose={() => {
+            setCommandPinModalOpen(false);
+            pendingPinCallbackRef.current = null;
+          }}
+          onSubmitSetup={async (pin) => {
+            const res = await createOrUpdateCommandPin(pin);
+            if (!res.ok) return { ok: false, error: res.error };
+            setCommandPinUnlocked(true);
+            setCommandPinModalOpen(false);
+            pushLog('OK', 'Security', 'Command PIN set & unlocked.');
+            const cb = pendingPinCallbackRef.current;
+            pendingPinCallbackRef.current = null;
+            cb?.();
+            return { ok: true };
+          }}
+          onSubmitUnlock={async (pin) => {
+            const ok = await verifyStoredCommandPin(pin);
+            if (!ok) return false;
+            setCommandPinUnlocked(true);
+            setCommandPinModalOpen(false);
+            pushLog('OK', 'Security', 'Command PIN verified.');
+            const cb = pendingPinCallbackRef.current;
+            pendingPinCallbackRef.current = null;
+            cb?.();
+            return true;
+          }}
+          onSubmitChange={async (currentPin, nextPin) => {
+            const ok = await verifyStoredCommandPin(currentPin);
+            if (!ok) return { ok: false, error: 'বর্তমান PIN সঠিক নয়।' };
+            const res = await createOrUpdateCommandPin(nextPin);
+            if (!res.ok) return { ok: false, error: res.error };
+            setCommandPinModalOpen(false);
+            pushLog('OK', 'Security', 'Command PIN updated.');
+            return { ok: true };
+          }}
+        />
 
         {/* Dedicated Bottom Voice Dock Row (no card overlap) */}
         <FloatingVoiceBar
@@ -3278,7 +4172,7 @@ export default function App() {
         open={profileModalOpen}
         profile={operatorProfile}
         defaultAvatarUrl="/src/assets/images/operator_avatar_1797756335976.jpg"
-        userEmail={session.user.email}
+        userEmail={session?.user?.email ?? 'Local Mode'}
         syncState={syncState}
         onClose={() => setProfileModalOpen(false)}
         onSave={handleSaveOperatorProfile}
