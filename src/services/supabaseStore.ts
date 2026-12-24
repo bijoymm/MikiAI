@@ -107,7 +107,9 @@ export function sanitizeAvatarUrl(raw?: string | null): string {
   if (trimmed.startsWith('data:image/')) {
     return trimmed.length <= 250_000 ? trimmed : '';
   }
-  if (trimmed.startsWith('/src/assets/')) {
+  if (trimmed.startsWith('./src/assets/') || trimmed.startsWith('/src/assets/')) {
+    if (trimmed.includes('..')) return '';
+    if (typeof window !== 'undefined' && window.location?.protocol === 'file:' && trimmed.startsWith('/')) return '.' + trimmed;
     return trimmed;
   }
   return sanitizeExternalUrl(trimmed) ?? '';

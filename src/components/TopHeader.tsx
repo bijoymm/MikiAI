@@ -1,4 +1,4 @@
-import { Bell, FolderDown, Lock, LockOpen, LogOut, Menu, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
+import { Bell, FolderDown, Lock, LockOpen, LogIn, LogOut, Menu, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { IntelligenceLog, NavSection, OperatorProfile, SearchResultItem } from '../types/miki';
 import { formatShortTime, OPERATOR_AVATAR_URL } from '../utils/mikiLogic';
@@ -14,6 +14,7 @@ interface TopHeaderProps {
   onMarkAllNotificationsRead: () => void;
   onOpenMobileMenu: () => void;
   userEmail?: string | null;
+  onLogin?: () => void;
   onLogout?: () => void;
   operatorProfile?: OperatorProfile;
   onOpenProfile?: () => void;
@@ -39,6 +40,7 @@ export function TopHeader({
   onMarkAllNotificationsRead,
   onOpenMobileMenu,
   userEmail,
+  onLogin,
   onLogout,
   operatorProfile,
   onOpenProfile,
@@ -362,6 +364,12 @@ export function TopHeader({
             </div>
           </button>
 
+          {onLogin && (
+            <button type="button" onClick={onLogin} title="Sign in to sync devices" aria-label="Sign in"
+              className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-sky-300 hover:text-sky-100">
+              <LogIn className="h-4 w-4" /><span className="hidden sm:inline">Sign in</span>
+            </button>
+          )}
           {onLogout ? (
             <button
               type="button"

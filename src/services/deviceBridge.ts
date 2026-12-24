@@ -45,7 +45,7 @@ export function isDeviceHeartbeatFresh(
   if (!lastSeenIso) return false;
   const parsed = Date.parse(lastSeenIso);
   if (!Number.isFinite(parsed)) return false;
-  return nowMs - parsed <= staleMs;
+  return parsed <= nowMs + 5000 && nowMs - parsed <= staleMs;
 }
 
 export function normalizeDeviceCommandRow(row: Record<string, unknown>): DeviceCommandRow {
@@ -69,7 +69,7 @@ export function normalizeDeviceCommandRow(row: Record<string, unknown>): DeviceC
         ? row.status
         : 'queued',
     resultOutput: typeof row.result_output === 'string' ? row.result_output : undefined,
-    createdAt: String(row.created_at ?? new Date().toISOString()),
+    createdAt: String(row.created_at ?? ''),
   };
 }
 
@@ -139,15 +139,18 @@ export async function updateDeviceCommandStatus(
   resultOutput?: string
 ): Promise<boolean> {
   if (!isSupabaseConfigured || !supabase || !userId || !commandId) return false;
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('device_commands')
     .update({
       status,
       result_output: resultOutput ? resultOutput.slice(0, 8000) : null,
     })
     .eq('user_id', userId)
-    .eq('id', commandId);
-  return !error;
+    .eq('id', commandId)
+    .eq('status', status === 'running' || status === 'denied' ? 'queued' : 'running')
+    .select('id')
+    .maybeSingle();
+  return !error && data?.id === commandId;
 }
 
 export async function fetchDeviceHeartbeats(
@@ -176,6 +179,22 @@ export async function fetchDeviceHeartbeats(
       lastSeenAt: String(row.last_seen_at ?? ''),
     })),
   };
+}
+
+// Desktop polling recovers missed inserts after a Realtime disconnect.
+export async function pendingCommands(userId: string, device: 'home' | 'office') {
+  if (!supabase || !userId) return [];
+  const {data} = await supabase.from('device_commands').select('*')
+    .eq('user_id', userId).eq('target_device', device).eq('status','queued')
+    .gte('created_at', new Date(Date.now() - 90000).toISOString())
+    .order('created_at', {ascending:true}).limit(10);
+  return (data || []).map(normalizeDeviceCommandRow);
+}
+
+export function isRemoteWindowOrMediaAction(action: string, target: string) {
+  return action === 'list_windows' || (action === 'focus_window' && !!target.trim()) ||
+    (action === 'pc_control' && ['volume_up','volume_down','volume_mute','media_play_pause',
+      'media_next','media_prev','minimize_all'].includes(target));
 }
 
 export function subscribeDeviceRealtime(

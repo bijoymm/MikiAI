@@ -9,7 +9,7 @@
  *    `START_MIKI_OFFICE.bat` right inside the app.
  */
 
-import { CLOUD_FALLBACK_ENDPOINT } from './aiRouter';
+import { CLOUD_FALLBACK_ENDPOINT, fetchWithWorkerAuth } from './workerClient';
 import { normalizeWsUrl, type PcBridgeUrls, type PcDeviceId } from './mikiBridge';
 
 export type PcSelectionMode = 'auto' | PcDeviceId;
@@ -73,7 +73,7 @@ export async function fetchRemotePcUrls(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const endpoint = `${workerBaseUrl.replace(/\/+$/, '')}/pc-urls`;
-    const res = await fetch(endpoint, {
+    const res = await fetchWithWorkerAuth(endpoint, {
       method: 'GET',
       cache: 'no-store',
       signal: controller.signal,
@@ -378,7 +378,7 @@ async def read_page_with_playwright(target_url: str, open_visible: bool = False)
 
         title = (await page.title()) or target_url
         extracted = await page.evaluate(
-            """() => {
+            r"""() => {
                 // Strip navigation, menus, headers, sidebars, footers so we NEVER read nav items as news
                 const kill = document.querySelectorAll(
                     'script, style, noscript, nav, footer, aside, [role="navigation"], [role="banner"], .navbar, .nav, .menu, .sidebar, .footer, .ad, .ads, .cookie, .modal'
@@ -442,7 +442,7 @@ async def search_web_with_playwright(query: str):
             await page.goto(f"https://html.duckduckgo.com/html/?q={encoded}", wait_until="domcontentloaded", timeout=20000)
             await page.wait_for_timeout(1200)
             results = await page.evaluate(
-                """() => {
+                r"""() => {
                     const out = [];
                     const cards = document.querySelectorAll('.result');
                     for (const card of cards) {
@@ -792,9 +792,12 @@ async def telemetry_loop(ws):
 async def client_handler(ws):
     import hmac
     expected_token = os.environ.get("MIKI_BRIDGE_AUTH_TOKEN", "").strip()
-    authenticated = not bool(expected_token)
+    if len(expected_token) < 24:
+        await ws.close(code=1008, reason="Configure MIKI_BRIDGE_AUTH_TOKEN")
+        return
+    authenticated = False
     print(f"[MIKI] Dashboard connected to {DEVICE_NAME.upper()} PC bridge (auth={'required' if expected_token else 'open-local'}).")
-    sender = asyncio.create_task(telemetry_loop(ws))
+    sender = None
     try:
         async for raw in ws:
             try:
@@ -804,11 +807,10 @@ async def client_handler(ws):
             msg_type = msg.get("type")
             if msg_type == "auth":
                 provided = str(msg.get("token", "")).strip()
-                if expected_token and hmac.compare_digest(provided, expected_token):
+                if hmac.compare_digest(provided.encode(), expected_token.encode()):
                     authenticated = True
-                    await ws.send(json.dumps({"type": "auth_result", "ok": True}))
-                elif not expected_token:
-                    authenticated = True
+                    if sender is None:
+                        sender = asyncio.create_task(telemetry_loop(ws))
                     await ws.send(json.dumps({"type": "auth_result", "ok": True}))
                 else:
                     await ws.send(json.dumps({"type": "auth_result", "ok": False, "error": "Invalid device auth token."}))
@@ -827,7 +829,8 @@ async def client_handler(ws):
     except Exception as exc:
         print(f"[MIKI Handler Error] {exc}", file=sys.stderr)
     finally:
-        sender.cancel()
+        if sender is not None:
+            sender.cancel()
 
 
 async def main(port: int):
@@ -865,6 +868,7 @@ export function buildWindowsLauncherBat(
   workerBaseUrl: string = CLOUD_FALLBACK_ENDPOINT
 ): string {
   const label = device === 'home' ? 'HOME PC' : 'OFFICE PC';
+  if (workerBaseUrl !== CLOUD_FALLBACK_ENDPOINT) throw new Error('Untrusted registration endpoint.');
   const cleanWorker = workerBaseUrl.replace(/\/+$/, '');
   return `@echo off
 title MIKI ${label} Auto-Launcher
@@ -875,6 +879,15 @@ echo ====================================================
 echo.
 
 cd /d "%~dp0"
+
+if not defined MIKI_BRIDGE_AUTH_TOKEN (
+  echo Set a private MIKI_BRIDGE_AUTH_TOKEN of at least 24 characters first.
+  exit /b 1
+)
+if not defined MIKI_BRIDGE_TOKEN (
+  echo Set the separate Worker registration secret MIKI_BRIDGE_TOKEN first.
+  exit /b 1
+)
 
 :: 1. Start Ollama if installed and not already running
 where ollama >nul 2>nul
@@ -920,7 +933,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  Write-Host ('LIVE URL: ' + $wss) -ForegroundColor Green; " ^
   "  try { " ^
   "    $body = @{ device = '${device}'; url = $wss } | ConvertTo-Json; " ^
-  "    Invoke-RestMethod -Uri '${cleanWorker}/register-pc' -Method POST -ContentType 'application/json' -Body $body | Out-Null; " ^
+  "    Invoke-RestMethod -Uri '${cleanWorker}/register-pc' -Method POST -Headers @{Authorization=('Bearer ' + $env:MIKI_BRIDGE_TOKEN)} -ContentType 'application/json' -Body $body | Out-Null; " ^
   "    Write-Host 'AUTO-SYNCED with MIKI! Keep this window open while using MIKI.' -ForegroundColor Green; " ^
   "  } catch { " ^
   "    Write-Host ('Auto-sync warning: ' + $_.Exception.Message) -ForegroundColor Yellow; " ^

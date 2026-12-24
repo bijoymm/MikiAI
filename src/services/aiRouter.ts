@@ -14,8 +14,9 @@
 import { generateMikiReply } from '../utils/mikiLogic';
 import { redactSecrets } from './security';
 
+import { CLOUD_FALLBACK_ENDPOINT, fetchWithWorkerAuth } from './workerClient';
+export { CLOUD_FALLBACK_ENDPOINT };
 export const OLLAMA_HEALTH_TIMEOUT_MS = 2500;
-export const CLOUD_FALLBACK_ENDPOINT = 'https://miki-cloud-fallback.mavxon.workers.dev';
 export const CLOUD_FALLBACK_TIMEOUT_MS = 15000;
 
 export const AI_ROUTER_CONFIG = {
@@ -67,7 +68,7 @@ export interface RouterOptions {
   adapters?: {
     checkOllamaHealth?: (timeoutMs: number) => Promise<boolean>;
     callOllama?: (prompt: string, context: RouterContextSummary) => Promise<string>;
-    callGemma26b?: (prompt: string, context: RouterContextSummary) => Promise<string>;
+    callGemma26b?: (prompt: string, context: RouterContextSummary) => Promise<string | CloudFallbackResponse>;
     callGeminiFlashLite?: (prompt: string, context: RouterContextSummary) => Promise<string>;
     callGeminiLiveVoice?: (prompt: string, context: RouterContextSummary) => Promise<string>;
     callGeminiFlashAudioBackup?: (prompt: string, context: RouterContextSummary) => Promise<string>;
@@ -146,7 +147,7 @@ export async function callCloudFallback(
     bodyPayload.taskRole = options.taskRole;
   }
   try {
-    const res = await fetch(endpoint, {
+    const res = await fetchWithWorkerAuth(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -155,16 +156,18 @@ export async function callCloudFallback(
       signal: controller.signal,
     });
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) throw new Error('Sign in with the authorized operator account.');
       throw new Error(`Cloud fallback HTTP ${res.status}`);
     }
-    const data = (await res.json()) as Partial<CloudFallbackResponse> | null;
+    const data = (await res.json()) as (Partial<CloudFallbackResponse> & { model?: string; text?: string }) | null;
+    if (data && !data.reply && typeof data.text === 'string') data.reply = data.text;
     if (!data || typeof data.reply !== 'string' || !data.reply.trim()) {
       throw new Error('Cloud fallback returned an empty or invalid reply');
     }
     const providerUsed =
       typeof data.providerUsed === 'string' && data.providerUsed.trim()
         ? data.providerUsed.trim()
-        : 'Gemma 4 26B (Cloud Fallback)';
+        : typeof data.model === 'string' && data.model.trim() ? data.model.trim() : 'Cloud Worker';
     return {
       reply: data.reply,
       providerUsed,
@@ -203,10 +206,10 @@ export async function routeGeneralCommand(
 
   const callGemma26b =
     options.adapters?.callGemma26b
-      ? async (text: string, ctx: RouterContextSummary): Promise<CloudFallbackResponse> => ({
-          reply: await options.adapters!.callGemma26b!(text, ctx),
-          providerUsed: 'Gemma 4 26B (Cloud Fallback)',
-        })
+      ? async (text: string, ctx: RouterContextSummary): Promise<CloudFallbackResponse> => {
+          const result = await options.adapters!.callGemma26b!(text, ctx);
+          return typeof result === 'string' ? { reply: result, providerUsed: 'Gemma 4 26B (Cloud Fallback)' } : result;
+        }
       : async (text: string): Promise<CloudFallbackResponse> => {
           if (options.simulateGemmaOverload) {
             throw new Error('Gemma 4 26B temporarily overloaded');
@@ -229,7 +232,9 @@ export async function routeGeneralCommand(
     if (!localReachable) {
       throw new Error('Local PC / Ollama 14B unreachable');
     }
+    if (options.useLiveEndpoints && !options.adapters?.callOllama) throw new Error('No local model adapter.');
     const reply = await callOllama(prompt, context);
+    if (!reply.trim()) throw new Error('Empty local model response.');
     attempts.push({
       providerId: 'ollama-14b',
       providerLabel: 'Ollama 14B (Local)',
@@ -284,6 +289,9 @@ export async function routeGeneralCommand(
   }
 
   // 3. Secondary cloud fallback to Gemini 3.1 Flash Lite
+  if (options.useLiveEndpoints && !options.adapters?.callGeminiFlashLite) {
+    throw new Error(attempts.at(-1)?.reason || 'Cloud Worker unavailable.');
+  }
   const reply = await callGeminiFlashLite(prompt, context);
   attempts.push({
     providerId: 'gemini-3-1-flash-lite',

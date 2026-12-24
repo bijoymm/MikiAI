@@ -163,22 +163,19 @@ export interface MikiDesktopVideoBridge {
     remotionAvailable: boolean;
     downloadsDir: string | null;
   } | null>;
+  pickOutputFolder: () => Promise<import('../services/videoStudio').VideoEngineStatus | null>;
+  saveWebm: (payload: {bytes: Uint8Array; title: string; resolution: string; aspect: string}) => Promise<DesktopActionResult>;
   pickSource: () => Promise<DesktopActionResult & { canceled?: boolean }>;
   renderFfmpeg: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
   renderRemotion: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
   convertToMp4?: (payload: {
-    webmBase64: string;
+    bytes: Uint8Array;
     title?: string;
     outputFilename?: string;
     resolution: string;
     aspect: string;
     fps?: number;
     durationSec?: number;
-    voiceBase64?: string;
-    voiceMimeType?: string;
-    musicBase64?: string;
-    musicMimeType?: string;
-    musicVolume?: number;
     muteAudio?: boolean;
   }) => Promise<DesktopActionResult>;
   cancel: () => Promise<DesktopActionResult>;

@@ -9,6 +9,25 @@ import {
 
 const CTX = { activeAgents: 5, openTasks: 3 };
 
+test('live routing never fabricates an AI response when the desktop is online', async () => {
+  const result = await routeGeneralCommand('hello', CTX, {
+    localPcOnline: true, useLiveEndpoints: true,
+    adapters: {
+      checkOllamaHealth: async () => true,
+      callGemma26b: async () => ({ reply: 'real answer', providerUsed: 'gemini-helium' }),
+    },
+  });
+  assert.equal(result.reply, 'real answer');
+  assert.equal(result.providerUsed, 'gemini-helium');
+  await assert.rejects(routeGeneralCommand('hello', CTX, {
+    localPcOnline: false, useLiveEndpoints: true,
+    adapters: {
+      checkOllamaHealth: async () => false,
+      callGemma26b: async () => { throw Error('Worker unavailable'); },
+    },
+  }), /Worker unavailable/);
+});
+
 test('uses 2500ms timeout for local Ollama health check', () => {
   assert.equal(OLLAMA_HEALTH_TIMEOUT_MS, 2500);
 });

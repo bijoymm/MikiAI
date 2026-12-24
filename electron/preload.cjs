@@ -50,6 +50,8 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
   },
   video: {
     getStatus: () => ipcRenderer.invoke('miki:video-status'),
+    pickOutputFolder: () => ipcRenderer.invoke('miki:video-folder'),
+    saveWebm: (payload) => ipcRenderer.invoke('miki:video-save-webm', payload),
     pickSource: () => ipcRenderer.invoke('miki:video-pick-source'),
     renderFfmpeg: (spec) => ipcRenderer.invoke('miki:video-render-ffmpeg', spec),
     renderRemotion: (spec) => ipcRenderer.invoke('miki:video-render-remotion', spec),

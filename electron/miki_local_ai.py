@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+VOICE_TOKEN = os.environ.get("MIKI_VOICE_TOKEN")
 HOST = "127.0.0.1"
 PORT = 8766
 MAX_BODY_BYTES = 20 * 1024 * 1024  # 20 MB cap for 10s WAV uploads
@@ -281,6 +282,9 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
+        if not VOICE_TOKEN or self.headers.get("X-Miki-Voice") != VOICE_TOKEN:
+            self._send_json(403, {"ok": False, "error": "Desktop consent required."})
+            return
         path = self.path.split("?", 1)[0]
         if path == "/health":
             gpu_ok, gpu_name = _detect_gpu()
@@ -316,6 +320,9 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found."})
 
     def do_POST(self) -> None:  # noqa: N802
+        if not VOICE_TOKEN or self.headers.get("X-Miki-Voice") != VOICE_TOKEN:
+            self._send_json(403, {"ok": False, "error": "Desktop consent required."})
+            return
         path = self.path.split("?", 1)[0]
 
         if path == "/voice-sample":
@@ -423,7 +430,7 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
                             {
                                 "ok": False,
                                 "reason": "language-fallback",
-                                "error": "Local XTTS-v2 model does not include Bangla (bn); falling back to Cloud Gemini TTS.",
+                                "error": "Local XTTS-v2 model does not include Bangla (bn). Choose a compatible model or Cloud TTS.",
                             },
                         )
                         return

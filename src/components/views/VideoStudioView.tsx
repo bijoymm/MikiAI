@@ -46,18 +46,14 @@ import {
 } from '../../services/customTsxRunner';
 import {
   blobToBase64,
-  computeSceneDurationsFromAudio,
+
   DEFAULT_MUSIC_VOLUME,
-  generateBackgroundMusicHybrid,
-  generateSceneVisualHybrid,
-  generateStoryboardHybrid,
   MAX_VIDEO_DURATION_SEC,
-  measureAudioDurationSec,
-  synthesizeVoiceoverHybrid,
   type VideoLanguageKey,
   type VisualStyleKey,
   type VoiceEnginePreference,
 } from '../../services/hybridMediaEngine';
+import { prepareVideoAudio } from '../../services/videoAudio';
 import type { LocalEnginesStatus } from '../../types/mikiDesktop';
 import {
   ASPECT_LABELS,
@@ -91,6 +87,9 @@ interface VideoStudioViewProps {
   activeJob: VideoRenderJob | null;
   activityLog?: VideoStudioActivityItem[];
   lastCodeUpdatedAt?: number;
+  onGenerate: (topic: string) => void;
+  onChooseFolder: () => void;
+  question: string;
   onStartRender: (mode: 'auto' | 'ffmpeg' | 'remotion' | 'browser-webm') => void;
   onCancelRender: () => void;
   onPickSourceVideo: () => void;
@@ -158,10 +157,7 @@ export async function exportBrowserWebmVideo(
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
   const palette = THEME_PALETTES[spec.theme] ?? THEME_PALETTES.cyber;
 
-  const maxEdge = Math.max(dims.width, dims.height);
-  const scale = maxEdge > 2560 ? 2560 / maxEdge : 1;
-  const cw = Math.round((dims.width * scale) / 2) * 2;
-  const ch = Math.round((dims.height * scale) / 2) * 2;
+  const {width: cw, height: ch} = dims;
 
   const canvas = document.createElement('canvas');
   canvas.width = cw;
@@ -174,19 +170,15 @@ export async function exportBrowserWebmVideo(
     throw new Error('This browser does not support MediaRecorder WebM export.');
   }
 
-  const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-  const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-  const fps = 30;
-  const stream = canvas.captureStream(fps);
-  const recorder = new MediaRecorder(stream, {
-    mimeType,
-    videoBitsPerSecond: Math.min(18_000_000, dims.videoBitrateKbps * 1000),
-  });
-
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (ev) => {
-    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-  };
+  const wantsNativeMp4 = spec.outputFormat === 'mp4' && !window.mikiDesktop?.video;
+  const withAudio = !spec.muteAudio && !!(spec.musicUrl || spec.voiceoverUrl);
+  const mimeCandidates = wantsNativeMp4
+    ? [withAudio ? 'video/mp4;codecs=avc1.42001f,mp4a.40.2' : 'video/mp4;codecs=avc1.42001f', 'video/mp4']
+    : ['video/webm;codecs=vp9' + (withAudio ? ',opus' : ''), 'video/webm;codecs=vp8' + (withAudio ? ',opus' : ''), 'video/webm'];
+  const mimeType = mimeCandidates.find(m => MediaRecorder.isTypeSupported(m));
+  const format = wantsNativeMp4 ? 'mp4' : 'webm';
+  if (!mimeType) throw Error('This browser cannot export ' + format + '. Choose WebM or the desktop app.');
+  const fps = Math.max(15, Math.min(60, spec.fps || 30));
 
   const activeScenes: VideoScene[] =
     Array.isArray(spec.scenes) && spec.scenes.length > 0
@@ -220,14 +212,14 @@ export async function exportBrowserWebmVideo(
       .filter((s) => Boolean(s.imageUrl))
       .map(
         (s) =>
-          new Promise<void>((resolve) => {
+          new Promise<void>((resolve, reject) => {
             const img = new Image();
             img.crossOrigin = 'anonymous';
             img.onload = () => {
               loadedImages.set(s.id, img);
               resolve();
             };
-            img.onerror = () => resolve();
+            img.onerror = () => reject(Error('Could not decode the scene image.'));
             img.src = s.imageUrl!;
           })
       )
@@ -621,15 +613,37 @@ export async function exportBrowserWebmVideo(
     void progress;
   };
 
+  signal.throwIfAborted();
+  const stream = canvas.captureStream(fps);
+  const audio = await prepareVideoAudio(spec, stream, signal).catch(error => {
+    stream.getTracks().forEach(track => track.stop());
+    throw error;
+  });
+  const chunks: Blob[] = [];
   return new Promise<{ blob: Blob; filename: string }>((resolve, reject) => {
     let rafId = 0;
-    const start = performance.now();
+    let start = 0;
+    let recorder: MediaRecorder;
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
+      signal.removeEventListener('abort', cancel);
+      audio.dispose();
       stream.getTracks().forEach((tr) => tr.stop());
     };
 
+    const cancel = () => {
+      if (recorder?.state === 'recording') recorder.stop();
+      cleanup();
+      reject(Error('Export cancelled.'));
+    };
+    try {
+      signal.throwIfAborted();
+      recorder = new MediaRecorder(stream, {
+        mimeType, videoBitsPerSecond: Math.min(18_000_000, dims.videoBitrateKbps * 1000),
+      });
+    } catch (error) { cleanup(); reject(error); return; }
+    recorder.ondataavailable = ev => { if (ev.data.size) chunks.push(ev.data); };
     recorder.onerror = () => {
       cleanup();
       reject(new Error('MediaRecorder failed while recording WebM.'));
@@ -646,26 +660,20 @@ export async function exportBrowserWebmVideo(
         spec.outputFilename || spec.title,
         spec.resolution,
         spec.aspect,
-        'webm'
+        format
       );
+      if (!blob.size) return reject(Error('Empty recording'));
       resolve({ blob, filename });
     };
 
-    signal.addEventListener('abort', () => {
-      if (recorder.state !== 'inactive') {
-        recorder.stop();
-      }
-    });
-
-    recorder.start(250);
-    onProgress(1, `Recording WebM (${cw}×${ch})...`);
+    signal.addEventListener('abort', cancel, {once: true});
 
     const step = (now: number) => {
       if (signal.aborted) return;
       const elapsed = now - start;
-      drawFrame(elapsed);
+      try { drawFrame(elapsed); } catch (err) { cleanup(); reject(err); return; }
       const pct = Math.min(99, Math.round((elapsed / durationMs) * 100));
-      onProgress(pct, `Exporting WebM · ${pct}% (${cw}×${ch})`);
+      onProgress(pct, `Exporting ${format.toUpperCase()} · ${pct}% (${cw}×${ch})`);
       if (elapsed >= durationMs) {
         recorder.stop();
         return;
@@ -673,7 +681,13 @@ export async function exportBrowserWebmVideo(
       rafId = requestAnimationFrame(step);
     };
 
-    rafId = requestAnimationFrame(step);
+    void audio.start().then(() => {
+      signal.throwIfAborted();
+      drawFrame(0);
+      recorder.start(250);
+      start = performance.now();
+      rafId = requestAnimationFrame(step);
+    }).catch(error => { cleanup(); reject(error); });
   });
 }
 
@@ -694,7 +708,7 @@ export function VideoStudioView({
   activeJob,
   activityLog = [],
   lastCodeUpdatedAt = 0,
-  onStartRender,
+  onStartRender, onGenerate, onChooseFolder, question,
   onCancelRender,
   onPickSourceVideo,
   onRevealOutput,
@@ -733,7 +747,6 @@ export function VideoStudioView({
   const [restartingEngines, setRestartingEngines] = useState(false);
   const [recordingSample, setRecordingSample] = useState(false);
   const [sampleStatusNote, setSampleStatusNote] = useState<string | null>(null);
-  const [generatingFullVideo, setGeneratingFullVideo] = useState(false);
   const [genStatusText, setGenStatusText] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -746,7 +759,7 @@ export function VideoStudioView({
   const ffmpegReady = Boolean(engineStatus?.ffmpegAvailable);
   const remotionNativeReady = Boolean(engineStatus?.remotionAvailable);
   const isBusy =
-    generatingFullVideo || activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
+    activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
 
   const activeScenes = useMemo(
     () => (spec.scenes && spec.scenes.length > 0 ? spec.scenes : DEFAULT_VIDEO_SCENES),
@@ -796,11 +809,25 @@ export function VideoStudioView({
     }
   };
 
+  useEffect(() => () => {
+    const recorder = mediaRecorderRef.current;
+    if (recordTimerRef.current) window.clearTimeout(recordTimerRef.current);
+    if (!recorder) return;
+    recorder.onstop = null;
+    if (recorder.state !== 'inactive') recorder.stop();
+    recorder.stream.getTracks().forEach(t => t.stop());
+  }, []);
+
   const handleToggleRecordVoiceSample = async () => {
     if (recordingSample && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
       return;
     }
+    if (!window.mikiDesktop?.engines?.saveVoiceSample) {
+      setSampleStatusNote('Open the Windows app to save a voice sample.');
+      return;
+    }
+    if (!window.confirm('আপনার নিজের কণ্ঠ ক্লোন করার জন্য ১০ সেকেন্ড রেকর্ড করতে সম্মতি দিচ্ছেন?')) return;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setSampleStatusNote('Mic recording unavailable in this browser.');
       return;
@@ -846,7 +873,7 @@ export function VideoStudioView({
   const handleUploadVoiceSample = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     ev.target.value = '';
-    if (!file) return;
+    if (!file || !window.confirm('এটি আপনার নিজের কণ্ঠ এবং ক্লোন করার জন্য ব্যবহারে সম্মতি দিচ্ছেন?')) return;
     try {
       const b64 = await blobToBase64(file);
       if (window.mikiDesktop?.engines?.saveVoiceSample) {
@@ -865,100 +892,21 @@ export function VideoStudioView({
     }
   };
 
-  const handleGenerateFullTopicVideo = async () => {
-    if (generatingFullVideo) return;
-    const topic = (spec.topic || spec.title || 'Future of Technology').trim();
-    const language: VideoLanguageKey = spec.language ?? 'bn';
-    const visualStyle: VisualStyleKey = spec.visualStyle ?? 'pixar-3d';
-    const voicePref: VoiceEnginePreference = spec.voiceEngine ?? 'local-cloned';
-    const musicVol = spec.musicVolume ?? DEFAULT_MUSIC_VOLUME;
-
-    setGeneratingFullVideo(true);
-    setGenStatusText('1/4 Generating storyboard & script (Cloud Gemini → Ollama qwen2.5:14b)...');
-    onLogActivity?.('code', `AI Script started for "${topic}" (${language.toUpperCase()})`);
-
-    try {
-      const story = await generateStoryboardHybrid(topic, {
-        language,
-        durationSec: spec.durationSec,
-        preferredTheme: spec.theme,
-      });
-      onLogActivity?.('code', story.note);
-
-      let scenes = story.scenes;
-
-      // 2/4 Generate scene visuals (Cloud Nano Banana 2 Lite -> Local ComfyUI Flux.1 Schnell FP8)
-      if (visualStyle !== 'motion-graphics') {
-        const updatedScenes: VideoScene[] = [];
-        for (let i = 0; i < scenes.length; i++) {
-          setGenStatusText(`2/4 Generating visual ${i + 1}/${scenes.length} (${visualStyle})...`);
-          const imgRes = await generateSceneVisualHybrid(scenes[i], {
-            style: visualStyle,
-            width: Math.min(1280, dims.width),
-            height: Math.min(1280, dims.height),
-          });
-          updatedScenes.push(imgRes.ok && imgRes.imageUrl ? { ...scenes[i], imageUrl: imgRes.imageUrl } : scenes[i]);
-          if (i === 0) onLogActivity?.('preview', imgRes.note);
-        }
-        scenes = updatedScenes;
-      }
-
-      // 3/4 Generate Voiceover (DEFAULT Local Cloned -> Cloud Gemini TTS fallback)
-      setGenStatusText('3/4 Generating voiceover (Local Cloned → Cloud Gemini TTS)...');
-      const voiceRes = await synthesizeVoiceoverHybrid(story.narrationScript, {
-        language,
-        preference: voicePref,
-        speed: spec.speed,
-      });
-      onLogActivity?.(voiceRes.ok ? 'done' : 'render', voiceRes.note);
-
-      let measuredVoiceDur = voiceRes.durationSec || 0;
-      if (voiceRes.ok && voiceRes.audioUrl && measuredVoiceDur < 0.5) {
-        measuredVoiceDur = await measureAudioDurationSec(voiceRes.audioUrl);
-      }
-
-      // Calculate dynamic Remotion frames from audio duration (no 30s/60s/120s cap!)
-      const finalTargetSec =
-        measuredVoiceDur > 2
-          ? Math.min(MAX_VIDEO_DURATION_SEC, Math.ceil(measuredVoiceDur + 1))
-          : spec.durationSec;
-      const calc = computeSceneDurationsFromAudio(scenes, finalTargetSec, spec.fps);
-      scenes = calc.scenes;
-
-      // 4/4 Generate Background Music (Cloud Lyria 3 Clip -> Built-in royalty-free ambient WAV @ 15%)
-      setGenStatusText('4/4 Preparing background music (15% stereo mix)...');
-      const musicRes = await generateBackgroundMusicHybrid(topic, {
-        durationSec: Math.min(45, Math.max(12, Math.round(calc.totalDurationSec))),
-        theme: story.theme,
-      });
-      onLogActivity?.('done', musicRes.note);
-
-      onChangeSpec({
-        title: story.title,
-        subtitle: story.subtitle,
-        badgeText: story.badgeText,
-        topic,
-        theme: story.theme,
-        scenes,
-        durationSec: Math.max(4, Math.round(calc.totalDurationSec)),
-        voiceoverUrl: voiceRes.ok ? voiceRes.audioUrl ?? null : null,
-        voiceoverBase64: voiceRes.ok ? voiceRes.audioBase64 ?? null : null,
-        voiceoverMimeType: voiceRes.mimeType,
-        musicUrl: musicRes.audioUrl,
-        musicBase64: musicRes.audioBase64,
-        musicMimeType: musicRes.mimeType,
-        musicVolume: musicVol,
-        outputFormat: 'mp4',
-      });
-      setSelectedSceneIdx(0);
-      setGenStatusText('Ready — preview live or click Render & Download MP4.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Generation error';
-      setGenStatusText(`Error: ${msg}`);
-      onLogActivity?.('render', msg);
-    } finally {
-      setGeneratingFullVideo(false);
+  const importMusic = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (!files.length) return;
+    if (files.some(f => !f.type.startsWith('audio/')) || files.reduce((n, f) => n + f.size, 0) > 40 * 1024 * 1024) {
+      setGenStatusText('Choose audio files totaling up to 40 MB.');
+      return;
     }
+    try {
+      const musicLibrary = await Promise.all(files.map(async f => ({
+        name: f.name, url: 'data:' + f.type + ';base64,' + await blobToBase64(f),
+      })));
+      onChangeSpec({ musicLibrary, musicUrl: musicLibrary[0].url, musicMode: files.length === 1 ? 'selected' : 'auto' });
+      setGenStatusText(null);
+    } catch { setGenStatusText('Cannot read background audio.'); }
   };
 
   // Persist custom TSX draft locally so user never loses edits
@@ -973,6 +921,8 @@ export function VideoStudioView({
   const handleRunCustomTsx = useCallback(
     (sourceOverride?: string) => {
       const code = sourceOverride ?? customTsxDraft;
+      if (!CUSTOM_TSX_TEMPLATES.some(template => template.code === code) &&
+          !window.confirm('Only run TSX you trust. This code runs inside your signed-in app and could access your data. Continue?')) return;
       const runtimeScope: Record<string, unknown> = {
         React,
         useState,
@@ -1134,7 +1084,7 @@ export function VideoStudioView({
     spec.outputFilename || spec.title,
     spec.resolution,
     spec.aspect,
-    isElectron && ffmpegReady ? 'mp4' : 'webm',
+    spec.outputFormat || 'mp4',
   );
 
   // Per-scene estimated duration for storyboard strip display
@@ -1172,7 +1122,7 @@ export function VideoStudioView({
                 }`}
               />
               <span className={ffmpegReady ? 'text-slate-200' : ''}>
-                {ffmpegReady ? 'FFmpeg MP4' : isElectron ? 'FFmpeg missing' : 'Browser WebM'}
+                {ffmpegReady ? 'FFmpeg MP4' : isElectron ? 'FFmpeg missing' : 'Browser recorder'}
               </span>
             </span>
 
@@ -1296,7 +1246,7 @@ export function VideoStudioView({
                 <span>·</span>
                 <span className="tabular-nums">{formatDurationLabel(spec.durationSec)}</span>
                 <span>·</span>
-                <span className="uppercase">{isElectron && ffmpegReady ? 'MP4' : 'WebM'}</span>
+                <span className="uppercase">{spec.outputFormat || 'mp4'}</span>
                 <span>·</span>
                 <span className="capitalize">{spec.theme}</span>
                 {customTsxActive ? (
@@ -1338,12 +1288,12 @@ export function VideoStudioView({
               </button>
               <button
                 type="button"
-                disabled={generatingFullVideo}
-                onClick={() => void handleGenerateFullTopicVideo()}
+                disabled={isBusy}
+                onClick={() => { onGenerate(commandInput.trim()); setCommandInput(''); }}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/20 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
               >
-                <Sparkles className={`h-3.5 w-3.5 ${generatingFullVideo ? 'animate-pulse' : ''}`} />
-                {generatingFullVideo ? 'Generating...' : 'Generate AI Video'}
+                <Sparkles className={`h-3.5 w-3.5 ${isBusy ? 'animate-pulse' : ''}`} />
+                {isBusy ? 'Generating...' : 'Generate & Save'}
               </button>
             </form>
 
@@ -1353,6 +1303,18 @@ export function VideoStudioView({
               </div>
             ) : null}
 
+            {question && <p role="status" className="text-sm text-sky-200">{question}</p>}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select aria-label="File format" className="rounded-lg bg-slate-900 p-2"
+                value={spec.outputFormat || 'mp4'}
+                onChange={e => onChangeSpec({outputFormat: e.target.value as 'webm' | 'mp4'})}>
+                <option value="mp4">MP4</option><option value="webm">WebM</option>
+              </select>
+              {isElectron ? <>
+                <button type="button" disabled={isBusy} onClick={onChooseFolder} className="rounded-lg border border-sky-400/40 p-2">Choose save folder</button>
+                <span className="break-all text-slate-400">{engineStatus?.downloadsDir}</span>
+              </> : <span>Uses browser download settings</span>}
+            </div>
             {genStatusText ? (
               <div className="rounded-lg border border-violet-400/20 bg-violet-500/8 px-3 py-1.5 text-[11px] font-mono text-violet-200">
                 {genStatusText}
@@ -1407,7 +1369,7 @@ export function VideoStudioView({
                         className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 cursor-pointer"
                       >
                         <FolderOpen className="h-3 w-3" />
-                        Show in Downloads
+                        Show in folder
                       </button>
                     ) : null}
                   </div>
@@ -1426,7 +1388,7 @@ export function VideoStudioView({
                 <Download className="h-4 w-4" />
                 {isBusy
                   ? `Rendering ${activeJob?.progress ?? 0}%...`
-                  : isElectron && ffmpegReady
+                  : spec.outputFormat !== 'webm'
                     ? `Render & Download ${spec.resolution.toUpperCase()} MP4`
                     : `Download ${spec.resolution.toUpperCase()} WebM`}
               </button>
@@ -1512,13 +1474,13 @@ export function VideoStudioView({
                   </div>
 
                   <select
-                    value={spec.voiceEngine ?? 'local-cloned'}
+                    value={spec.voiceEngine ?? 'cloud-tts'}
                     onChange={(e) =>
                       onChangeSpec({ voiceEngine: e.target.value as VoiceEnginePreference })
                     }
                     className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
                   >
-                    <option value="local-cloned">Local Cloned → Cloud Gemini TTS</option>
+                    <option value="local-cloned">My voice · approval required</option>
                     <option value="cloud-tts">Cloud Gemini TTS Only</option>
                   </select>
 
@@ -1623,6 +1585,22 @@ export function VideoStudioView({
                       {Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%
                     </span>
                   </div>
+                  <label className="block text-xs text-slate-300">
+                    Choose your own audio files · 40 MB total
+                    <input type="file" multiple accept="audio/*" onChange={importMusic} className="mt-2 block w-full text-xs" />
+                  </label>
+                  <select aria-label="Background music" className="w-full rounded-lg bg-slate-900 p-2 text-xs"
+                    value={spec.musicMode === 'selected' ? String(spec.musicLibrary?.findIndex(t => t.url === spec.musicUrl) ?? -1) : spec.musicMode || 'auto'}
+                    onChange={e => {
+                      const mode = e.target.value;
+                      const track = spec.musicLibrary?.[Number(mode)];
+                      onChangeSpec({musicMode: track ? 'selected' : mode === 'off' ? 'off' : 'auto',
+                        musicUrl: mode === 'off' ? null : track?.url || spec.musicLibrary?.[0]?.url || null});
+                    }}>
+                    <option value="auto">Auto · match local track name to topic</option>
+                    <option value="off">No music</option>
+                    {spec.musicLibrary?.map((track, i) => <option key={i} value={i}>{track.name}</option>)}
+                  </select>
                   <input
                     type="range"
                     min={0}
@@ -1638,7 +1616,7 @@ export function VideoStudioView({
                     </span>
                     <span>·</span>
                     <span className={spec.musicUrl ? 'text-emerald-300/90' : ''}>
-                      {spec.musicUrl ? 'Music ready' : 'Music: Lyria → Ambient'}
+                      {spec.musicUrl ? 'Music ready' : 'No track selected'}
                     </span>
                   </div>
                 </div>

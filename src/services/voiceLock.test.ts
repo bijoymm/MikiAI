@@ -182,3 +182,19 @@ test('natural pitch variation for same speaker still passes while distant speake
   assert.equal(sameRes.matched, true);
   assert.ok(sameRes.score > diffRes.score + 0.15);
 });
+
+test('invalid enrollment and persisted guest flags never silently open a locked session', async t => {
+  const {loadVoiceLockState, STORAGE_KEY_VOICE_PROFILE, STORAGE_KEY_VOICE_GUEST,
+    STORAGE_KEY_VOICE_ENABLED} = await import('./voiceLock');
+  const data = new Map([[STORAGE_KEY_VOICE_PROFILE,'{'],[STORAGE_KEY_VOICE_GUEST,'true'],[STORAGE_KEY_VOICE_ENABLED,'true']]);
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {configurable:true,value:{localStorage:{getItem:(k:string) => data.get(k)}}});
+  t.after(() => {
+    if (old) Object.defineProperty(globalThis, 'window', old);
+    else Reflect.deleteProperty(globalThis,'window');
+  });
+  const lock = loadVoiceLockState();
+  assert.equal(lock.enabled,true);
+  assert.equal(lock.profile,null);
+  assert.equal(lock.guestMode,false);
+});

@@ -20,6 +20,7 @@ const path = require('node:path');
 
 const OLLAMA_URL = 'http://127.0.0.1:11434';
 const COMFY_URL = 'http://127.0.0.1:8188';
+const voiceToken = crypto.randomBytes(32).toString('hex');
 const VOICE_URL = 'http://127.0.0.1:8766';
 
 const MIKI_HOME = path.join(os.homedir(), '.miki-ai');
@@ -29,6 +30,9 @@ const MAX_SAMPLE_BYTES = 20 * 1024 * 1024;
 function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (url.startsWith(VOICE_URL + '/')) {
+    options = { ...options, redirect: 'error', headers: { ...options.headers, 'X-Miki-Voice': voiceToken } };
+  }
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
@@ -85,7 +89,6 @@ function findComfyLauncher() {
     'C:\\ComfyUI_windows_portable\\run_nvidia_gpu.bat',
     'D:\\ComfyUI_windows_portable\\run_nvidia_gpu.bat',
     path.join(home, 'ComfyUI_windows_portable', 'run_nvidia_gpu.bat'),
-    path.join(home, 'Downloads', 'ComfyUI_windows_portable', 'run_nvidia_gpu.bat'),
   ];
   for (const bat of batCandidates) {
     if (fs.existsSync(bat)) {
@@ -209,6 +212,7 @@ function createLocalEngineSupervisor() {
     try {
       const child = spawn(cmd, args, {
         cwd: cwd || undefined,
+        env: key === 'voice' ? { ...process.env, MIKI_VOICE_TOKEN: voiceToken } : process.env,
         shell: false,
         windowsHide: true,
         stdio: 'ignore',
@@ -366,24 +370,23 @@ function createLocalEngineSupervisor() {
         return { ok: false, output: 'Voice sample size must be between 1KB and 20MB.' };
       }
       fs.mkdirSync(MIKI_HOME, { recursive: true });
-      fs.writeFileSync(OWNER_VOICE_PATH, buf);
-
-      // Also notify local Python server if online so it can normalize non-WAV samples via ffmpeg
+      const ff = require('./videoEngine.cjs').detectFfmpeg();
+      if (!ff.available) return { ok: false, output: 'FFmpeg required to normalize your sample.' };
+      const temp = path.join(MIKI_HOME, crypto.randomUUID() + '.wav');
       try {
-        await fetchWithTimeout(
-          `${VOICE_URL}/voice-sample`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              audioBase64: b64,
-              mimeType: String(payload?.mimeType || 'audio/wav'),
-            }),
-          },
-          6000
-        );
-      } catch {
-        // Local file already persisted directly in ~/.miki-ai/owner_voice.wav
+        await new Promise((resolve, reject) => {
+          const proc = spawn(ff.path, ['-v', 'error', '-nostdin', '-protocol_whitelist', 'pipe',
+            '-i', 'pipe:0', '-vn', '-t', '15', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', '-n', temp],
+            { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], timeout: 15000 });
+          proc.on('error', reject);
+          proc.stdin.on('error', reject);
+          proc.on('close', code => code === 0 ? resolve() : reject(Error('Could not decode voice sample.')));
+          proc.stdin.end(buf);
+        });
+        if (fs.statSync(temp).size < 144000) throw Error('Please record at least 3 seconds.');
+        fs.renameSync(temp, OWNER_VOICE_PATH);
+      } finally {
+        if (fs.existsSync(temp)) fs.unlinkSync(temp);
       }
 
       return {

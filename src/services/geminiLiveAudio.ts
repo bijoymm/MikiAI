@@ -6,6 +6,7 @@
  * and plays back incoming 24kHz PCM audio seamlessly using the Web Audio API.
  */
 
+import { getWorkerAccessToken } from './workerClient';
 import type { VoiceState } from '../types/miki';
 import {
   detectDirectAppControlIntent,
@@ -749,6 +750,13 @@ export class GeminiLiveAudioClient {
   async start(): Promise<void> {
     if (this.stopped) return;
 
+    const token = await getWorkerAccessToken().catch(() => '');
+    if (this.stopped) return;
+    if (!token) {
+      this.callbacks.onError?.('Sign in to use Gemini Live voice.');
+      this.stop();
+      return;
+    }
     const AudioCtx = getAudioContextCtor();
     if (!AudioCtx) {
       const msg = 'Web Audio API is not supported in this browser.';
@@ -793,7 +801,8 @@ export class GeminiLiveAudioClient {
     }
 
     if (this.stopped) {
-      this.stop();
+      this.micStream.getTracks().forEach(track => track.stop());
+      this.micStream = null;
       return;
     }
 
@@ -833,9 +842,14 @@ export class GeminiLiveAudioClient {
       return;
     }
 
+    if (this.stopped) { ws.close(); return; }
     this.ws = ws;
 
     ws.onopen = () => {
+      if (!this.stopped && this.ws === ws) ws.send(JSON.stringify({ type: 'auth', token }));
+    };
+    let ready = false;
+    const startSession = () => {
       if (this.stopped || this.ws !== ws) return;
       const trackLabel = this.micStream?.getAudioTracks?.()[0]?.label || 'Default Mic';
       const actualRate = this.inputCtx?.sampleRate ?? INPUT_SAMPLE_RATE;
@@ -878,6 +892,14 @@ export class GeminiLiveAudioClient {
 
     ws.onmessage = (event: MessageEvent) => {
       if (this.stopped || this.ws !== ws) return;
+      if (!ready && typeof event.data === 'string') {
+        try {
+          if (JSON.parse(event.data)?.setupComplete) {
+            ready = true;
+            startSession();
+          }
+        } catch { /* Ignore non-JSON status frames. */ }
+      }
       void this.handleIncomingFrame(event.data);
     };
 
@@ -1366,5 +1388,6 @@ export class GeminiLiveAudioClient {
   stop(): void {
     if (this.stopped) return;
     this.cleanup();
+    this.callbacks.onClose?.();
   }
 }

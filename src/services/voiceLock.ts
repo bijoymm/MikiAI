@@ -609,7 +609,8 @@ export function parseVoiceBridgeResult(raw: unknown): VoiceBridgeResult | null {
 export function loadVoiceLockState(): VoiceLockState {
   try {
     const rawProfile = window.localStorage.getItem(STORAGE_KEY_VOICE_PROFILE);
-    const parsedProfile = rawProfile ? (JSON.parse(rawProfile) as VoiceProfile) : null;
+    let parsedProfile: VoiceProfile | null = null;
+    try { if (rawProfile) parsedProfile = JSON.parse(rawProfile); } catch { /* require re-enrollment */ }
     const validProfile =
       parsedProfile &&
       parsedProfile.version === 1 &&
@@ -619,7 +620,7 @@ export function loadVoiceLockState(): VoiceLockState {
         : null;
 
     const enabledRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_ENABLED);
-    const guestRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_GUEST);
+
     const roomGateRaw = window.localStorage.getItem(STORAGE_KEY_VOICE_ROOM_GATE);
     const pinHash = window.localStorage.getItem(STORAGE_KEY_VOICE_PIN_HASH) || undefined;
     const thresholdRaw = Number(window.localStorage.getItem(STORAGE_KEY_VOICE_THRESHOLD));
@@ -630,8 +631,8 @@ export function loadVoiceLockState(): VoiceLockState {
 
     return {
       profile: validProfile,
-      enabled: enabledRaw === 'true' && validProfile !== null,
-      guestMode: guestRaw === 'true',
+      enabled: enabledRaw === 'true',
+      guestMode: false,
       roomNoiseGate: roomGateRaw === 'true',
       threshold,
       pinHash,
@@ -661,7 +662,7 @@ export function saveVoiceLockState(state: VoiceLockState): void {
       window.localStorage.removeItem(STORAGE_KEY_VOICE_PIN_HASH);
     }
     window.localStorage.setItem(STORAGE_KEY_VOICE_ENABLED, String(state.enabled));
-    window.localStorage.setItem(STORAGE_KEY_VOICE_GUEST, String(state.guestMode));
+    window.localStorage.removeItem(STORAGE_KEY_VOICE_GUEST);
     window.localStorage.setItem(STORAGE_KEY_VOICE_ROOM_GATE, String(Boolean(state.roomNoiseGate)));
     window.localStorage.setItem(STORAGE_KEY_VOICE_THRESHOLD, String(state.threshold));
   } catch {

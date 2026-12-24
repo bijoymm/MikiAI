@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   computeSceneDurationsFromAudio,
-  generateAmbientMusicWavBytes,
-  generateBackgroundMusicHybrid,
   generateSceneVisualHybrid,
   generateStoryboardHybrid,
   MAX_VIDEO_DURATION_SEC,
@@ -11,11 +9,11 @@ import {
 } from './hybridMediaEngine';
 import { DEFAULT_VIDEO_SCENES } from './videoStudio';
 
-test('synthesizeVoiceoverHybrid defaults to local cloned voice first', async () => {
+test('synthesizeVoiceoverHybrid uses local voice when explicitly selected', async () => {
   const calls: string[] = [];
   const res = await synthesizeVoiceoverHybrid(
     'Hello world',
-    { language: 'en' },
+    { language: 'en', preference: 'local-cloned' },
     {
       localVoiceTts: async () => {
         calls.push('local');
@@ -33,7 +31,7 @@ test('synthesizeVoiceoverHybrid defaults to local cloned voice first', async () 
   assert.deepEqual(calls, ['local']);
 });
 
-test('synthesizeVoiceoverHybrid seamlessly falls back to Cloud Gemini TTS on local error', async () => {
+test('synthesizeVoiceoverHybrid defaults to Cloud Gemini TTS without using the local sample', async () => {
   const res = await synthesizeVoiceoverHybrid(
     'স্বাগতম',
     { language: 'bn' },
@@ -51,7 +49,7 @@ test('synthesizeVoiceoverHybrid seamlessly falls back to Cloud Gemini TTS on loc
   );
   assert.equal(res.ok, true);
   assert.equal(res.engine, 'cloud-gemini-tts');
-  assert.equal(res.fallbackUsed, true);
+  assert.equal(res.fallbackUsed, false);
   assert.equal(res.audioBase64, 'CLOUDWAV');
 });
 
@@ -103,24 +101,14 @@ test('generateStoryboardHybrid falls back to Ollama qwen2.5:14b when cloud retur
   assert.equal(res.scenes.length, 2);
 });
 
-test('generateBackgroundMusicHybrid falls back to valid stereo WAV ambient track', async () => {
-  const res = await generateBackgroundMusicHybrid(
-    'Morning Coffee',
-    { durationSec: 12, theme: 'amber' },
-    {
-      fetchImpl: (async () => {
-        throw new Error('offline');
-      }) as typeof fetch,
-    }
-  );
-  assert.equal(res.ok, true);
-  assert.equal(res.engine, 'builtin-ambient');
-  assert.equal(res.fallbackUsed, true);
-  assert.ok(res.audioBase64.length > 1000);
-
-  const bytes = generateAmbientMusicWavBytes(4, 'cyber');
-  assert.equal(String.fromCharCode(...bytes.slice(0, 4)), 'RIFF');
-  assert.equal(String.fromCharCode(...bytes.slice(8, 12)), 'WAVE');
+test('denied local clone does not send the script to the cloud', async () => {
+  let calls = 0;
+  const result = await synthesizeVoiceoverHybrid('Test', {language: 'en', preference: 'local-cloned'}, {
+    localVoiceTts: async () => ({ ok: false, error: 'Cancelled' }),
+    fetchImpl: async () => { calls++; throw Error('unexpected'); },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(calls, 0);
 });
 
 test('computeSceneDurationsFromAudio supports unlimited length up to 900s', () => {

@@ -156,7 +156,7 @@ export async function probeAllConfiguredProviders(
 ): Promise<ProviderProbeResult[]> {
   const fetchImpl = options?.fetchImpl ?? fetch;
   const ollamaUrl = `${options?.ollamaUrl ?? AI_ROUTER_CONFIG.ollamaBaseUrl}/api/tags`;
-  const workerUrl = options?.cloudWorkerUrl ?? CLOUD_FALLBACK_ENDPOINT;
+  const workerUrl = options?.cloudWorkerUrl ?? CLOUD_FALLBACK_ENDPOINT + '/health';
 
   const jobs = providers.map(async (provider): Promise<ProviderProbeResult> => {
     const id = provider.id.toLowerCase();

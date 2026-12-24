@@ -56,8 +56,8 @@ jobs:
             fi
             SHOULD_PUBLISH="true"
           else
-            VERSION="${PKG_VER}"
-            TAG="v${PKG_VER}"
+            VERSION=$(node -p "const [a,b,c] = require('./package.json').version.split('.'); [a,b,parseInt(c)+Number(process.env.GITHUB_RUN_NUMBER)].join('.')")
+            TAG="v${VERSION}"
             CHANNEL="${{ github.event.inputs.channel }}"
             if [[ "${CHANNEL}" == "beta" ]]; then PRERELEASE="true"; else PRERELEASE="false"; fi
             SHOULD_PUBLISH="${{ github.event.inputs.publish_release }}"
@@ -88,11 +88,13 @@ jobs:
       - name: Typecheck & run unit tests
         run: |
           npm run lint
-          npx tsx --test src/services/*.test.ts src/utils/*.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
 
       - name: Build web bundle
         run: npm run build
         env:
+          MIKI_BUILD_VERSION: ${{ needs.meta.outputs.version }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}
@@ -101,7 +103,7 @@ jobs:
         shell: pwsh
         run: |
           $remotionVer = node -p "require('./node_modules/remotion/package.json').version"
-          npm install --no-save --legacy-peer-deps ffmpeg-static "@remotion/renderer@$remotionVer" "@remotion/bundler@$remotionVer"
+          npm install --save --legacy-peer-deps "@remotion/renderer@$remotionVer" "@remotion/bundler@$remotionVer"
 
       - name: Configure auto-update GitHub repository
         shell: pwsh
@@ -209,6 +211,7 @@ jobs:
           npm run build
           npx cap sync android
         env:
+          MIKI_BUILD_VERSION: ${{ needs.meta.outputs.version }}
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}

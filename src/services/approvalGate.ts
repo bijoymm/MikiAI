@@ -26,6 +26,9 @@ const HIGH_RISK_ACTIONS = new Set([
   'format_disk',
   'shutdown',
   'reboot',
+  'restart',
+  'sleep',
+  'delete_item',
   'kill_process',
   'run_command',
   'terminal_exec',
@@ -41,6 +44,11 @@ const HIGH_RISK_ACTIONS = new Set([
 
 const MEDIUM_RISK_ACTIONS = new Set([
   'write_file',
+  'organize_folder',
+  'rename_item',
+  'move_item',
+  'copy_item',
+  'create_folder',
   'move_file',
   'rename_file',
   'install_package',
@@ -102,6 +110,7 @@ export function classifyDeviceCommandRisk(
 
   if (tool === 'manage_local_files_and_docs') {
     if (action === 'delete' || action === 'remove') return 'high';
+    if (action === 'read') return 'medium';
     if (action === 'write' || action === 'move' || action === 'rename') return 'medium';
     return 'low';
   }
@@ -120,12 +129,13 @@ export function createApprovalRequest(input: {
   summary: string;
   nowMs?: number;
   ttlMs?: number;
+  riskLevel?: RiskLevel;
 }): ApprovalRequest {
   const nowMs = input.nowMs ?? Date.now();
   const ttlMs = Math.max(10_000, input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS);
   const safeTarget = redactSecrets(input.target).redacted.slice(0, 240);
   const safeSummary = redactSecrets(input.summary).redacted.slice(0, 320);
-  const riskLevel = classifyActionRisk(input.actionType, input.target);
+  const riskLevel = input.riskLevel ?? classifyActionRisk(input.actionType, input.target);
 
   return {
     id: `apr-${nowMs}-${Math.random().toString(36).slice(2, 8)}`,

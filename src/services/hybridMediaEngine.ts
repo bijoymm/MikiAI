@@ -1,18 +1,5 @@
-/**
- * MIKI AI Assistant — Hybrid Media Engine (Cloud-First + Local RTX 4060 Fallback)
- * -------------------------------------------------------------------------------
- * Exact routing priority:
- *   1. Voiceover:  DEFAULT Local Cloned Owner Voice (127.0.0.1:8766 / owner_voice.wav)
- *                  -> seamless automatic fallback to Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts)
- *   2. Script/Code: Primary Google Gemini (gemini-3.5-flash-lite / gemini-4-hydrogen) via Worker
- *                  -> automatic fallback to Local Ollama qwen2.5:14b (127.0.0.1:11434)
- *   3. Visuals:    Primary Google gemini-3.1-flash-lite-image (Nano Banana 2 Lite) via Worker /media
- *                  -> automatic fallback to Local ComfyUI Flux.1 Schnell FP8 (127.0.0.1:8188)
- *   4. Music:      Primary Worker /media (lyria-3-clip-preview)
- *                  -> automatic fallback to built-in royalty-free procedural ambient WAV at 15% volume
- */
-
-import { CLOUD_FALLBACK_ENDPOINT } from './aiRouter';
+// Voice cloning is opt-in and only available through the desktop consent dialog.
+import { CLOUD_FALLBACK_ENDPOINT, fetchWithWorkerAuth } from './workerClient';
 import {
   buildTopicStoryboard,
   parseAiStoryboardJson,
@@ -44,17 +31,6 @@ export interface ImageGenerationResult {
   imageUrl?: string;
   mimeType: string;
   engine: 'cloud-gemini-image' | 'local-comfyui-flux' | 'none';
-  fallbackUsed: boolean;
-  note: string;
-}
-
-export interface MusicGenerationResult {
-  ok: boolean;
-  audioBase64: string;
-  audioUrl: string;
-  mimeType: string;
-  durationSec: number;
-  engine: 'cloud-lyria-3-clip' | 'builtin-ambient';
   fallbackUsed: boolean;
   note: string;
 }
@@ -112,7 +88,7 @@ function getDefaultAdapters(): Required<Pick<HybridAdapters, 'workerBaseUrl' | '
   const bridge = typeof window !== 'undefined' ? window.mikiDesktop?.engines : undefined;
   return {
     workerBaseUrl: CLOUD_FALLBACK_ENDPOINT,
-    fetchImpl: (...args) => fetch(...args),
+    fetchImpl: fetchWithWorkerAuth,
     localVoiceTts: bridge?.localVoiceTts,
     localOllamaGenerate: bridge?.localOllamaGenerate,
     localComfyImage: bridge?.localComfyImage,
@@ -131,125 +107,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-/**
- * Generates a real, warm, royalty-free stereo PCM WAV ambient chord pad
- * so background music works offline at 15% volume with zero external URLs.
- */
-export function generateAmbientMusicWavBytes(
-  durationSec = 24,
-  mood: VideoThemeKey = 'cyber'
-): Uint8Array {
-  const safeDur = Math.min(120, Math.max(4, Number.isFinite(durationSec) ? durationSec : 24));
-  const sampleRate = 22050;
-  const numChannels = 2;
-  const bitsPerSample = 16;
-  const numSamples = Math.floor(safeDur * sampleRate);
-  const dataSize = numSamples * numChannels * (bitsPerSample / 8);
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  const writeStr = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
-  view.setUint16(32, numChannels * (bitsPerSample / 8), true);
-  view.setUint16(34, bitsPerSample, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  // Soft cinematic chords tuned by visual mood
-  const chordSets: Record<VideoThemeKey, number[][]> = {
-    cyber: [
-      [130.81, 196.0, 246.94, 293.66], // Cmaj9
-      [110.0, 164.81, 196.0, 246.94],  // Am9
-      [146.83, 220.0, 261.63, 329.63], // Dm9
-      [98.0, 146.83, 196.0, 246.94],   // G6
-    ],
-    emerald: [
-      [146.83, 220.0, 261.63, 329.63],
-      [123.47, 185.0, 246.94, 293.66],
-      [130.81, 196.0, 246.94, 329.63],
-      [110.0, 164.81, 220.0, 261.63],
-    ],
-    violet: [
-      [110.0, 164.81, 220.0, 261.63],
-      [87.31, 130.81, 174.61, 220.0],
-      [130.81, 196.0, 261.63, 329.63],
-      [98.0, 146.83, 196.0, 246.94],
-    ],
-    amber: [
-      [130.81, 164.81, 196.0, 246.94],
-      [146.83, 174.61, 220.0, 261.63],
-      [110.0, 130.81, 164.81, 196.0],
-      [98.0, 123.47, 146.83, 196.0],
-    ],
-  };
-  const chords = chordSets[mood] ?? chordSets.cyber;
-  const chordLenSec = 4;
-
-  let offset = 44;
-  for (let i = 0; i < numSamples; i++) {
-    const t = i / sampleRate;
-    const chordIdx = Math.floor(t / chordLenSec) % chords.length;
-    const chordLocal = (t % chordLenSec) / chordLenSec;
-    const chordEnv = Math.sin(Math.PI * chordLocal);
-    const fadeIn = Math.min(1, t / 1.5);
-    const fadeOut = Math.min(1, Math.max(0, (safeDur - t) / 1.8));
-    const masterEnv = fadeIn * fadeOut * (0.55 + 0.45 * chordEnv);
-
-    const freqs = chords[chordIdx];
-    let left = 0;
-    let right = 0;
-    for (let f = 0; f < freqs.length; f++) {
-      const freq = freqs[f];
-      const lfo = 1 + 0.002 * Math.sin(2 * Math.PI * (0.25 + f * 0.07) * t);
-      const tone = Math.sin(2 * Math.PI * freq * lfo * t) / freqs.length;
-      const pan = (f / Math.max(1, freqs.length - 1)) * 0.5 + 0.25;
-      left += tone * (1 - pan * 0.45);
-      right += tone * (0.55 + pan * 0.45);
-    }
-
-    const sL = Math.max(-1, Math.min(1, left * masterEnv * 0.58));
-    const sR = Math.max(-1, Math.min(1, right * masterEnv * 0.58));
-    view.setInt16(offset, Math.round(sL * 32767), true);
-    view.setInt16(offset + 2, Math.round(sR * 32767), true);
-    offset += 4;
-  }
-
-  return new Uint8Array(buffer);
-}
-
-export function generateAmbientMusicWavDataUrl(
-  durationSec = 24,
-  mood: VideoThemeKey = 'cyber'
-): { base64: string; dataUrl: string; mimeType: string; durationSec: number } {
-  const safeDur = Math.min(120, Math.max(4, Math.round(durationSec)));
-  const bytes = generateAmbientMusicWavBytes(safeDur, mood);
-  const base64 = bytesToBase64(bytes);
-  return {
-    base64,
-    dataUrl: `data:audio/wav;base64,${base64}`,
-    mimeType: 'audio/wav',
-    durationSec: safeDur,
-  };
-}
-
-/** Builds a rich visual prompt tailored to 3D Pixar Cartoon vs Realistic style. */
 export function selectVisualStylePrompt(scene: VideoScene, style: VisualStyleKey): string {
-  const core = `${scene.headline}. ${scene.body}`.slice(0, 220);
+  const core = scene.visualPrompt || `${scene.headline}. ${scene.body}`.slice(0, 220);
   if (style === 'pixar-3d') {
-    return `Pixar 3D animated movie frame, expressive stylized characters, cinematic warm volumetric lighting, rich textures, clean composition, no text, no watermark: ${core}`;
+    return `Original 3D cartoon movie frame, expressive stylized characters, cinematic warm volumetric lighting, rich textures, clean composition, no text, no watermark: ${core}`;
   }
   return `Ultra-realistic 4K cinematic photography, dramatic lighting, shallow depth of field, sharp natural textures, editorial film grade, no text, no watermark: ${core}`;
 }
@@ -308,10 +169,6 @@ export function computeSceneDurationsFromAudio(
   };
 }
 
-/**
- * Synthesizes voiceover with Local Cloned Owner Voice as DEFAULT,
- * automatically falling back to Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts).
- */
 export async function synthesizeVoiceoverHybrid(
   text: string,
   options: {
@@ -327,10 +184,10 @@ export async function synthesizeVoiceoverHybrid(
   }
 
   const adapters = { ...getDefaultAdapters(), ...customAdapters };
-  const preference = options.preference ?? 'local-cloned';
+  const preference = options.preference ?? 'cloud-tts';
   let localFailureNote = '';
 
-  // 1. Local-First (DEFAULT): RTX 4060 owner_voice.wav via 127.0.0.1:8766
+  // The desktop process checks permission for this script.
   if (preference === 'local-cloned') {
     try {
       let localRes:
@@ -351,31 +208,6 @@ export async function synthesizeVoiceoverHybrid(
           language: options.language,
           speed: options.speed ?? 1,
         });
-      } else {
-        const resp = await adapters.fetchImpl('http://127.0.0.1:8766/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: cleanText,
-            language: options.language,
-            speed: options.speed ?? 1,
-          }),
-        });
-        const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-        if (resp.ok && data.ok && data.audioBase64) {
-          localRes = {
-            ok: true,
-            audioBase64: String(data.audioBase64),
-            mimeType: String(data.mimeType || 'audio/wav'),
-            durationSec: Number(data.durationSec || 0),
-          };
-        } else {
-          localRes = {
-            ok: false,
-            error: String(data.error || `HTTP ${resp.status}`),
-            reason: String(data.reason || ''),
-          };
-        }
       }
 
       if (localRes?.ok && localRes.audioBase64) {
@@ -395,9 +227,10 @@ export async function synthesizeVoiceoverHybrid(
     } catch (err) {
       localFailureNote = err instanceof Error ? err.message : 'Local voice engine offline';
     }
+    return { ok: false, mimeType: 'audio/wav', durationSec: 0, engine: 'none',
+      fallbackUsed: false, note: localFailureNote };
   }
 
-  // 2. Seamless Automatic Fallback -> Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts)
   try {
     const resp = await adapters.fetchImpl(`${adapters.workerBaseUrl.replace(/\/$/, '')}/tts`, {
       method: 'POST',
@@ -420,11 +253,8 @@ export async function synthesizeVoiceoverHybrid(
           mimeType,
           durationSec: Number(data.durationSec || 0),
           engine: 'cloud-gemini-tts',
-          fallbackUsed: preference === 'local-cloned',
-          note:
-            preference === 'local-cloned'
-              ? `Cloud Gemini TTS fallback used (${localFailureNote || 'local offline'}).`
-              : 'Cloud Gemini TTS generated.',
+          fallbackUsed: false,
+          note: 'Cloud Gemini TTS generated.',
         };
       }
     }
@@ -546,69 +376,6 @@ export async function generateSceneVisualHybrid(
 }
 
 /**
- * Generates background music:
- * Primary = Worker /media (lyria-3-clip-preview)
- * Fallback = built-in royalty-free procedural ambient WAV (15% volume default)
- */
-export async function generateBackgroundMusicHybrid(
-  topic: string,
-  options: { durationSec?: number; theme?: VideoThemeKey },
-  customAdapters?: HybridAdapters
-): Promise<MusicGenerationResult> {
-  const adapters = { ...getDefaultAdapters(), ...customAdapters };
-  const theme = options.theme ?? 'cyber';
-  const durationSec = Math.min(60, Math.max(12, Math.round(options.durationSec ?? 24)));
-  let cloudReason = '';
-
-  try {
-    const resp = await adapters.fetchImpl(`${adapters.workerBaseUrl.replace(/\/$/, '')}/media`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        kind: 'music',
-        model: 'lyria-3-clip-preview',
-        prompt: `Subtle cinematic background instrumental music for a video about ${topic}. Calm, modern, uplifting, no vocals.`,
-        durationSec,
-      }),
-    });
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      const audioBase64 = typeof data.audioBase64 === 'string' ? data.audioBase64 : '';
-      const mimeType = typeof data.mimeType === 'string' ? data.mimeType : 'audio/wav';
-      if (audioBase64) {
-        return {
-          ok: true,
-          audioBase64,
-          audioUrl: `data:${mimeType};base64,${audioBase64}`,
-          mimeType,
-          durationSec: Number(data.durationSec || durationSec),
-          engine: 'cloud-lyria-3-clip',
-          fallbackUsed: false,
-          note: 'Background music generated via Lyria 3 Clip.',
-        };
-      }
-      cloudReason = String(data.error || 'empty audio');
-    } else {
-      cloudReason = `HTTP ${resp.status}`;
-    }
-  } catch (err) {
-    cloudReason = err instanceof Error ? err.message : 'offline';
-  }
-
-  const ambient = generateAmbientMusicWavDataUrl(durationSec, theme);
-  return {
-    ok: true,
-    audioBase64: ambient.base64,
-    audioUrl: ambient.dataUrl,
-    mimeType: ambient.mimeType,
-    durationSec: ambient.durationSec,
-    engine: 'builtin-ambient',
-    fallbackUsed: true,
-    note: `Built-in ambient music used at 15% volume (${cloudReason || 'fallback'}).`,
-  };
-}
-
-/**
  * Generates topic video storyboard + narration script:
  * Primary = Google Gemini (gemini-3.5-flash-lite / gemini-4-hydrogen) via Worker
  * Fallback = Local Ollama qwen2.5:14b (127.0.0.1:11434) on 429/quota/timeout/offline
@@ -625,12 +392,12 @@ export async function generateStoryboardHybrid(
 ): Promise<ScriptGenerationResult> {
   const adapters = { ...getDefaultAdapters(), ...customAdapters };
   const langLabel = options.language === 'bn' ? 'Bengali' : 'English';
-  const sceneCount = Math.min(8, Math.max(4, Math.round(options.durationSec / 8)));
+  const sceneCount = Math.min(8, Math.max(2, Math.round(options.durationSec / 7)));
   const model = options.codingMode ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite';
 
   const systemPrompt =
-    'You are a video storyboard director. Return ONLY valid JSON with keys: title, badgeText, theme (cyber|emerald|violet|amber), scenes (array of objects with label, headline, body, narration, caption, visualKind [hero|stats|features|timeline|cta], optional bullets[], optional accentMetric, optional accentLabel).';
-  const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Write narration and caption naturally in ${langLabel}.`;
+    'You are a video storyboard director. Return ONLY valid JSON with keys: title, badgeText, theme (cyber|emerald|violet|amber), scenes (array of objects with label, headline, body, narration, caption, visualPrompt (detailed original composition, consistent character descriptions and setting across frames), visualKind [hero|stats|features|timeline|cta], optional bullets[], optional accentMetric, optional accentLabel).';
+  const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Tell a coherent original story with a beginning, a change and a resolution. Total narration at most ${Math.floor(options.durationSec * 1.8)} words. Write narration and a short caption naturally in ${langLabel}.`;
 
   let cloudError = '';
 
@@ -658,7 +425,7 @@ export async function generateStoryboardHybrid(
           badgeText: parsed.badgeText || topic.toUpperCase().slice(0, 20),
           theme: options.preferredTheme ?? parsed.theme ?? 'cyber',
           scenes,
-          narrationScript: scenes.map((s) => s.caption || s.body).join(' '),
+          narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
           engine: 'cloud-gemini',
           fallbackUsed: false,
           note: `Storyboard generated via Cloud ${model}.`,
@@ -691,7 +458,7 @@ export async function generateStoryboardHybrid(
             badgeText: parsed.badgeText || topic.toUpperCase().slice(0, 20),
             theme: options.preferredTheme ?? parsed.theme ?? 'cyber',
             scenes,
-            narrationScript: scenes.map((s) => s.caption || s.body).join(' '),
+            narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
             engine: 'local-ollama-qwen14b',
             fallbackUsed: true,
             note: `Local Ollama qwen2.5:14b fallback used (${cloudError}).`,
@@ -709,7 +476,7 @@ export async function generateStoryboardHybrid(
   return {
     ...fallback,
     scenes,
-    narrationScript: scenes.map((s) => s.caption || s.body).join(' '),
+    narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
     engine: 'offline-template',
     fallbackUsed: true,
     note: `Built-in topic storyboard used (cloud: ${cloudError || 'unavailable'}).`,

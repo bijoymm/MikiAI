@@ -1,4 +1,5 @@
 import { Cpu, RefreshCw } from 'lucide-react';
+import { setBridgeAuthToken } from '../services/mikiBridge';
 import type { PcBridgeUrls, PcDeviceId } from '../services/mikiBridge';
 import type { PcSelectionMode } from '../services/pcRegistry';
 import type { SystemTelemetry } from '../types/miki';
@@ -35,6 +36,7 @@ export function SystemMonitor({
   telemetry,
   localPcOnline = true,
   onToggleLocalPc,
+  activePc, pcMode, onSelectPcMode, bridgeUrls,
 }: SystemMonitorProps) {
   const gpuLabel = formatGpuLabel(telemetry.gpuName, localPcOnline);
   const hasRealGpuName =
@@ -42,7 +44,7 @@ export function SystemMonitor({
 
   return (
     <section className="miki-panel rounded-2xl p-4 flex flex-col shrink-0">
-      {/* Clean unboxed header — zero Auto/Home/Office switcher or .py/.bat warnings */}
+
       <div className="mb-3 flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.06]">
         <div className="flex items-center gap-2 min-w-0">
           <h2 className="text-[13px] font-semibold tracking-wide text-slate-100 whitespace-nowrap">
@@ -86,6 +88,37 @@ export function SystemMonitor({
         </div>
       </div>
 
+      {onSelectPcMode && (
+        <label className="flex items-center justify-between mb-2 text-xs text-slate-400">
+          {window.mikiDesktop ? 'This PC' : 'Target PC'}
+          <select className="rounded-md bg-slate-900 px-2 py-1 text-sky-200" value={pcMode ?? 'auto'}
+            onChange={e => onSelectPcMode(e.target.value as PcSelectionMode)}>
+            <option value="auto">Auto ({activePc === 'home' ? 'Home' : 'Office'})</option>
+            <option value="home">Home PC</option>
+            <option value="office">Office PC</option>
+          </select>
+        </label>
+      )}
+      {!window.mikiDesktop && activePc && bridgeUrls?.[activePc] && !localPcOnline && (
+        <form className="mb-2 space-y-1" onSubmit={event => {
+          event.preventDefault();
+          const input = event.currentTarget.elements.namedItem('deviceToken') as HTMLInputElement;
+          if (setBridgeAuthToken(bridgeUrls[activePc], input.value)) {
+            input.value = '';
+            onToggleLocalPc?.();
+          } else {
+            input.setCustomValidity('Use WSS or localhost and a valid device token.');
+            input.reportValidity();
+          }
+        }}>
+          <label className="block break-all text-xs text-slate-400">Verify this PC URL before pairing: {bridgeUrls[activePc]}
+            <input name="deviceToken" required minLength={24} maxLength={256} type="password" autoComplete="off"
+              onInput={event => event.currentTarget.setCustomValidity('')} placeholder="Device token"
+              className="mt-1 block w-full rounded bg-slate-900 p-2 text-slate-200" />
+          </label>
+          <button type="submit" className="text-xs text-sky-300">Pair for this session</button>
+        </form>
+      )}
       {/* Hardware Radial Gauges */}
       <div
         className={`grid grid-cols-3 gap-2 items-center justify-items-center py-1 transition-opacity duration-300 ${

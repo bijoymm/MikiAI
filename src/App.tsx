@@ -1,3 +1,5 @@
+import { readVideoBrief, produceVideo, type VideoBrief } from './services/videoProduction';
+import { CLOUD_FALLBACK_ENDPOINT as operatorWorker } from './services/workerClient';
 import type { Session } from '@supabase/supabase-js';
 import { Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -60,6 +62,7 @@ import {
   updateReleaseFlags,
 } from './services/updateStore';
 import {
+  enqueueRemoteDeviceCommand, pendingCommands, isRemoteWindowOrMediaAction,
   fetchDeviceHeartbeats,
   isDeviceHeartbeatFresh,
   publishDeviceHeartbeat,
@@ -229,6 +232,7 @@ import {
 import {
   type BridgeAgentHandle,
   DEFAULT_BRIDGE_URLS,
+  clearBridgeAuthTokens,
   loadActivePcDevice,
   loadBridgeUrlOverrides,
   PC_DEVICE_LABELS,
@@ -281,6 +285,8 @@ import {
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
+  const [operatorError, setOperatorError] = useState('');
+  const [showLogin, setShowLogin] = useState(false);
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured);
 
   const [activeSection, setActiveSection] = useState<NavSection>('command-center');
@@ -356,7 +362,7 @@ export default function App() {
     loadLocalGeneratedFiles()
   );
   const [operatorProfile, setOperatorProfile] = useState<OperatorProfile>(() =>
-    loadLocalOperatorProfile('/src/assets/images/operator_avatar_1797756335976.jpg')
+    loadLocalOperatorProfile('./src/assets/images/operator_avatar_1797756335976.jpg')
   );
   const [syncState, setSyncState] = useState<SyncState>('local-only');
   const [downloadsModalOpen, setDownloadsModalOpen] = useState(false);
@@ -385,7 +391,7 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => loadLocalAuditLogs());
   const [autoApproveSafe, setAutoApproveSafe] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
-  const approvalResolverRef = useRef<((approved: boolean) => void) | null>(null);
+  const approvalResolverRef = useRef<{ request: ApprovalRequest; resolve: (approved: boolean) => void } | null>(null);
   const runtimePlatform = useMemo(() => detectMikiPlatform(), []);
   const autoApproveSafeRef = useRef(autoApproveSafe);
   useEffect(() => {
@@ -434,12 +440,24 @@ export default function App() {
   const voiceLockRef = useRef(voiceLock);
   const neuralVoiceStatusRef = useRef<VoiceBridgeResult | null>(null);
   const voiceVerifiedHoldUntilRef = useRef(0);
+  const neuralVerifiedUntilRef = useRef(0);
+  const canActOnVoice = () => {
+    if (pinLockEnabledRef.current && !commandPinUnlockedRef.current) return false;
+    const lock = voiceLockRef.current;
+    if (lock.guestMode) return false;
+    if (!lock.enabled) return true;
+    const now = Date.now();
+    if (!lock.profile || now > voiceVerifiedHoldUntilRef.current) return false;
+    return !neuralVoiceStatusRef.current?.hasProfile ||
+      (!neuralVerifyInFlightRef.current && now <= neuralVerifiedUntilRef.current);
+  };
   const neuralVerifyBufferRef = useRef<Float32Array[]>([]);
   const lastVerifyChunksRef = useRef<Float32Array[]>([]);
   const neuralVerifyInFlightRef = useRef(false);
   const lastVoiceBlockLogMsRef = useRef(0);
   const prevPcOnlineRef = useRef<boolean | null>(null);
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
+  const heartbeatRef = useRef<Partial<Record<PcDeviceId, string>>>({});
   const localPcOnlineRef = useRef(localPcOnline);
   const activePcRef = useRef(activePc);
   const telemetryRef = useRef(telemetry);
@@ -457,6 +475,9 @@ export default function App() {
 
   // Video Studio & Proactive Progress Narrator state
   const [videoSpec, setVideoSpec] = useState<VideoProjectSpec>(DEFAULT_VIDEO_SPEC);
+  const videoBriefRef = useRef<VideoBrief | null>(null);
+  const [videoQuestion, setVideoQuestion] = useState('');
+  const productionRef = useRef<AbortController | null>(null);
   const videoSpecRef = useRef<VideoProjectSpec>(videoSpec);
   useEffect(() => {
     videoSpecRef.current = videoSpec;
@@ -483,7 +504,7 @@ export default function App() {
   const browserExportAbortRef = useRef<AbortController | null>(null);
   const [activeTaskLabels, setActiveTaskLabels] = useState<string[]>([]);
   const narratorRef = useRef<ProgressNarrator | null>(null);
-  const applyVideoCommandRef = useRef<((commandText: string) => { ok: boolean; summary: string }) | null>(null);
+  const applyVideoCommandRef = useRef<((commandText: string, create?: boolean) => { ok: boolean; summary: string }) | null>(null);
   const executeUiCommandRef = useRef<((rawText: string) => { handled: boolean; ok: boolean; summary: string }) | null>(null);
   const [videoActivityLog, setVideoActivityLog] = useState<VideoStudioActivityItem[]>([]);
   const [lastVideoCodeUpdatedAt, setLastVideoCodeUpdatedAt] = useState<number>(0);
@@ -512,6 +533,10 @@ export default function App() {
   >([]);
 
   useEffect(() => {
+    voiceVerifiedHoldUntilRef.current = 0;
+    neuralVerifiedUntilRef.current = 0;
+    lastVerifyChunksRef.current = [];
+    neuralVerifyBufferRef.current = [];
     voiceLockRef.current = voiceLock;
     saveVoiceLockState(voiceLock);
   }, [voiceLock]);
@@ -582,23 +607,32 @@ export default function App() {
     }
 
     let active = true;
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => {
-        if (!active) return;
-        setSession(data.session ?? null);
-        setAuthLoading(false);
-      })
-      .catch(() => {
-        if (!active) return;
-        setSession(null);
-        setAuthLoading(false);
-      });
-
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!active) return;
-      setSession(nextSession ?? null);
+    let check = 0;
+    const verify = async (candidate: Session | null) => {
+      const seq = ++check;
+      let allowed = false;
+      if (candidate) {
+        try {
+          const res = await fetch(operatorWorker + '/operator', {
+            headers: { Authorization: 'Bearer ' + candidate.access_token },
+            redirect: 'error', signal: AbortSignal.timeout(12000),
+          });
+          allowed = res.ok && (await res.json()).id === candidate.user.id;
+        } catch { /* Keep local mode available when offline. */ }
+      }
+      if (!active || seq !== check) return;
+      setSession(allowed ? candidate : null);
       setAuthLoading(false);
+      setOperatorError(!allowed && candidate ? "Operator verification failed. Check the account and connection." : "");
+      if (allowed) setShowLogin(false);
+      else {
+        clearBridgeAuthTokens();
+        setCommandPinUnlocked(false);
+        if (candidate) setLastTranscript('Operator verification failed. Check your account and connection.');
+      }
+    };
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, candidate) => {
+      void verify(candidate);
     });
 
     return () => {
@@ -701,14 +735,11 @@ export default function App() {
   );
 
   const requestOperatorApproval = useCallback(
-    (input: { actor: string; actionType: string; target: string; summary: string }) =>
+    (input: { actor: string; actionType: string; target: string; summary: string; riskLevel?: ApprovalRequest['riskLevel'] }) =>
       new Promise<boolean>((resolve) => {
-        if (approvalResolverRef.current) {
-          approvalResolverRef.current(false);
-          approvalResolverRef.current = null;
-        }
+        if (approvalResolverRef.current) return resolve(false);
         const req = createApprovalRequest(input);
-        approvalResolverRef.current = resolve;
+        approvalResolverRef.current = { request: req, resolve };
         setPendingApproval(req);
       }),
     []
@@ -716,28 +747,57 @@ export default function App() {
 
   const finalizeApprovalDecision = useCallback(
     (id: string, decision: 'approved' | 'denied' | 'expired') => {
-      setPendingApproval((current) => {
-        if (!current || current.id !== id) return current;
-        const resolved =
-          decision === 'expired' ? 'expired' : resolveApprovalStatus(current, decision);
-        appendAuditLog(
-          buildAuditLogEntry({
-            actor: current.actor,
-            actionType: current.actionType,
-            riskLevel: current.riskLevel,
-            approvalStatus: resolved,
-            target: current.target,
-            outcome: resolved === 'approved' ? 'ok' : 'warn',
-          })
-        );
-        const fn = approvalResolverRef.current;
-        approvalResolverRef.current = null;
-        fn?.(resolved === 'approved');
-        return null;
-      });
+      const pending = approvalResolverRef.current;
+      if (!pending || pending.request.id !== id) return;
+      approvalResolverRef.current = null;
+      setPendingApproval(null);
+      const current = pending.request;
+      const resolved = decision === 'expired' ? 'expired' : resolveApprovalStatus(current, decision);
+      pending.resolve(resolved === 'approved');
+      appendAuditLog(buildAuditLogEntry({
+        actor: current.actor, actionType: current.actionType, riskLevel: current.riskLevel,
+        approvalStatus: resolved, target: current.target, outcome: resolved === 'approved' ? 'ok' : 'warn',
+      }));
     },
     [appendAuditLog]
   );
+
+  const runPcCommand = useCallback<BridgeAgentHandle['sendAgentCommand']>(async (args, timeout) => {
+    const failed = (output: string) => ({ ok: false, id: 'pc-' + Date.now(), output, modelUsed: 'PC Control' });
+    const locked = () => pinLockEnabledRef.current && !commandPinUnlockedRef.current;
+    if (locked()) return failed('Command PIN locked.');
+    try {
+      if (window.mikiDesktop) return await executeDesktopPcCommand(window.mikiDesktop, args);
+      const bridge = bridgeHandleRef.current;
+      if (bridge) {
+        const approved = await requestOperatorApproval({
+          actor: 'pc-bridge', actionType: args.action, target: args.url || args.prompt,
+          summary: 'Send this command to ' + PC_DEVICE_LABELS[activePcRef.current] + '?',
+        });
+        if (!approved || locked() || bridgeHandleRef.current !== bridge) return failed('PC command cancelled.');
+        return await bridge.sendAgentCommand(args, timeout);
+      }
+      const userId = userIdRef.current;
+      const targetDevice = activePcRef.current;
+      if (!userId || !isDeviceHeartbeatFresh(heartbeatRef.current[targetDevice])) {
+        return failed('No connected PC. Open the Windows app or connect your PC bridge.');
+      }
+      // Only expose the subset already implemented by the desktop Realtime listener.
+      const app = args.action === 'open_app' || isRemoteWindowOrMediaAction(args.action, args.prompt);
+      const list = args.action === 'list_files' || args.action === 'find_duplicates';
+      if (args.agent !== 'system' || (!app && !list)) return failed('This action requires the Windows desktop app.');
+      const queued = await enqueueRemoteDeviceCommand({
+        userId, targetDevice, sourcePlatform: runtimePlatform,
+        toolName: app ? 'control_pc_app_and_terminal' : 'manage_local_files_and_docs',
+        payload: app ? { action: args.action, target: args.prompt }
+          : { action: args.action === 'list_files' ? 'list' : 'duplicates', folder: args.prompt },
+      });
+      if (!queued.ok) return failed(queued.error);
+      return { id: queued.command.id, ok: true, output: 'Queued for ' + PC_DEVICE_LABELS[targetDevice] + '. Check desktop approval and the activity feed for the result.', modelUsed: 'Realtime Bridge' };
+    } catch (error) {
+      return failed(error instanceof Error ? error.message : 'PC command failed.');
+    }
+  }, [requestOperatorApproval, runtimePlatform]);
 
   const saveCustomArtifact = useCallback(
     (input: {
@@ -841,9 +901,12 @@ export default function App() {
         if (disposed) return;
         electronDesktopOnlineRef.current = true;
         setLocalPcOnline(true);
-        setProviders((list) =>
-          list.map((p) => (p.id === 'ollama-14b' ? { ...p, status: 'connected' } : p))
-        );
+        if (window.mikiDesktop?.engines) {
+          void window.mikiDesktop.engines.getStatus().then((status) => {
+            if (!disposed) setProviders((list) => list.map((p) => p.id === 'ollama-14b'
+              ? { ...p, status: status?.ollama.hasQwen14b ? 'connected' : 'offline' } : p));
+          }).catch(() => {});
+        }
         setTelemetry((prev) => ({
           ...prev,
           cpuPercent: snap.cpuPercent,
@@ -874,7 +937,7 @@ export default function App() {
           });
         }
       } catch {
-        // Ignore transient Electron IPC read error
+        if (!disposed) { electronDesktopOnlineRef.current = false; setLocalPcOnline(false); }
       }
     };
 
@@ -892,36 +955,36 @@ export default function App() {
     const uid = session?.user?.id;
     if (!uid || !isSupabaseConfigured) return;
 
-    void fetchDeviceHeartbeats(uid).then((res) => {
-      if (!res.ok) return;
-      const fresh = res.heartbeats.find(
-        (hb) => (hb.deviceId === 'office' || hb.deviceId === 'home') && isDeviceHeartbeatFresh(hb.lastSeenAt)
-      );
-      if (fresh && runtimePlatform !== 'desktop-electron') {
-        setLocalPcOnline(true);
-        if (fresh.deviceId === 'office' || fresh.deviceId === 'home') {
-          setActivePc(fresh.deviceId);
-        }
-        pushLog('OK', 'Realtime Bridge', `${PC_DEVICE_LABELS[fresh.deviceId as PcDeviceId]} Online (Live via Supabase).`);
+    let disposed = false;
+    const heartbeat = (hb: import('./services/deviceBridge').DeviceHeartbeatRow) => {
+      if (disposed || runtimePlatform === 'desktop-electron' || bridgeHandleRef.current) return;
+      if (hb.deviceId !== 'home' && hb.deviceId !== 'office') return;
+      if (!isDeviceHeartbeatFresh(hb.lastSeenAt)) return;
+      heartbeatRef.current[hb.deviceId] = hb.lastSeenAt;
+      if (hb.deviceId !== activePcRef.current) {
+        if (pcMode !== 'auto' || isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current])) return;
+        activePcRef.current = hb.deviceId;
+        setActivePc(hb.deviceId);
       }
-    });
-
-    const unsubscribe = subscribeDeviceRealtime(uid, {
-      onHeartbeat: (hb) => {
-        if (runtimePlatform === 'desktop-electron') return;
-        if ((hb.deviceId === 'office' || hb.deviceId === 'home') && isDeviceHeartbeatFresh(hb.lastSeenAt)) {
-          setLocalPcOnline(true);
-          if (hb.telemetry && typeof hb.telemetry.cpuPercent === 'number') {
-            setTelemetry((prev) => ({
-              ...prev,
-              cpuPercent: Number(hb.telemetry?.cpuPercent ?? prev.cpuPercent),
-              ramPercent: Number(hb.telemetry?.ramPercent ?? prev.ramPercent),
-              diskPercent: Number(hb.telemetry?.diskPercent ?? prev.diskPercent),
-            }));
-          }
-        }
-      },
-      onCommand: (cmd, eventType) => {
+      setLocalPcOnline(true);
+      const data = hb.telemetry;
+      if (data && typeof data.cpuPercent === 'number') {
+        setTelemetry(prev => ({
+          ...prev, cpuPercent: Number(data.cpuPercent), ramPercent: Number(data.ramPercent ?? prev.ramPercent),
+          diskPercent: Number(data.diskPercent ?? prev.diskPercent),
+        }));
+      }
+    };
+    const poll = async () => {
+      if (runtimePlatform === 'desktop-electron') return;
+      const res = await fetchDeviceHeartbeats(uid);
+      if (disposed || bridgeHandleRef.current) return;
+      if (res.ok) res.heartbeats.forEach(heartbeat);
+      setLocalPcOnline(isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current]));
+    };
+    const inFlight = new Set<string>();
+    const onCommand = (cmd: import('./services/deviceBridge').DeviceCommandRow, eventType: 'INSERT' | 'UPDATE') => {
+        if (disposed) return;
         if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) {
           if (eventType === 'UPDATE' && cmd.resultOutput) {
             pushLog(
@@ -932,14 +995,24 @@ export default function App() {
           }
           return;
         }
-        if (eventType !== 'INSERT' || cmd.status !== 'queued' || cmd.targetDevice !== activePc) return;
+        if (eventType !== 'INSERT' || cmd.userId !== uid || cmd.status !== 'queued' || cmd.targetDevice !== activePc) return;
 
+        if (inFlight.has(cmd.id)) return;
+        inFlight.add(cmd.id);
         void (async () => {
+          const canRun = () => !disposed && userIdRef.current === uid && activePcRef.current === cmd.targetDevice &&
+            (!pinLockEnabledRef.current || commandPinUnlockedRef.current) && isDeviceHeartbeatFresh(cmd.createdAt, Date.now(), 90_000);
+          if (!canRun()) {
+            await updateDeviceCommandStatus(uid, cmd.id, 'denied', 'PC locked or command expired.');
+            return;
+          }
           const effectiveRisk = classifyDeviceCommandRisk(cmd.toolName, cmd.payload);
-          const isLowRiskAuto = effectiveRisk === 'low' && autoApproveSafeRef.current;
-          if (!isLowRiskAuto && effectiveRisk !== 'low') {
+          const isLowRiskAuto = effectiveRisk === 'low' && autoApproveSafeRef.current &&
+            cmd.toolName === 'control_pc_app_and_terminal' && cmd.payload.action === 'open_app';
+          if (!isLowRiskAuto) {
             const approved = await requestOperatorApproval({
               actor: `remote:${cmd.sourcePlatform}`,
+              riskLevel: effectiveRisk,
               actionType: cmd.toolName,
               target: JSON.stringify(cmd.payload).slice(0, 180),
               summary: `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName} (${effectiveRisk} risk).`,
@@ -950,16 +1023,25 @@ export default function App() {
             }
           }
 
-          await updateDeviceCommandStatus(uid, cmd.id, 'running');
+          if (!canRun()) {
+            await updateDeviceCommandStatus(uid, cmd.id, 'denied', 'Session changed or command expired.');
+            return;
+          }
+          if (!await updateDeviceCommandStatus(uid, cmd.id, 'running')) return;
+          if (!canRun()) {
+            await updateDeviceCommandStatus(uid, cmd.id, 'failed', 'Session changed or command expired.');
+            return;
+          }
           try {
             let res: { ok: boolean; output: string } = { ok: false, output: 'Unsupported desktop tool.' };
             if (cmd.toolName === 'control_pc_app_and_terminal') {
               const action = String(cmd.payload.action || '');
               const target = String(cmd.payload.target || '');
-              res =
-                action === 'run_command'
-                  ? await window.mikiDesktop!.runAllowedCommand(target)
-                  : await window.mikiDesktop!.openAllowedApp(target);
+              if (action === 'run_command') res = await window.mikiDesktop!.runAllowedCommand(target);
+              if (action === 'open_app') res = await window.mikiDesktop!.openAllowedApp(target);
+              if (isRemoteWindowOrMediaAction(action, target)) {
+                res = await executeDesktopPcCommand(window.mikiDesktop!, { agent: 'system', action, prompt: target });
+              }
             } else if (cmd.toolName === 'control_mouse_keyboard_screen') {
               const action = String(cmd.payload.action || '');
               if (action === 'screenshot') {
@@ -986,8 +1068,11 @@ export default function App() {
                 res = await window.mikiDesktop!.readUserTextFile(folder, filename);
               } else if (action === 'write') {
                 res = await window.mikiDesktop!.writeUserTextFile(folder, filename, String(cmd.payload.content || ''));
-              } else {
-                res = await window.mikiDesktop!.listUserFiles(folder, filename);
+              } else if (action === 'list') {
+                const result = await window.mikiDesktop!.listUserFiles(folder, filename);
+                const names = Array.isArray(result.data?.entries)
+                  ? result.data.entries.slice(0, 12).map(entry => String(entry.name)).join(', ') : '';
+                res = { ok: result.ok, output: [result.output, names].filter(Boolean).join(' ') };
               }
             }
             await updateDeviceCommandStatus(uid, cmd.id, res.ok ? 'completed' : 'failed', res.output);
@@ -996,7 +1081,7 @@ export default function App() {
                 actor: `remote:${cmd.sourcePlatform}`,
                 actionType: cmd.toolName,
                 riskLevel: effectiveRisk,
-                approvalStatus: isLowRiskAuto ? 'auto' : effectiveRisk === 'low' ? 'auto' : 'approved',
+                approvalStatus: isLowRiskAuto ? 'auto' : 'approved',
                 target: JSON.stringify(cmd.payload).slice(0, 140),
                 outcome: res.ok ? 'ok' : 'error',
               })
@@ -1009,14 +1094,27 @@ export default function App() {
               err instanceof Error ? err.message : 'Desktop execution error.'
             );
           }
-        })();
-      },
-    });
+        })().catch(() => pushLog('WARN', 'Remote PC', 'Remote request failed.'))
+          .finally(() => inFlight.delete(cmd.id));
+    };
+    const unsubscribe = subscribeDeviceRealtime(uid, {onHeartbeat: heartbeat, onCommand});
+    const refresh = async () => {
+      if (runtimePlatform !== 'desktop-electron') return poll();
+      if (inFlight.size || disposed || approvalResolverRef.current) return;
+      const queued = await pendingCommands(uid, activePc);
+      if (!disposed && queued.length) onCommand(queued[0], 'INSERT');
+    };
+    const tick = () => void refresh().catch(() => pushLog('WARN','Remote PC','Status refresh failed.'));
+    tick();
+    const timer = window.setInterval(tick, 12000);
 
     return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      heartbeatRef.current = {};
       unsubscribe();
     };
-  }, [session?.user?.id, runtimePlatform, activePc, pushLog, requestOperatorApproval, appendAuditLog]);
+  }, [session?.user?.id, runtimePlatform, activePc, pcMode, pushLog, requestOperatorApproval, appendAuditLog]);
 
   const handleSaveOperatorProfile = useCallback(
     (next: OperatorProfile) => {
@@ -1126,7 +1224,9 @@ export default function App() {
 
   // Periodically sync auto-registered Home & Office PC URLs from the Cloudflare Worker
   const refreshRemotePcUrls = useCallback(async (manual = false) => {
+    if (!session || window.mikiDesktop) return;
     const fetched = await fetchRemotePcUrls();
+    if (session.user.id !== userIdRef.current) return;
     if (fetched.home || fetched.office) {
       setRemotePcUrls((prev) => {
         if (prev.home === fetched.home && prev.office === fetched.office) {
@@ -1137,12 +1237,14 @@ export default function App() {
       if (manual) {
         pushLog('OK', 'MIKI', 'Synced latest Home & Office PC URLs.');
       }
-    } else if (manual) {
-      pushLog('INFO', 'MIKI', 'No auto-registered PC URLs found yet.');
+    } else {
+      setRemotePcUrls({});
+      if (manual) pushLog('INFO', 'MIKI', 'No auto-registered PC URLs found yet.');
     }
-  }, [pushLog]);
+  }, [pushLog, session]);
 
   useEffect(() => {
+    if (!session || window.mikiDesktop) { setRemotePcUrls({}); return; }
     void refreshRemotePcUrls(false);
     const intervalMs = localPcOnline ? 60000 : 10000;
     const id = window.setInterval(() => {
@@ -1171,6 +1273,7 @@ export default function App() {
   // Subscribe to Home & Office PC bridges (runs in both signed-in and Local Mode; auto-connects whichever PC is live!)
   useEffect(() => {
 
+    if (window.mikiDesktop) { setLocalPcOnline(electronDesktopOnlineRef.current); return; }
     const urlByDevice: Record<PcDeviceId, string> = {
       home: homeBridgeUrl,
       office: officeBridgeUrl,
@@ -1194,24 +1297,15 @@ export default function App() {
               : null;
 
       const desktopNativeOnline = electronDesktopOnlineRef.current;
-      const isAnyOnline = nextOnlineDevice !== null || desktopNativeOnline;
+      const isAnyOnline = nextOnlineDevice !== null || desktopNativeOnline || isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current]);
       setLocalPcOnline(isAnyOnline);
-      if (nextOnlineDevice) {
+      if (nextOnlineDevice && !desktopNativeOnline) {
         setActivePc(nextOnlineDevice);
         activePcRef.current = nextOnlineDevice;
         bridgeHandleRef.current = deviceHandles[nextOnlineDevice] ?? null;
       } else {
         bridgeHandleRef.current = null;
       }
-
-      setProviders((list) =>
-        list.map((p) => {
-          if (p.id === 'ollama-14b') {
-            return { ...p, status: isAnyOnline ? 'connected' : 'offline' };
-          }
-          return p;
-        })
-      );
 
       if (prevPcOnlineRef.current !== isAnyOnline || currentConnectedDevice !== nextOnlineDevice) {
         prevPcOnlineRef.current = isAnyOnline;
@@ -1277,7 +1371,7 @@ export default function App() {
             },
             onBridgeReady: (handle) => {
               deviceHandles[dev] = handle;
-              if (currentConnectedDevice === dev || deviceOnline[dev]) {
+              if (!electronDesktopOnlineRef.current && currentConnectedDevice === dev) {
                 bridgeHandleRef.current = handle;
               }
             },
@@ -1315,6 +1409,8 @@ export default function App() {
 
   const stopVoiceSession = useCallback(() => {
     voiceSessionIdRef.current += 1;
+    voiceVerifiedHoldUntilRef.current = 0;
+    neuralVerifiedUntilRef.current = 0;
     if (voiceSwitchTimerRef.current !== null) {
       window.clearTimeout(voiceSwitchTimerRef.current);
       voiceSwitchTimerRef.current = null;
@@ -1423,11 +1519,11 @@ export default function App() {
         if (job.status === 'completed') {
           narratorRef.current?.finish('video-render');
           pushLog('OK', 'Video Studio', job.stage);
-          pushVideoActivity('done', `সেভ হয়েছে: ${job.filename || 'MP4'} (Downloads ফোল্ডার)`);
+          pushVideoActivity('done', `সেভ হয়েছে: ${job.filename || 'MP4'}`);
           announceCompletion(
             'ভিডিও রেন্ডার সম্পন্ন',
-            `${job.filename || 'Video'} আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
-            `বস, ভিডিও রেন্ডার শেষ! ${job.filename || 'ভিডিও'} ডাউনলোড ফোল্ডারে সেভ হয়েছে।`
+            `${job.filename || 'Video'} সেভ হয়েছে।`,
+            `বস, ভিডিও রেন্ডার শেষ! ${job.filename || 'ভিডিও'} সেভ হয়েছে।`
           );
         } else if (job.status === 'error' || job.status === 'cancelled') {
           narratorRef.current?.finish('video-render');
@@ -1513,6 +1609,7 @@ export default function App() {
   }, [runtimePlatform, pushLog]);
 
   const handleCancelVideoRender = useCallback(async () => {
+    productionRef.current?.abort();
     browserExportAbortRef.current?.abort();
     browserExportAbortRef.current = null;
     narratorRef.current?.finish('video-render');
@@ -1537,13 +1634,15 @@ export default function App() {
     ) => {
       const spec = overrideSpec ?? videoSpecRef.current;
       const isElectron = runtimePlatform === 'desktop-electron' && Boolean(window.mikiDesktop?.video);
+      if (spec.sourcePath && mode === 'auto' && (!videoEngineStatus?.ffmpegAvailable || spec.outputFormat === 'webm')) {
+        pushVideoActivity('render', 'Source clip editing requires FFmpeg and MP4. Choose MP4 first.');
+        return;
+      }
       const chosenEngine: VideoRenderJob['engine'] =
         mode === 'auto'
           ? isElectron && spec.sourcePath && videoEngineStatus?.ffmpegAvailable
             ? 'ffmpeg'
-            : isElectron && videoEngineStatus?.remotionAvailable
-              ? 'remotion'
-              : 'browser-webm'
+            : 'browser-webm'
           : mode;
 
       narratorRef.current?.start(
@@ -1557,8 +1656,8 @@ export default function App() {
         const res = await window.mikiDesktop.video.renderFfmpeg({ ...spec });
         if (!res.ok) {
           pushLog('WARN', 'Video Studio', `FFmpeg fallback: ${res.output}`);
-          pushVideoActivity('render', `FFmpeg চালু হয়নি (${res.output}) — সরাসরি WebM এক্সপোর্টে যাচ্ছি...`);
-          if (mode !== 'auto') {
+          pushVideoActivity('render', res.output);
+          if (spec.sourcePath || mode !== 'auto') {
             narratorRef.current?.finish('video-render');
             setActiveVideoJob({
               id: `ff-err-${Date.now()}`,
@@ -1650,6 +1749,7 @@ export default function App() {
           abortCtrl.signal
         );
 
+        abortCtrl.signal.throwIfAborted();
         if (wantsMp4ViaFfmpeg && window.mikiDesktop?.video?.convertToMp4) {
           setActiveVideoJob((prev) =>
             prev && prev.id === jobId
@@ -1662,58 +1762,40 @@ export default function App() {
                 }
               : prev
           );
-          const arrayBuf = await blob.arrayBuffer();
-          const bytes = new Uint8Array(arrayBuf);
-          let binary = '';
-          const chunkSize = 0x8000;
-          for (let i = 0; i < bytes.length; i += chunkSize) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-          }
-          const webmBase64 = btoa(binary);
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          abortCtrl.signal.throwIfAborted();
           const mp4Res = await window.mikiDesktop.video.convertToMp4({
-            webmBase64,
+            bytes,
             title: spec.title,
             outputFilename: spec.outputFilename || spec.title,
             resolution: spec.resolution,
             aspect: spec.aspect,
             fps: spec.fps,
             durationSec: spec.durationSec,
-            voiceBase64: spec.voiceoverBase64 ?? undefined,
-            voiceMimeType: spec.voiceoverMimeType ?? 'audio/wav',
-            musicBase64: spec.musicBase64 ?? undefined,
-            musicMimeType: spec.musicMimeType ?? 'audio/wav',
-            musicVolume: spec.musicVolume ?? 0.15,
             muteAudio: spec.muteAudio,
           });
-          if (mp4Res.ok) {
-            const savedName = String(mp4Res.data?.filename || `${spec.title}.mp4`);
-            const outputPath = typeof mp4Res.data?.outputPath === 'string' ? mp4Res.data.outputPath : null;
-            setActiveVideoJob({
-              id: jobId,
-              engine: 'ffmpeg',
-              status: 'completed',
-              progress: 100,
-              stage: `Saved ${savedName} to Downloads`,
-              resolution: spec.resolution,
-              aspect: spec.aspect,
-              filename: savedName,
-              outputPath,
-              startedAt: Date.now(),
-              finishedAt: Date.now(),
-            });
-            pushLog('OK', 'Video Studio', `Saved MP4: ${savedName}`);
-            pushVideoActivity('done', `MP4 সম্পন্ন: ${savedName} (Downloads ফোল্ডারে সেভ হয়েছে)`);
-            announceCompletion(
-              'ভিডিও MP4 সম্পন্ন',
-              `${savedName} আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
-              `বস, "${savedName}" MP4 ভিডিওটি Downloads ফোল্ডারে সেভ হয়ে গেছে!`
-            );
-            return;
-          }
-          pushLog('WARN', 'Video Studio', `MP4 conversion failed, saving WebM fallback: ${mp4Res.output}`);
-          pushVideoActivity('render', `MP4 কনভার্ট হয়নি (${mp4Res.output}) — WebM ফাইল সেভ করছি।`);
+          abortCtrl.signal.throwIfAborted();
+          if (mp4Res.ok) return; // the native job emits its own completion event
+          throw Error(mp4Res.output || 'MP4 conversion failed.');
         }
 
+        if (isElectron && window.mikiDesktop?.video) {
+          if (mode !== 'browser-webm' && spec.outputFormat === 'mp4') throw Error('MP4 encoder unavailable. Choose WebM.');
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          abortCtrl.signal.throwIfAborted();
+          const result = await window.mikiDesktop.video.saveWebm({
+            bytes, title: spec.outputFilename || spec.title, resolution: spec.resolution, aspect: spec.aspect,
+          });
+          if (!result.ok) throw Error(result.output);
+          const outputPath = String(result.data?.outputPath);
+          const saved = String(result.data?.filename);
+          setActiveVideoJob({ id: jobId, engine: 'browser-webm', status: 'completed',
+            stage: outputPath, outputPath, filename: saved, resolution: spec.resolution, aspect: spec.aspect,
+            progress: 100, startedAt: Date.now(), finishedAt: Date.now() });
+          pushVideoActivity('done', outputPath);
+          announceCompletion('ভিডিও সেভ হয়েছে', outputPath, 'ভিডিও সেভ হয়েছে।');
+          return;
+        }
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -1739,8 +1821,8 @@ export default function App() {
         pushVideoActivity('done', `ডাউনলোড সম্পন্ন: ${filename} (${Math.round(blob.size / 1024)} KB)`);
         announceCompletion(
           'ভিডিও ডাউনলোড সম্পন্ন',
-          `${filename} (${Math.round(blob.size / 1024)} KB) আপনার Downloads ফোল্ডারে সেভ হয়েছে।`,
-          `বস, "${filename}" ভিডিওটি ডাউনলোড ফোল্ডারে সেভ হয়ে গেছে!`
+          `${filename} (${Math.round(blob.size / 1024)} KB) ব্রাউজারে ডাউনলোড শুরু হয়েছে।`,
+          `বস, "${filename}" ভিডিওর ডাউনলোড শুরু হয়েছে।`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Video export failed.';
@@ -1765,9 +1847,62 @@ export default function App() {
     [runtimePlatform, videoEngineStatus, pushLog, pushVideoActivity, announceCompletion]
   );
 
+  const generateAndSave = useCallback(async (spec: VideoProjectSpec) => {
+    if (productionRef.current || browserExportAbortRef.current) return;
+    const ctrl = new AbortController();
+    productionRef.current = ctrl;
+    const base = { id: 'ai-' + Date.now(), engine: 'browser-webm' as const, resolution: spec.resolution,
+      aspect: spec.aspect, startedAt: Date.now() };
+    setDismissedGlobalJobId(null);
+    setActiveSection('video-studio');
+    try {
+      const ready = await produceVideo(spec, ctrl.signal, (stage, progress) => {
+        setActiveVideoJob({ ...base, status: 'preparing', stage, progress });
+        pushVideoActivity('code', stage);
+      });
+      ctrl.signal.throwIfAborted();
+      setVideoSpec(ready);
+      setLastVideoCodeUpdatedAt(Date.now());
+      await handleStartVideoRender('auto', ready);
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      const stage = err instanceof Error ? err.message : 'Video generation failed.';
+      setActiveVideoJob({ ...base, status: 'error', stage, error: stage, progress: 0 });
+      pushVideoActivity('render', stage);
+      pushLog('WARN', 'Video Studio', stage);
+      setLastTranscript(stage);
+    } finally {
+      productionRef.current = null;
+    }
+  }, [handleStartVideoRender, pushLog, pushVideoActivity]);
+
   const handleApplyVideoCommand = useCallback(
-    (commandText: string): { ok: boolean; summary: string } => {
+    (commandText: string, create = false): { ok: boolean; summary: string } => {
       const intent = parseVideoCommandIntent(commandText);
+      const pending = videoBriefRef.current;
+      if (/^(?:cancel|stop|বাদ|বাতিল|বন্ধ)(?: video| করো| করুন| কর)?[.!।]?$/i.test(commandText.trim())) {
+        videoBriefRef.current = null;
+        setVideoQuestion('');
+        if (productionRef.current || browserExportAbortRef.current) void handleCancelVideoRender();
+        return {ok: true, summary: 'ভিডিওর কাজ বাতিল হয়েছে।'};
+      }
+      const topicRequest = /(?:\b(?:make|create|generate|about|niye|banao|banaw|banate|banano|baniye)\b|নিয়ে|নিয়ে|বানাও|বানিয়ে|বানিয়ে|তৈরি)/i.test(commandText);
+      const preview = /preview|প্রিভিউ|video studio|ভিডিও স্টুডিও/i.test(commandText) && !intent.autoRender;
+      if (pending || create || (intent.matched && !preview && (topicRequest || (intent.autoRender && intent.topic && !videoSpecRef.current.sourcePath)))) {
+        if (productionRef.current || browserExportAbortRef.current) return {ok:false, summary: 'আগের ভিডিওর কাজ চলছে।'};
+        const {brief, question} = readVideoBrief(commandText, pending || {});
+        videoBriefRef.current = question ? brief : null;
+        setVideoQuestion(question);
+        setActiveSection('video-studio');
+        if (question) {
+          pushVideoActivity('preview', question);
+          return {ok: true, summary: question};
+        }
+        const spec = { ...videoSpecRef.current, ...brief, sourcePath: null, sourceName: null, outputFilename: undefined };
+        setVideoSpec(spec);
+        void generateAndSave(spec);
+        return {ok:true, summary: 'গল্প, ছবি ও ভিডিও তৈরি শুরু হয়েছে। সেভ হলে জানাব।'};
+      }
       if (!intent.matched) {
         setActiveSection('video-studio');
         pushVideoActivity('preview', `Video Studio খোলা হয়েছে`);
@@ -1841,7 +1976,7 @@ export default function App() {
 
       return { ok: true, summary: `Updated Video Studio storyboard (${intent.summary}).` };
     },
-    [handleStartVideoRender, pushLog, pushVideoActivity, runtimePlatform]
+    [generateAndSave, handleStartVideoRender, handleCancelVideoRender, pushLog, pushVideoActivity, runtimePlatform]
   );
 
   useEffect(() => {
@@ -1849,6 +1984,9 @@ export default function App() {
   }, [handleApplyVideoCommand]);
 
   const handleLogout = useCallback(async () => {
+    clearBridgeAuthTokens();
+    setBridgeReconnectNonce(n => n + 1);
+    setCommandPinUnlocked(false);
     stopVoiceSession();
     if (supabase) {
       try {
@@ -1904,6 +2042,8 @@ export default function App() {
     (gender: MikiVoiceGender) => {
       stopVoiceSession();
       const sessionId = voiceSessionIdRef.current;
+      voiceVerifiedHoldUntilRef.current = 0;
+      neuralVerifiedUntilRef.current = 0;
       const voiceName = VOICE_NAME_BY_GENDER[gender];
       setLastTranscript(`Connecting to Gemini 4 Live (${voiceName})...`);
       pushLog('INFO', 'MIKI', 'Opening live voice session.');
@@ -1923,7 +2063,7 @@ export default function App() {
             `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
-            `- Edit/create/render/download multi-scene topic videos as MP4 in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
+            `- Create topic videos and relay follow-up answers (agent="app", action="create_video", prompt="exact spoken words only"). Ask the returned questions without guessing. For existing video edits use video_edit.`,
             `- Control Windows PC directly inside .exe: open apps/websites, switch/list windows, read PDF files, create/delete/rename/move/copy folders and files, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock/sleep/shutdown/restart PC, screenshot, live web search, live webpage read, and organize folders (agent="system" or "browser" or "research").`,
             `- Check live video render progress %, update download progress %, or PC online status (agent="app", action="status", prompt="the user question"). Always call this whenever Boss asks "koto percent", "progress", "render status", "download status", or "PC online?".`,
             `- Navigate to ANY page or add/edit/delete items on the MIKI interface — Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio — AND switch agent AI models live (agent="app", action="navigate"|"agent_edit"|"agent_toggle"|"task_add"|"task_edit"|"task_toggle"|"task_delete"|"calendar_add"|"calendar_delete"|"memory_add"|"memory_delete"|"knowledge_add"|"knowledge_delete"|"tool_toggle"|"workflow_toggle"|"workflow_run"|"model_switch", prompt="exact request"). IMPORTANT: This works directly in the web/desktop UI even WITHOUT a PC connection! Never tell the user you cannot open pages or edit items in the MIKI interface.`,
@@ -2055,12 +2195,17 @@ export default function App() {
           pushLog(severity, 'MIKI', message);
         },
         onToolCall: async (call) => {
+          if (sessionId !== voiceSessionIdRef.current || !canActOnVoice()) return { ok: false, error: 'Session inactive or speaker unverified.' };
           if (call.name !== 'run_agent') {
             return { ok: false, error: `Unknown tool: ${call.name}` };
           }
           const parsedArgs = parseAgentToolCallArgs(call.args);
           if (!parsedArgs) {
             return { ok: false, error: 'Invalid run_agent arguments.' };
+          }
+          if (parsedArgs.agent === 'app' && ['create_video', 'video_edit', 'render_video', 'video'].includes(parsedArgs.action)) {
+            return applyVideoCommandRef.current?.(parsedArgs.prompt, parsedArgs.action === 'create_video') ||
+              {ok:false, summary:'Video Studio is initializing.'};
           }
           const agentLabel = AGENT_DISPLAY_NAMES[parsedArgs.agent];
           pushLog(
@@ -2384,12 +2529,7 @@ export default function App() {
                 summary: `Available sections: Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio. I can navigate, add/edit/delete items on every page, switch agent AI models live, report render/download progress %, toggle Focus Mode, or switch Male/Female voice.`,
               };
             },
-            sendPcCommand: bridgeHandleRef.current
-              ? (args, timeoutMs) =>
-                  bridgeHandleRef.current!.sendAgentCommand(args, timeoutMs)
-              : window.mikiDesktop
-                ? (args) => executeDesktopPcCommand(window.mikiDesktop!, args)
-                : undefined,
+            sendPcCommand: runPcCommand,
             onAgentActivity: (agentId, detail) => {
               finishAgentWorking(agentId, detail);
               pushLog('OK', AGENT_DISPLAY_NAMES[agentId], detail);
@@ -2449,6 +2589,7 @@ export default function App() {
         },
         shouldForwardMicFrame: (samples16k, rms, nowMs) => {
           const lock = voiceLockRef.current;
+          if (lock.enabled && !lock.profile) return false;
 
           // Immediate Room Noise Filter (blocks quiet distant chatter even before enrolling a voiceprint)
           if (lock.roomNoiseGate && !lock.guestMode) {
@@ -2488,10 +2629,7 @@ export default function App() {
               undefined,
               lock.threshold
             );
-            const nearMissOk =
-              nowMs <= voiceVerifiedHoldUntilRef.current &&
-              match.score >= Math.max(0.42, lock.threshold - 0.1);
-            if (match.active && (match.matched || nearMissOk)) {
+            if (match.active && match.matched) {
               voiceVerifiedHoldUntilRef.current = nowMs + VOICE_LOCK_HOLD_MS;
 
               // Layer 3: Async Resemblyzer 256-dim neural verification
@@ -2511,8 +2649,8 @@ export default function App() {
                   (acc, buf) => acc + buf.length,
                   0
                 );
-                if (totalSamples >= 24000) {
-                  // ~1.5s of 16kHz speech collected -> verify via Resemblyzer
+                if (totalSamples >= 12800) {
+                  // ~0.8s of 16kHz speech collected -> verify via Resemblyzer
                   const merged = new Float32Array(totalSamples);
                   let offset = 0;
                   for (const chunk of neuralVerifyBufferRef.current) {
@@ -2535,7 +2673,11 @@ export default function App() {
                     : bridge!.sendVoiceCommand('verify', b64, 5000);
                   void verifyPromise
                     .then((res) => {
-                      if (res.ok && res.matched === false) {
+                      if (voiceSessionIdRef.current !== sessionId || voiceLockRef.current !== lock) return;
+                      if (res.ok && res.matched === true) {
+                        neuralVerifiedUntilRef.current = Date.now() + 6000;
+                      } else {
+                        neuralVerifiedUntilRef.current = 0;
                         voiceVerifiedHoldUntilRef.current = 0;
                         pushLog(
                           'WARN',
@@ -2545,7 +2687,10 @@ export default function App() {
                       }
                     })
                     .catch(() => {
-                      // Keep browser lock active if neural check times out
+                      if (voiceSessionIdRef.current === sessionId) {
+                        neuralVerifiedUntilRef.current = 0;
+                        voiceVerifiedHoldUntilRef.current = 0;
+                      }
                     })
                     .finally(() => {
                       neuralVerifyInFlightRef.current = false;
@@ -2555,10 +2700,11 @@ export default function App() {
               return true;
             }
 
-            if (nowMs <= voiceVerifiedHoldUntilRef.current) {
-              return true;
+            // Allow silence between words but never extend a match on rejected speech.
+            if (match.active) {
+              voiceVerifiedHoldUntilRef.current = 0;
+              neuralVerifiedUntilRef.current = 0;
             }
-
             if (nowMs - lastVoiceBlockLogMsRef.current > 4000) {
               lastVoiceBlockLogMsRef.current = nowMs;
               pushLog(
@@ -2573,7 +2719,7 @@ export default function App() {
           return nowMs <= voiceVerifiedHoldUntilRef.current;
         },
         onDirectVoiceCommand: (intent) => {
-          if (sessionId !== voiceSessionIdRef.current) return;
+          if (sessionId !== voiceSessionIdRef.current || !canActOnVoice()) return;
           if (intent.type === 'clear_preview') {
             handleClearPreview();
             setLastTranscript('Agent Live Preview cleared.');
@@ -2584,10 +2730,13 @@ export default function App() {
         onVoiceLockCommand: (command) => {
           if (sessionId !== voiceSessionIdRef.current) return;
           if (command === 'guest_on') {
-            setVoiceLock((prev) => ({ ...prev, guestMode: true }));
-            pushLog('OK', 'MIKI', 'Guest Mode ON — accepting other voices until you lock back.');
-            setLastTranscript('Guest Mode ON (accepting all voices)');
+            setLastTranscript('Guest Mode requires owner approval in Voice Lock settings.');
+            pushLog('WARN', 'MIKI', 'Voice commands cannot disable the owner lock.');
           } else {
+            if (!voiceLockRef.current.profile) {
+              setLastTranscript('Enroll your voice in Voice Lock first.');
+              return;
+            }
             setVoiceLock((prev) => ({
               ...prev,
               guestMode: false,
@@ -2614,7 +2763,10 @@ export default function App() {
       });
 
       liveClientRef.current = client;
-      void client.start();
+      void client.start().catch(() => {
+        client.stop();
+        if (sessionId === voiceSessionIdRef.current) pushLog('WARN', 'Voice Core', 'Live connection failed.');
+      });
     },
     [handleClearPreview, pushLog, stopVoiceSession, upsertPreviewItem]
   );
@@ -2779,11 +2931,19 @@ export default function App() {
       pushLog('INFO', 'MIKI', 'Voice session stopped.');
       return;
     }
+    if (!session) {
+      if (isSupabaseConfigured) setShowLogin(true);
+      else {
+        setLastTranscript('Live voice requires Supabase configuration and operator sign-in.');
+        pushLog('WARN', 'Voice Core', 'Configure Supabase before using Live voice.');
+      }
+      return;
+    }
     requireCommandPin('Voice Command', () => {
       cancelSpokenSpeech();
       startLiveAudioSession(voiceGender);
     });
-  }, [pushLog, requireCommandPin, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
+  }, [pushLog, requireCommandPin, session, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
 
   const handleSelectVoiceGender = useCallback(
     (gender: MikiVoiceGender) => {
@@ -2924,24 +3084,8 @@ export default function App() {
         'Not connected: Google Drive OAuth integration is scheduled for Phase 6 (no simulated sync executed).'
       );
     } else if (cmd.id === 'open-folder') {
-      const handle = bridgeHandleRef.current;
-      if (!handle) {
-        pushLog('WARN', 'Local Bridge', 'PC WebSocket bridge handle is not ready.');
-      } else {
-        pushLog('INFO', 'Local Bridge', 'Sending File Explorer launch command to connected PC...');
-        void handle
-          .sendAgentCommand({ agent: 'system', action: 'open_app', prompt: 'explorer' }, 10000)
-          .then((res) => {
-            pushLog(res.ok ? 'OK' : 'WARN', 'Local Bridge', res.output || 'Command completed.');
-          })
-          .catch((err) => {
-            pushLog(
-              'WARN',
-              'Local Bridge',
-              err instanceof Error ? err.message : 'Failed to reach PC bridge.'
-            );
-          });
-      }
+      void runPcCommand({ agent: 'system', action: 'open_app', prompt: 'explorer' }, 10000)
+        .then(res => pushLog(res.ok ? 'OK' : 'WARN', 'PC Control', res.output));
     } else {
       const pcLabel = localPcOnline
         ? `${PC_DEVICE_LABELS[activePc]} online (health ${systemHealth}%)`
@@ -3305,7 +3449,7 @@ export default function App() {
     }
 
     const wantsFileSave = detectSaveFileIntent(text);
-    const muteCmd = detectVoiceMuteCommand(text);
+    const muteCmd = /\b(?:un)?mute\s+(?:pc|volume)\b/i.test(text) ? null : detectVoiceMuteCommand(text);
     if (muteCmd === 'mute') {
       const phrase = 'ঠিক আছে বস, আমি এখন মিউট হচ্ছি।';
       setMessages((prev) => [
@@ -3464,7 +3608,7 @@ export default function App() {
     }
 
     const videoIntent = parseVideoCommandIntent(text);
-    if (videoIntent.matched) {
+    if (videoIntent.matched || videoBriefRef.current) {
       const outcome = handleApplyVideoCommand(text);
       setMessages((prev) => [
         ...prev,
@@ -3497,10 +3641,8 @@ export default function App() {
     }
 
     const directPcCmd = detectDirectDesktopPcCommand(text);
-    if (directPcCmd && (window.mikiDesktop || bridgeHandleRef.current)) {
-      const execPromise = bridgeHandleRef.current
-        ? bridgeHandleRef.current.sendAgentCommand(directPcCmd, 15000)
-        : executeDesktopPcCommand(window.mikiDesktop!, directPcCmd);
+    if (directPcCmd && (directPcCmd.agent === 'system' || window.mikiDesktop || bridgeHandleRef.current)) {
+      const execPromise = runPcCommand(directPcCmd, 15000);
       void execPromise.then((res) => {
         setMessages((prev) => [
           ...prev,
@@ -3534,7 +3676,19 @@ export default function App() {
       },
       {
         localPcOnline,
+        useLiveEndpoints: true,
         adapters: {
+          checkOllamaHealth: async () => Boolean(window.mikiDesktop?.engines && !route.proxyEndpoint &&
+            (route.providerId === 'ollama' || route.providerId === 'gemini')),
+          callOllama: async (prompt) => {
+            const response = await window.mikiDesktop!.engines!.localOllamaGenerate({
+              model: route.providerId === 'ollama' ? route.modelId : 'qwen2.5:14b',
+              prompt,
+              system: buildMemoryContextBlock(memoriesRef.current, docsRef.current, 40, 12),
+            });
+            if (!response.ok || !response.text) throw new Error(response.error || 'Ollama unavailable.');
+            return response.text;
+          },
           callGemma26b: async (prompt) => {
             const memoryBlock = buildMemoryContextBlock(memoriesRef.current, docsRef.current, 40, 12);
             const contextualPrompt = [
@@ -3554,7 +3708,7 @@ export default function App() {
                 preferredModel: route.modelId,
               }
             );
-            return res.reply;
+            return res;
           },
         },
       }
@@ -3572,14 +3726,6 @@ export default function App() {
           ...prev,
         ].slice(0, MAX_USAGE_ENTRIES)
       );
-      if (!routed.localPcOnline && localPcOnline && !electronDesktopOnlineRef.current) {
-        setLocalPcOnline(false);
-        setProviders((list) =>
-          list.map((p) =>
-            p.id === 'ollama-14b' ? { ...p, status: 'offline' } : p
-          )
-        );
-      }
       setMessages((prev) => [
         ...prev,
         {
@@ -3644,6 +3790,13 @@ export default function App() {
           }
         }
       }
+    }).catch((error) => {
+      const reason = error instanceof Error ? error.message : 'AI unavailable';
+      pushLog('WARN', 'AI Router', reason);
+      setMessages((prev) => [...prev, {
+        id: 'msg-ai-error-' + Date.now(), sender: 'miki', timestamp: stamp, mode: 'text',
+        text: 'AI থেকে উত্তর পাওয়া যায়নি। ' + reason, modelUsed: 'AI Router',
+      }]);
     }).finally(() => {
       narratorRef.current?.finish(chatTaskId);
     });
@@ -3980,6 +4133,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
+      {showLogin && !session && (
+        <div role="dialog" aria-label="Operator sign in" aria-modal="true" className="fixed inset-0 z-[150] overflow-auto bg-[#060D1A]">
+          <button className="absolute left-5 top-4 z-10 p-2 text-sm text-sky-300" onClick={() => setShowLogin(false)}>← Back to dashboard</button>
+          <LoginScreen operatorError={operatorError} />
+        </div>
+      )}
       {/* Left Sidebar Navigation */}
       <Sidebar
         activeSection={activeSection}
@@ -4052,6 +4211,7 @@ export default function App() {
               setCommandPinModalOpen(true);
             }
           }}
+          onLogin={isSupabaseConfigured && !session && !authLoading ? () => setShowLogin(true) : undefined}
           onLogout={
             session
               ? () => {
@@ -4339,55 +4499,15 @@ export default function App() {
               }}
               devToolOutput={devToolOutput}
               onRunDevTool={(command, risk) => {
-                void (async () => {
-                  if (risk === 'medium') {
-                    const approved = await requestOperatorApproval({
-                      actor: 'dev-tools',
-                      actionType: 'run_command',
-                      target: command,
-                      summary: `Execute allowlisted developer command on ${PC_DEVICE_LABELS[activePc]}.`,
-                    });
-                    if (!approved) {
-                      setDevToolOutput('Cancelled: Operator declined or approval expired.');
-                      return;
-                    }
-                  }
-                  const bridge = bridgeHandleRef.current;
-                  if (!bridge || !localPcOnlineRef.current) {
-                    const msg = 'PC Bridge offline — connect Home/Office PC to run allowlisted dev commands.';
-                    setDevToolOutput(msg);
-                    appendAuditLog(
-                      buildAuditLogEntry({
-                        actor: 'dev-tools',
-                        actionType: 'run_command',
-                        riskLevel: risk,
-                        approvalStatus: risk === 'medium' ? 'approved' : 'auto',
-                        target: command,
-                        outcome: 'warn',
-                      })
-                    );
-                    return;
-                  }
-                  try {
-                    const res = await bridge.sendAgentCommand(
-                      { agent: 'system', action: 'run_command', prompt: command },
-                      15000
-                    );
-                    setDevToolOutput(res.output || (res.ok ? 'Command completed.' : 'Command failed.'));
-                    appendAuditLog(
-                      buildAuditLogEntry({
-                        actor: 'dev-tools',
-                        actionType: 'run_command',
-                        riskLevel: risk,
-                        approvalStatus: risk === 'medium' ? 'approved' : 'auto',
-                        target: command,
-                        outcome: res.ok ? 'ok' : 'error',
-                      })
-                    );
-                  } catch (err) {
-                    setDevToolOutput(err instanceof Error ? err.message : 'Command timed out.');
-                  }
-                })();
+                requireCommandPin('Developer command', () => {
+                  void runPcCommand({ agent: 'system', action: 'run_command', prompt: command }, 15000).then(res => {
+                    setDevToolOutput(res.output);
+                    appendAuditLog(buildAuditLogEntry({
+                      actor: 'dev-tools', actionType: 'run_command', riskLevel: risk, target: command,
+                      approvalStatus: res.ok ? 'approved' : 'denied', outcome: res.ok ? 'ok' : 'error',
+                    }));
+                  });
+                });
               }}
               scheduledJobs={scheduledJobs}
               onToggleScheduledJob={(id) => {
@@ -4509,6 +4629,16 @@ export default function App() {
               spec={videoSpec}
               onChangeSpec={handleChangeVideoSpec}
               engineStatus={videoEngineStatus}
+              question={videoQuestion}
+              onGenerate={(topic) => requireCommandPin('Generate Video', () => {
+                if (videoBriefRef.current || topic) handleApplyVideoCommand(topic, true);
+                else void generateAndSave(videoSpecRef.current);
+              })}
+              onChooseFolder={() => requireCommandPin('Choose output folder', () => {
+                void window.mikiDesktop?.video?.pickOutputFolder().then(status => {
+                  if (status) setVideoEngineStatus(status);
+                }).catch(err => pushVideoActivity('render', String(err)));
+              })}
               activeJob={activeVideoJob}
               activityLog={videoActivityLog}
               lastCodeUpdatedAt={lastVideoCodeUpdatedAt}
@@ -4530,7 +4660,7 @@ export default function App() {
               }}
               onApplyCommand={(commandText) => {
                 requireCommandPin('Video Edit Command', () => {
-                  handleApplyVideoCommand(commandText);
+                  handleApplyVideoCommand(commandText, !parseVideoCommandIntent(commandText).matched);
                 });
               }}
               onOpenAvatarFullscreen={() => setVideoAvatarFullscreenOpen(true)}
@@ -4736,6 +4866,7 @@ export default function App() {
             const res = await createOrUpdateCommandPin(pin);
             if (!res.ok) return { ok: false, error: res.error };
             setPinLockEnabled(true);
+            commandPinUnlockedRef.current = true;
             setCommandPinUnlocked(true);
             setCommandPinModalOpen(false);
             pushLog('OK', 'Security', 'Command PIN set & enabled.');
@@ -4747,6 +4878,7 @@ export default function App() {
           onSubmitUnlock={async (pin) => {
             const ok = await verifyStoredCommandPin(pin);
             if (!ok) return false;
+            commandPinUnlockedRef.current = true;
             setCommandPinUnlocked(true);
             setCommandPinModalOpen(false);
             pushLog('OK', 'Security', 'Command PIN verified.');
@@ -4846,11 +4978,19 @@ export default function App() {
       <OperatorProfileModal
         open={profileModalOpen}
         profile={operatorProfile}
-        defaultAvatarUrl="/src/assets/images/operator_avatar_1797756335976.jpg"
+        defaultAvatarUrl="./src/assets/images/operator_avatar_1797756335976.jpg"
         userEmail={session?.user?.email ?? 'Local Mode'}
         syncState={syncState}
         pinLockEnabled={pinLockEnabled}
         onTogglePinLock={(enabled) => {
+          if (!enabled && pinLockEnabledRef.current && hasStoredCommandPin() && !commandPinUnlockedRef.current) {
+            setProfileModalOpen(false);
+            setCommandPinActionLabel('Disable PIN lock');
+            setCommandPinModalMode('unlock');
+            pendingPinCallbackRef.current = () => setPinLockEnabled(false);
+            setCommandPinModalOpen(true);
+            return;
+          }
           setPinLockEnabled(enabled);
           if (!enabled) {
             setCommandPinModalOpen(false);

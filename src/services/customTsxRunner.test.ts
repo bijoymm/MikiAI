@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CUSTOM_TSX_TEMPLATES,
+  compileCustomRemotionTsx,
   prepareCustomTsxSource,
   transpileCustomTsx,
 } from './customTsxRunner';
@@ -56,4 +57,12 @@ test('transpileCustomTsx compiles named export arrow component with TypeScript t
   assert.equal(res.ok, true);
   assert.equal(res.exportName, 'Banner');
   assert.ok(res.jsCode?.includes('return Banner;'));
+});
+
+test('built-in TSX templates create runnable components in strict mode', () => {
+  for (const tpl of CUSTOM_TSX_TEMPLATES) {
+    const result = compileCustomRemotionTsx(tpl.code, {});
+    assert.equal(result.ok, true, result.error);
+    assert.equal(typeof result.Component, 'function');
+  }
 });

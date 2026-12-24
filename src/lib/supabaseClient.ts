@@ -2,9 +2,14 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 const viteEnv =
   typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : undefined;
-const rawUrl = typeof viteEnv?.VITE_SUPABASE_URL === 'string' ? viteEnv.VITE_SUPABASE_URL.trim() : '';
-const rawAnonKey =
+const configuredUrl = typeof viteEnv?.VITE_SUPABASE_URL === 'string' ? viteEnv.VITE_SUPABASE_URL.trim() : '';
+const configuredKey =
   typeof viteEnv?.VITE_SUPABASE_ANON_KEY === 'string' ? viteEnv.VITE_SUPABASE_ANON_KEY.trim() : '';
+
+// The publishable key identifies this public client. Authorization uses the user's JWT and RLS.
+const useDefaultProject = !configuredUrl && !configuredKey;
+const rawUrl = useDefaultProject ? 'https://asncbwurhbcvmxoskekq.supabase.co' : configuredUrl;
+const rawAnonKey = useDefaultProject ? 'sb_publishable_yYA-hZlzpmWCSeo_LObzMw_ogUkBjlG' : configuredKey;
 
 function hasValidSupabaseUrl(value: string): boolean {
   if (!value || value === 'MY_SUPABASE_URL') return false;

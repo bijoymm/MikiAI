@@ -62,8 +62,8 @@ export const DEV_TOOL_PRESETS: DevToolPreset[] = [
 const SHELL_METACHAR_RE = /[;&|`$<>\\\r\n]/;
 
 const ALLOWED_COMMAND_PATTERNS: Array<{ re: RegExp; risk: 'low' | 'medium' }> = [
-  { re: /^git\s+(status|log|diff|branch|rev-parse|remote\s+-v)(\s+[\w./:@\-=]+)*$/i, risk: 'low' },
-  { re: /^docker\s+(ps|images|info|version)(\s+[\w./:@\-=]+)*$/i, risk: 'low' },
+  { re: /^git\s+(?:status(?:\s+--short)?|log(?:\s+-n\s+\d{1,3})?(?:\s+--oneline)?|diff(?:\s+--stat)?|branch(?:\s+-a)?|rev-parse(?:\s+--show-toplevel|\s+HEAD)?|remote\s+-v)$/i, risk: 'low' },
+  { re: /^docker\s+(?:ps(?:\s+-a|\s+--format table)?|images|info|version)$/i, risk: 'low' },
   { re: /^docker\s+logs\s+[\w.\-]+(\s+--tail\s+\d{1,4})?$/i, risk: 'low' },
   { re: /^(node|python|python3|npm|npx)\s+(--version|-v)$/i, risk: 'low' },
   { re: /^docker\s+restart\s+[\w.\-]+$/i, risk: 'medium' },

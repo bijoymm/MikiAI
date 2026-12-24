@@ -149,6 +149,8 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
   const text = String(rawText ?? '').trim();
   if (!text) return null;
 
+  if (/\b(?:do not|don['’]t|never|no need to)\b|করো না|কোরো না/i.test(text)) return null;
+
   // 1. Live webpage read
   const readVerb = /\b(read|summarize|fetch|open\s+and\s+read|poro|pore\s*dao)\b|পড়ো|পড়ে\s*দাও/i.test(text);
   const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
@@ -237,7 +239,7 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
 
   // 5c. Read PDF file
   if (/\b(read\s+pdf|open\s+pdf|pdf\s+read|pdf\s+poro)\b|পিডিএফ\s*পড়ো/i.test(text)) {
-    const fileMatch = text.match(/([a-zA-Z0-9._\- ]+\.pdf)\b/i);
+    const fileMatch = text.match(/(?:read\s+pdf|open\s+pdf|pdf\s+read|pdf\s+poro|পিডিএফ\s*পড়ো)\s+["\x27]?([^"\x27<>|]+?\.pdf)\b/i);
     return {
       agent: 'system',
       action: 'read_pdf',
@@ -272,7 +274,7 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
 
   const moveMatch = text.match(/\bmove\s+["']?([^"'<>|]+?)["']?\s+(?:from\s+(downloads?|documents?|desktop|pictures?|videos?|music)\s+)?to\s+(downloads?|documents?|desktop|pictures?|videos?|music)$/i);
   if (moveMatch && moveMatch[1]?.trim()) {
-    const srcFolder = pickFolder(moveMatch[2] || text);
+    const srcFolder = pickFolder(moveMatch[2] || 'downloads');
     const destFolder = pickFolder(moveMatch[3]);
     return {
       agent: 'system',
@@ -283,7 +285,7 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
 
   const copyMatch = text.match(/\bcopy\s+["']?([^"'<>|]+?)["']?\s+(?:from\s+(downloads?|documents?|desktop|pictures?|videos?|music)\s+)?to\s+(downloads?|documents?|desktop|pictures?|videos?|music)$/i);
   if (copyMatch && copyMatch[1]?.trim()) {
-    const srcFolder = pickFolder(copyMatch[2] || text);
+    const srcFolder = pickFolder(copyMatch[2] || 'downloads');
     const destFolder = pickFolder(copyMatch[3]);
     return {
       agent: 'system',
@@ -323,7 +325,7 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
     if (urlMatch) {
       return { agent: 'browser', action: 'open', prompt: text, url: urlMatch[0] };
     }
-    const site = KNOWN_WEBSITES.find((s) => s.match.test(text));
+    const site = /\bgoogle\s+chrome\b/i.test(text) ? undefined : KNOWN_WEBSITES.find((s) => s.match.test(text));
     if (site) {
       return { agent: 'browser', action: 'open', prompt: text, url: site.url };
     }
@@ -348,6 +350,12 @@ export async function executeDesktopPcCommand(
   const prompt = String(args.prompt || '').trim();
   const action = String(args.action || '').toLowerCase().trim();
   const combined = `${action} ${prompt}`;
+
+  if (args.agent === 'coding') {
+    const result = await desktop.engines?.localOllamaGenerate({ model: 'qwen2.5:14b', prompt });
+    if (!result?.ok || !result.text) throw new Error('Local coding model unavailable.');
+    return { id, ok: true, agent: 'coding', modelUsed: result.model || 'Ollama', output: result.text };
+  }
 
   // 1. Live Web Search (Electron main process fetch — zero CORS!)
   if (
@@ -424,7 +432,7 @@ export async function executeDesktopPcCommand(
   }
 
   // 4. Folder Organize
-  if (action === 'organize_folder' || /\b(organize|organise|gochao|guciye)\b|গুছাও|গোছাও/i.test(combined)) {
+  if (action === 'organize_folder') {
     if (typeof desktop.organizeFolder === 'function') {
       const folder = pickFolder(combined);
       const res = await desktop.organizeFolder(folder);
@@ -561,7 +569,7 @@ export async function executeDesktopPcCommand(
   }
 
   // 7. Screenshot
-  if (action === 'screenshot' || /\b(screenshot|screen\s*shot|capture\s*screen)\b|স্ক্রিনশট/i.test(combined)) {
+  if (action === 'screenshot') {
     const shot = await desktop.captureScreenBase64();
     const kb = shot.base64 ? Math.round((shot.base64.length * 3) / 4 / 1024) : 0;
     return {
@@ -576,11 +584,11 @@ export async function executeDesktopPcCommand(
   }
 
   // 8. Duplicate scan / list files
-  if (action === 'find_duplicates' || /\bduplicates?\b|ডুপ্লিকেট/i.test(combined)) {
+  if (action === 'find_duplicates') {
     const res = await desktop.findDuplicateFiles(pickFolder(combined));
     return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows Native (.exe)', output: res.output };
   }
-  if (action === 'list_files' || (/\b(list|show|files?)\b|ফাইল/i.test(combined) && /\b(downloads?|documents?|desktop)\b|ডাউনলোড|ডকুমেন্ট|ডেস্কটপ/i.test(combined))) {
+  if (action === 'list_files') {
     const res = await desktop.listUserFiles(pickFolder(combined));
     const entries = Array.isArray(res.data?.entries)
       ? (res.data.entries as Array<{ name: string; type: string }>)
@@ -598,7 +606,7 @@ export async function executeDesktopPcCommand(
   }
 
   // 9. Safe dev command
-  const devCmd = action === 'run_command' ? prompt : prompt.match(SAFE_DEV_CMD_RE)?.[1];
+  const devCmd = action === 'run_command' ? prompt : undefined;
   if (devCmd) {
     const res = await desktop.runAllowedCommand(devCmd.trim());
     return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows Native (.exe)', output: res.output };
@@ -606,7 +614,7 @@ export async function executeDesktopPcCommand(
 
   // 10. Allowed Windows app launch
   const appAlias = APP_ALIASES.find((a) => a.re.test(combined));
-  if (action === 'open_app' || appAlias) {
+  if (action === 'open_app') {
     const key = appAlias?.key || prompt.toLowerCase();
     const res = await desktop.openAllowedApp(key);
     return {
@@ -618,7 +626,9 @@ export async function executeDesktopPcCommand(
     };
   }
 
-  // Fallback: live hardware telemetry + capability list
+  if (!['status', 'telemetry', 'monitor', 'get_telemetry'].includes(action)) {
+    return { id, ok: false, agent: args.agent, modelUsed: 'Windows Native (.exe)', output: 'Unsupported desktop action: ' + action };
+  }
   const snap = await desktop.getTelemetry();
   return {
     id,

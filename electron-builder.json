@@ -8,14 +8,16 @@
     "dist/**/*",
     "electron/**/*",
     "src/remotion/**/*",
+    "src/services/videoStudio.ts",
     "package.json",
     "electron-builder.json"
   ],
   "asarUnpack": [
-    "**/node_modules/ffmpeg-static/**",
+    "**/node_modules/@ffmpeg-installer/**",
     "**/node_modules/@remotion/**",
     "**/node_modules/esbuild/**",
     "src/remotion/**",
+    "src/services/videoStudio.ts",
     "electron/miki_local_ai.py"
   ],
   "win": {
@@ -38,8 +40,8 @@
   "publish": [
     {
       "provider": "github",
-      "owner": "REPLACE_WITH_GITHUB_OWNER",
-      "repo": "REPLACE_WITH_GITHUB_REPO",
+      "owner": "bijoymm",
+      "repo": "MikiAI",
       "releaseType": "release"
     }
   ]

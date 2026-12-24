@@ -24,6 +24,8 @@ export interface VideoScene {
   accentLabel?: string;
   visualKind: VideoSceneVisualKind;
   caption?: string;
+  narration?: string;
+  visualPrompt?: string;
   imageUrl?: string;
   audioUrl?: string;
   audioDurationSec?: number;
@@ -42,10 +44,12 @@ export interface VideoProjectSpec {
   durationSec: number;
   fps: number;
   theme: VideoThemeKey;
-  /** Hybrid AI media controls (Voice defaults to Local Cloned -> Cloud Gemini TTS) */
+  /** Hybrid AI media controls (Owner voice requires consent) */
   voiceEngine?: 'local-cloned' | 'cloud-tts';
   visualStyle?: 'pixar-3d' | 'realistic' | 'motion-graphics';
   language?: 'bn' | 'en';
+  musicMode?: 'auto' | 'selected' | 'off';
+  musicLibrary?: Array<{name: string; url: string}>;
   musicVolume?: number;
   musicUrl?: string | null;
   musicBase64?: string | null;
@@ -210,7 +214,7 @@ export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
   durationSec: 12,
   fps: 30,
   theme: 'cyber',
-  voiceEngine: 'local-cloned',
+  voiceEngine: 'cloud-tts',
   visualStyle: 'pixar-3d',
   language: 'bn',
   musicVolume: 0.15,
@@ -453,7 +457,7 @@ export function extractVideoTopic(rawInput: string): string {
   if (quoted) return quoted[1].trim();
 
   // Pattern: "<topic> niye/নিয়ে ..."
-  const bnAbout = original.match(/^(.{2,72}?)\s+(?:niye|diye|somporke|bishoye|নিয়ে|দিয়ে|সম্পর্কে|বিষয়ে)\b/i);
+  const bnAbout = original.match(/^(.{2,72}?)\s+(?:niye|diye|somporke|bishoye|নিয়ে|দিয়ে|সম্পর্কে|বিষয়ে|নিয়ে|বিষয়ে)(?=\s|$)/i);
   if (bnAbout) {
     const cleaned = cleanTopicTokens(bnAbout[1]);
     if (cleaned.length >= 2) return cleaned;
@@ -772,6 +776,8 @@ export function parseAiStoryboardJson(
         label: String(s.label || `SCENE ${idx + 1}`).slice(0, 24).toUpperCase(),
         headline: String(s.headline || 'Highlight').slice(0, 80),
         body: String(s.body || '').slice(0, 140),
+        narration: narration.slice(0, 3000) || undefined,
+        visualPrompt: typeof s.visualPrompt === 'string' ? s.visualPrompt.trim().slice(0, 800) : undefined,
         caption: caption ? caption.slice(0, 220) : undefined,
         bullets: Array.isArray(s.bullets)
           ? s.bullets.slice(0, 4).map((b) => String(b).slice(0, 64))
@@ -800,14 +806,14 @@ export function parseAiStoryboardJson(
  * Supports English, Banglish, and Bengali phrases.
  */
 export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
-  const text = String(rawInput ?? '').trim();
+  const text = String(rawInput ?? '').trim().replace(/[০-৯]/g, d => String(d.charCodeAt(0)-0x9e6));
   const lower = text.toLowerCase();
 
   const videoKeyword =
-    /\b(video|vid|vdo|reel|reels|short|shorts|tiktok|remotion|ffmpeg|render|export|edit\s+video|make\s+video|video\s+studio|banao|banano|baniye|banaw|banate)\b|ভিডিও|রিল|শর্টস|এডিট|রেন্ডার|বানাও|বানাতে|বানিয়ে/i.test(
+    /\b(video|vid|vdo|reel|reels|short|shorts|tiktok|remotion|ffmpeg|render|export|edit\s+video|make\s+video|video\s+studio)\b|ভিডিও|রিল|শর্টস|রেন্ডার/i.test(
       text
     );
-  const resKeyword = /\b(4k|2160p?|2k|1440p?|1080p?|full\s*hd|720p?)\b|৪কে|২কে/i.test(text);
+  const resKeyword = /\b(4k|2160p?|2k|1440p?|1080p?|full\s*hd|720p?)\b|[4৪]কে|[2২]কে/i.test(text);
   const previewOrCodeKeyword =
     /\b(preview|proview|play|code|scene|template)\b|প্রিভিউ|প্লে|কোড/i.test(text);
   const downloadKeyword =
@@ -820,8 +826,8 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   }
 
   let resolution: VideoResolutionKey | undefined;
-  if (/\b(4k|2160p?|uhd)\b|৪কে/i.test(text)) resolution = '4k';
-  else if (/\b(2k|1440p?|qhd)\b|২কে/i.test(text)) resolution = '2k';
+  if (/\b(4k|2160p?|uhd)\b|[4৪]কে/i.test(text)) resolution = '4k';
+  else if (/\b(2k|1440p?|qhd)\b|[2২]কে/i.test(text)) resolution = '2k';
   else if (/\b(1080p?|full\s*hd|fhd)\b/i.test(text)) resolution = '1080p';
   else if (/\b(720p?|hd)\b/i.test(text)) resolution = '720p';
 
@@ -835,8 +841,8 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   }
 
   let durationSec: number | undefined;
-  const minMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes|মিনিট)\b/i);
-  const durMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:sec|secs|second|seconds|s|সেকেন্ড)\b/i);
+  const minMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes|মিনিট)(?=\s|$|[.,!?]|ের)/i);
+  const durMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:sec|secs|second|seconds|s|সেকেন্ড)(?=\s|$|[.,!?]|ের)/i);
   if (minMatch) {
     durationSec = Math.round(clampNumber(Number(minMatch[1]) * 60, 4, 900, 60));
   } else if (durMatch) {

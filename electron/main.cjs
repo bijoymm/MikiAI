@@ -9,7 +9,8 @@
  *   - Filesystem paths confined via path.resolve + trailing path.sep boundary check
  */
 const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, shell } = require('electron');
-const { execFile } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+const { execFile, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -28,7 +29,7 @@ let localEngineSupervisor = null;
 
 function isTrustedSender(event) {
   if (!event || !event.senderFrame) return false;
-  if (mainWindowRef && event.sender !== mainWindowRef.webContents) return false;
+  if (!mainWindowRef || event.sender !== mainWindowRef.webContents || event.senderFrame !== event.sender.mainFrame) return false;
   const senderUrl = event.senderFrame.url || '';
   if (IS_DEV) {
     try {
@@ -37,7 +38,7 @@ function isTrustedSender(event) {
       return false;
     }
   }
-  return senderUrl.startsWith('file://');
+  return senderUrl.split(/[?#]/)[0] === pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
 }
 
 function isSafeExternalUrl(rawUrl) {
@@ -60,37 +61,46 @@ const ALLOWED_APPS = Object.freeze({
 
 const SHELL_METACHAR_RE = /[;&|`$<>\\\r\n]/;
 const ALLOWED_CMD_PATTERNS = [
-  /^git\s+(status|log|diff|branch|rev-parse|remote\s+-v)(\s+[\w./:@\-=]+)*$/i,
-  /^docker\s+(ps|images|info|version)(\s+[\w./:@\-=]+)*$/i,
+  /^git\s+(?:status(?:\s+--short)?|log(?:\s+-n\s+\d{1,3})?(?:\s+--oneline)?|diff(?:\s+--stat)?|branch(?:\s+-a)?|rev-parse(?:\s+--show-toplevel|\s+HEAD)?|remote\s+-v)$/i,
+  /^docker\s+(?:ps(?:\s+-a|\s+--format table)?|images|info|version)$/i,
   /^docker\s+logs\s+[\w.\-]+(\s+--tail\s+\d{1,4})?$/i,
   /^(node|python|python3|npm|npx)\s+(--version|-v)$/i,
 ];
 
 function getAllowedFolderRoot(folderKey) {
-  const home = os.homedir();
-  const map = {
-    downloads: path.join(home, 'Downloads'),
-    documents: path.join(home, 'Documents'),
-    desktop: path.join(home, 'Desktop'),
-    pictures: path.join(home, 'Pictures'),
-    videos: path.join(home, 'Videos'),
-    music: path.join(home, 'Music'),
-  };
-  return map[String(folderKey || '').toLowerCase()] || null;
+  const name = String(folderKey || '').toLowerCase();
+  if (!['downloads', 'desktop', 'documents', 'pictures', 'music', 'videos'].includes(name)) return null;
+  try {
+    return app.getPath(name);
+  } catch {
+    return null;
+  }
 }
 
 function resolveConfinedPath(folderKey, filename) {
-  const baseDir = getAllowedFolderRoot(folderKey);
-  if (!baseDir || typeof filename !== 'string' || !filename.trim()) return null;
-  const cleanName = filename.trim();
-  if (cleanName.includes('\0') || path.isAbsolute(cleanName)) return null;
-  const resolvedBase = path.resolve(baseDir);
-  const resolvedTarget = path.resolve(resolvedBase, cleanName);
-  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) return null;
-  return resolvedTarget;
+  const base = getAllowedFolderRoot(folderKey);
+  if (!base || typeof filename !== 'string') return null;
+  const parts = filename.trim().split(/[\\/]/);
+  let target = base;
+  for (const part of parts) {
+    // Windows normalizes trailing dots/spaces, device names and alternate streams.
+    if (!part || /[<>:"|?*\x00-\x1f]|[. ]$/.test(part) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part)) return null;
+    target = path.join(target, part);
+    try {
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (stat?.isSymbolicLink() || (stat?.isFile() && stat.nlink > 1)) return null;
+    } catch {
+      return null;
+    }
+  }
+  return target;
 }
 
 function execFilePromise(file, args, timeoutMs = 15000) {
+  if (file === 'powershell.exe' && args.at(-2) === '-Command') {
+    args = [...args.slice(0, -1), "$ErrorActionPreference = 'Stop'; " + args.at(-1)];
+  }
   return new Promise((resolve) => {
     execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 512 }, (err, stdout, stderr) => {
       if (err) {
@@ -216,10 +226,43 @@ async function collectHardwareTelemetry() {
 }
 
 function registerIpcHandlers() {
+  // Enforce consent in the main process, including calls from custom renderer code.
+  const confirmChannels = new Set([
+    'miki:run-allowed-command', 'miki:gui-action', 'miki:organize-folder',
+    'miki:write-file', 'miki:delete-item', 'miki:move-item', 'miki:copy-item',
+    'miki:rename-item', 'miki:create-folder', 'miki:capture-screen',
+    'miki:read-file', 'miki:read-pdf', 'miki:voice-save-sample', 'miki:local-voice-tts',
+  ]);
+  let awaitingConsent = false;
   const guardedHandle = (channel, handler) => {
     ipcMain.handle(channel, async (event, ...args) => {
       if (!isTrustedSender(event)) {
         return { ok: false, output: 'Blocked: untrusted IPC sender.' };
+      }
+      const powerAction = channel === 'miki:pc-control' &&
+        ['shutdown', 'restart', 'sleep', 'lock_screen'].includes(String(args[0]).trim().toLowerCase());
+      if (powerAction || confirmChannels.has(channel)) {
+        const denied = { ok: false, output: 'Desktop action cancelled.', error: 'Desktop action cancelled.' };
+        if (awaitingConsent) return denied;
+        awaitingConsent = true;
+        try {
+          const { response } = await dialog.showMessageBox(mainWindowRef, {
+            type: 'warning',
+            title: 'MIKI AI Assistant',
+            message: 'Allow ' + channel.slice(5).replaceAll('-', ' ') + ' on this PC?',
+            detail: channel === 'miki:voice-save-sample'
+              ? 'Only use your own recording. Allow MIKI to store or replace your voice sample on this PC for voice cloning?'
+              : channel === 'miki:local-voice-tts'
+                ? 'Use your saved voice to narrate this script once?\n' + String(args[0]?.text || '').slice(0, 4000)
+                : JSON.stringify(channel === 'miki:write-file' ? args.slice(0, 2) : args).slice(0, 800),
+            buttons: ['Cancel', 'Allow once'],
+            defaultId: 0,
+            cancelId: 0,
+          });
+          if (response !== 1 || !isTrustedSender(event)) return denied;
+        } finally {
+          awaitingConsent = false;
+        }
       }
       return handler(event, ...args);
     });
@@ -232,11 +275,20 @@ function registerIpcHandlers() {
       return { ok: false, output: 'App launcher currently targets Windows (.exe) mode.' };
     }
     const key = String(appKey || '').trim().toLowerCase();
-    const spec = ALLOWED_APPS[key];
+    const spec = Object.hasOwn(ALLOWED_APPS, key) && ALLOWED_APPS[key];
     if (!spec) {
       return { ok: false, output: `Blocked: "${key}" is not in the allowed app list.` };
     }
-    return execFilePromise(spec.cmd, spec.args, 8000);
+    if (spec.cmd === 'cmd.exe') return execFilePromise(spec.cmd, spec.args, 8000);
+    // A GUI app should survive beyond the command timeout.
+    return new Promise((resolve) => {
+      const child = spawn(spec.cmd, spec.args, { detached: true, stdio: 'ignore' });
+      child.once('error', (err) => resolve({ ok: false, output: err.message }));
+      child.once('spawn', () => {
+        child.unref();
+        resolve({ ok: true, output: 'Started ' + key });
+      });
+    });
   });
 
   guardedHandle('miki:open-external', async (_event, rawUrl) => {
@@ -263,6 +315,10 @@ function registerIpcHandlers() {
     const parts = cmd.split(/\s+/);
     const executable = parts[0];
     const args = parts.slice(1);
+    // npm/npx are .cmd shims on Windows. Only constant version checks may use cmd.
+    if (process.platform === 'win32' && /^(npm|npx)$/i.test(executable)) {
+      return execFilePromise('cmd.exe', ['/d', '/c', executable.toLowerCase() + '.cmd', '--version']);
+    }
     return execFilePromise(executable, args, 15000);
   });
 
@@ -301,26 +357,26 @@ function registerIpcHandlers() {
       script = [
         'Add-Type -AssemblyName System.Windows.Forms',
         x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
-        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e);\' -Name U -Namespace W',
         '[W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0)',
       ].filter(Boolean).join('; ');
     } else if (action === 'right_click') {
       script = [
         'Add-Type -AssemblyName System.Windows.Forms',
         x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
-        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e);\' -Name U -Namespace W',
         '[W.U]::mouse_event(0x08,0,0,0,0); [W.U]::mouse_event(0x10,0,0,0,0)',
       ].filter(Boolean).join('; ');
     } else if (action === 'double_click') {
       script = [
         'Add-Type -AssemblyName System.Windows.Forms',
         x || y ? `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x},${y})` : '',
-        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e);\' -Name U -Namespace W',
         '[W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0); Start-Sleep -Milliseconds 60; [W.U]::mouse_event(0x02,0,0,0,0); [W.U]::mouse_event(0x04,0,0,0,0)',
       ].filter(Boolean).join('; ');
     } else if (action === 'scroll') {
       script = [
-        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int d,int e);" -Name U -Namespace W',
+        'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e);\' -Name U -Namespace W',
         `[W.U]::mouse_event(0x0800,0,0,${delta},0)`,
       ].join('; ');
     } else if (action === 'type') {
@@ -351,15 +407,17 @@ function registerIpcHandlers() {
       return { ok: false, output: 'PC hardware control requires Windows (.exe) mode.' };
     }
     const key = String(controlAction || '').toLowerCase().trim();
-    const scripts = {
-      volume_up: "(New-Object -ComObject WScript.Shell).SendKeys([char]175); (New-Object -ComObject WScript.Shell).SendKeys([char]175); (New-Object -ComObject WScript.Shell).SendKeys([char]175)",
-      volume_down: "(New-Object -ComObject WScript.Shell).SendKeys([char]174); (New-Object -ComObject WScript.Shell).SendKeys([char]174); (New-Object -ComObject WScript.Shell).SendKeys([char]174)",
-      volume_mute: "(New-Object -ComObject WScript.Shell).SendKeys([char]173)",
-      media_play_pause: "(New-Object -ComObject WScript.Shell).SendKeys([char]179)",
-      media_next: "(New-Object -ComObject WScript.Shell).SendKeys([char]176)",
-      media_prev: "(New-Object -ComObject WScript.Shell).SendKeys([char]177)",
-      minimize_all: "(New-Object -ComObject Shell.Application).MinimizeAll()",
-    };
+    const mediaKeys = { volume_up: 175, volume_down: 174, volume_mute: 173,
+      media_play_pause: 179, media_next: 176, media_prev: 177 };
+    if (Object.hasOwn(mediaKeys, key)) {
+      const vk = mediaKeys[key];
+      const script = [
+        'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);\' -Name Media -Namespace Miki',
+        '[Miki.Media]::keybd_event(' + vk + ',0,1,[UIntPtr]::Zero)',
+        '[Miki.Media]::keybd_event(' + vk + ',0,3,[UIntPtr]::Zero)',
+      ].join('; ');
+      return execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
+    }
     if (key === 'lock_screen') {
       return execFilePromise('rundll32.exe', ['user32.dll,LockWorkStation'], 5000);
     }
@@ -385,7 +443,7 @@ function registerIpcHandlers() {
       const res = await execFilePromise('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], 5000);
       return res.ok ? { ok: true, output: 'PC Sleep মোডে যাচ্ছে।' } : res;
     }
-    const script = scripts[key];
+    const script = key === 'minimize_all' && '(New-Object -ComObject Shell.Application).MinimizeAll()';
     if (!script) {
       return { ok: false, output: `Unsupported PC control action: ${key}` };
     }
@@ -398,7 +456,7 @@ function registerIpcHandlers() {
       return { ok: false, output: 'Window list requires Windows (.exe) mode.' };
     }
     const script =
-      'Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 25 ProcessName, MainWindowTitle | ConvertTo-Json -Compress';
+      '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $windows = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 25 ProcessName, MainWindowTitle); ConvertTo-Json -InputObject $windows -Compress';
     const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
     if (!res.ok) return res;
     try {
@@ -410,7 +468,7 @@ function registerIpcHandlers() {
         data: { windows: list },
       };
     } catch {
-      return res;
+      return { ok: false, output: 'Unable to read the window list.' };
     }
   });
 
@@ -425,9 +483,9 @@ function registerIpcHandlers() {
       `$q = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')).ToLower()`,
       '$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName.ToLower().Contains($q) -or $_.MainWindowTitle.ToLower().Contains($q)) } | Select-Object -First 1',
       'if (-not $p) { Write-Output "NOT_FOUND"; exit 0 }',
-      'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport(\\"user32.dll\\")] public static extern bool ShowWindow(IntPtr h, int n);" -Name Win -Namespace Miki',
+      'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);\' -Name Win -Namespace Miki',
       '[Miki.Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null',
-      '[Miki.Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null',
+      'if (-not [Miki.Win]::SetForegroundWindow($p.MainWindowHandle)) { throw "Windows refused focus." }',
       'Write-Output ("FOCUSED:" + $p.ProcessName + " — " + $p.MainWindowTitle)',
     ].join('; ');
     const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 9000);
@@ -466,7 +524,8 @@ function registerIpcHandlers() {
         const ext = path.extname(entry.name).toLowerCase();
         if (ext === '.crdownload' || ext === '.part' || ext === '.tmp') continue;
         const cat = pickCategory(ext);
-        const destDir = path.join(root, cat);
+        const destDir = resolveConfinedPath(folderKey, cat);
+        if (!destDir) continue;
         if (!destDir.startsWith(path.resolve(root) + path.sep)) continue;
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
         const srcPath = path.join(root, entry.name);
@@ -479,6 +538,7 @@ function registerIpcHandlers() {
             idx += 1;
           }
         }
+        if (fs.existsSync(destPath)) continue;
         fs.renameSync(srcPath, destPath);
         counts[cat] = (counts[cat] || 0) + 1;
         moved += 1;
@@ -499,7 +559,7 @@ function registerIpcHandlers() {
   function isBlockedPrivateHost(hostname) {
     const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
     if (!h) return true;
-    if (h === 'localhost' || h === '::1' || h.endsWith('.local')) return true;
+    if (h === 'localhost' || h.endsWith('.localhost') || h.includes(':') || h.endsWith('.local')) return true;
     if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
     const m172 = h.match(/^172\.(\d+)\./);
     if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
@@ -593,12 +653,14 @@ function registerIpcHandlers() {
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
       const res = await fetch(parsed.toString(), {
+        redirect: 'error',
         signal: controller.signal,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
           Accept: 'text/html,application/xhtml+xml,text/plain',
         },
       });
+      if (!res.ok) return { ok: false, output: 'Page returned HTTP ' + res.status };
       const contentType = String(res.headers.get('content-type') || '');
       if (!/text|html|xml|json/i.test(contentType)) {
         return { ok: false, output: `Unsupported content type: ${contentType}` };
@@ -673,7 +735,7 @@ function registerIpcHandlers() {
     try {
       const text = String(content || '').slice(0, 250 * 1024);
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, text, 'utf8');
+      fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
       return { ok: true, output: `Saved ${path.basename(target)} in ${folderKey}.` };
     } catch (err) {
       return { ok: false, output: err instanceof Error ? err.message : 'File write error.' };
@@ -757,12 +819,14 @@ function registerIpcHandlers() {
     if (!src || !dest || !fs.existsSync(src)) {
       return { ok: false, output: 'Source not found or destination outside allowed folders.' };
     }
+    if (fs.existsSync(dest)) return { ok: false, output: 'Destination already exists.' };
     try {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       try {
         fs.renameSync(src, dest);
-      } catch {
-        fs.cpSync(src, dest, { recursive: true });
+      } catch (error) {
+        if (error.code !== 'EXDEV') throw error;
+        fs.cpSync(src, dest, { recursive: true, force: false, errorOnExist: true });
         fs.rmSync(src, { recursive: true, force: true });
       }
       return {
@@ -780,6 +844,7 @@ function registerIpcHandlers() {
     if (!src || !dest || !fs.existsSync(src)) {
       return { ok: false, output: 'Source not found or destination outside allowed folders.' };
     }
+    if (fs.existsSync(dest)) return { ok: false, output: 'Destination already exists.' };
     try {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.cpSync(src, dest, { recursive: true, force: false, errorOnExist: true });
@@ -849,6 +914,8 @@ function registerIpcHandlers() {
   guardedHandle('miki:video-status', async () =>
     desktopVideoEngine ? desktopVideoEngine.getStatus() : null
   );
+  guardedHandle('miki:video-folder', () => desktopVideoEngine?.pickOutputFolder());
+  guardedHandle('miki:video-save-webm', (_, payload) => desktopVideoEngine?.saveWebm(payload));
   guardedHandle('miki:video-pick-source', async () =>
     desktopVideoEngine
       ? desktopVideoEngine.pickSourceVideo()
@@ -947,6 +1014,7 @@ function createMainWindow() {
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      backgroundThrottling: false, // Keep recording frames while minimized.
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,

@@ -12,7 +12,7 @@ import { isSupabaseConfigured, supabase } from '../lib/supabaseClient';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export function LoginScreen() {
+export function LoginScreen({operatorError}: {operatorError?: string}) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -165,13 +165,13 @@ export function LoginScreen() {
           </div>
 
           {/* Error Alert */}
-          {error ? (
+          {error || operatorError ? (
             <div
               role="alert"
               className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/12 px-3.5 py-2.5 text-xs text-rose-200"
             >
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
-              <span className="leading-snug">{error}</span>
+              <span className="leading-snug">{error || operatorError}</span>
             </div>
           ) : null}
 

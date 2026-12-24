@@ -274,3 +274,9 @@ test('detectDirectDesktopPcCommand and executeDesktopPcCommand support PDF, fold
     'cp:music:s.mp3->documents',
   ]);
 });
+test('parses file targets, Chrome and negated power requests correctly', () => {
+  assert.equal(detectDirectDesktopPcCommand('read pdf report.pdf from documents')?.prompt, 'documents|report.pdf');
+  assert.equal(detectDirectDesktopPcCommand('move notes.txt to desktop')?.prompt, 'downloads|notes.txt|desktop');
+  assert.equal(detectDirectDesktopPcCommand('open Google Chrome')?.prompt, 'chrome');
+  assert.equal(detectDirectDesktopPcCommand('do not shutdown pc'), null);
+});

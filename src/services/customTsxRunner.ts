@@ -246,7 +246,7 @@ function SlideCard({
   },
 ];
 
-const BLOCKED_PATTERN = /\b(import\s*\(|require\s*\(|eval\s*\(|new\s+Function\b|__proto__|prototype\s*\.|constructor\s*\()/;
+const BLOCKED_PATTERN = /\b(import\s*\(|require\s*\(|eval\b|mikiDesktop\b|new\s+Function\b|__proto__|prototype\s*\.|constructor\s*\()/;
 
 /**
  * Strips static ES import statements and normalizes an exported React/Remotion
@@ -346,7 +346,7 @@ export function transpileCustomTsx(rawCode: string): {
 
 /**
  * Compiles user-provided Remotion TSX into a live React component inside a
- * restricted scope where network/storage/global escape APIs are shadowed.
+ * limited scope. This is not a security sandbox for untrusted code.
  */
 export function compileCustomRemotionTsx<TComponent = unknown>(
   rawCode: string,
@@ -363,7 +363,7 @@ export function compileCustomRemotionTsx<TComponent = unknown>(
     ...runtimeScope,
   };
 
-  // Shadow sensitive globals so pasted TSX cannot read storage or make network calls.
+  // Best effort only. Run trusted code only. Strict mode forbids an 'eval' parameter.
   const shadowedNames = [
     'window',
     'document',
@@ -378,7 +378,7 @@ export function compileCustomRemotionTsx<TComponent = unknown>(
     'require',
     'module',
     'exports',
-    'eval',
+    'mikiDesktop',
     'Function',
   ];
 

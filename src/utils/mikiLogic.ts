@@ -13,7 +13,7 @@ import type {
 } from '../types/miki';
 
 export const OPERATOR_AVATAR_URL =
-  '/src/assets/images/operator_avatar_1797756335976.jpg';
+  './src/assets/images/operator_avatar_1797756335976.jpg';
 
 export const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
   { id: 'command-center', label: 'Command Center' },

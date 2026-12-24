@@ -42,17 +42,21 @@ export const BRIDGE_PROTOCOL_VERSION = '3.0';
  * Memory-only device auth token for the Local PC WebSocket Bridge.
  * Kept strictly in JS memory (never written to localStorage/sessionStorage).
  */
-let activeBridgeAuthToken = '';
+const bridgeTokens = new Map<string, string>();
 
-export function setBridgeAuthToken(token: string): void {
-  activeBridgeAuthToken = token.trim().slice(0, 256);
+export function setBridgeAuthToken(endpoint: string, token: string): boolean {
+  const url = normalizeWsUrl(endpoint);
+  if (!url || (new URL(url).protocol !== 'wss:' && !['localhost','127.0.0.1','[::1]'].includes(new URL(url).hostname))) return false;
+  if (token.trim().length < 24 || token.trim().length > 256) return false;
+  bridgeTokens.set(url, token.trim());
+  return true;
 }
 
-export function hasBridgeAuthToken(): boolean {
-  return activeBridgeAuthToken.length > 0;
+export function clearBridgeAuthTokens() {
+  bridgeTokens.clear();
 }
 
-export function buildBridgeAuthHandshake(token: string = activeBridgeAuthToken): {
+export function buildBridgeAuthHandshake(token: string): {
   type: 'auth';
   token: string;
   protocolVersion: string;
@@ -348,7 +352,8 @@ export function subscribeSystemTelemetry(
   reconnectDelayMs: number = RECONNECT_INTERVAL_MS
 ): () => void {
   const validUrl = normalizeWsUrl(endpointUrl);
-  if (!validUrl) {
+  const handshake = buildBridgeAuthHandshake(bridgeTokens.get(validUrl) ?? '');
+  if (!validUrl || !handshake) {
     callbacks.onBridgeReady?.(null);
     callbacks.onStatusChange?.(false);
     return () => {
@@ -486,22 +491,31 @@ export function subscribeSystemTelemetry(
 
     socket = ws;
 
+    let authenticated = false;
     ws.onopen = () => {
       if (disposed || socket !== ws) return;
-      const handshake = buildBridgeAuthHandshake();
-      if (handshake) {
-        try {
-          ws.send(JSON.stringify(handshake));
-        } catch {
-          callbacks.onError?.('Could not send PC bridge auth handshake.');
-        }
+      try {
+        ws.send(JSON.stringify(handshake));
+      } catch {
+        ws.close();
       }
-      callbacks.onBridgeReady?.(agentHandle);
-      emitStatus(true);
     };
 
     ws.onmessage = (event: MessageEvent) => {
       if (disposed || socket !== ws) return;
+      if (!authenticated) {
+        try {
+          const auth = JSON.parse(event.data);
+          if (auth.type !== 'auth_result' || auth.ok !== true) throw new Error();
+          authenticated = true;
+          callbacks.onBridgeReady?.(agentHandle);
+          emitStatus(true);
+        } catch {
+          callbacks.onError?.('PC authentication failed. Verify the device token.');
+          ws.close(1000, 'Authentication failed');
+        }
+        return;
+      }
       const voiceResult = parseVoiceBridgeResult(event.data);
       if (voiceResult) {
         const pending = pendingVoiceCommands.get(voiceResult.id);

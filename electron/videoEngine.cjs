@@ -4,7 +4,7 @@
  * Security controls:
  *   - Uses child_process.spawn with explicit arg arrays and shell: false ONLY
  *   - Sanitizes overlay text and validates all numeric/enum parameters
- *   - Confines rendered output strictly inside app.getPath('downloads')
+ *   - Uses Downloads or a folder picked in an OS dialog
  *   - Accepts source files only from native open-dialog selection or safe user folders
  *   - Emits real FFmpeg stderr progress (time= / Duration:) with zero fake progress
  */
@@ -77,11 +77,11 @@ function parseTimeSeconds(line, prefixRegex) {
 }
 
 function detectFfmpeg() {
-  // 1. Prefer bundled ffmpeg-static (handles Electron asar.unpacked path)
+  // 1. Prefer bundled @ffmpeg-installer/ffmpeg (handles Electron asar.unpacked path)
   try {
-    const rawPath = require('ffmpeg-static');
+    const rawPath = require('@ffmpeg-installer/ffmpeg').path;
     if (typeof rawPath === 'string' && rawPath.length > 0) {
-      const unpacked = rawPath.includes('app.asar')
+      const unpacked = rawPath.includes('app.asar' + path.sep)
         ? rawPath.replace('app.asar', 'app.asar.unpacked')
         : rawPath;
       if (fs.existsSync(unpacked)) {
@@ -133,7 +133,41 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
   let activeJobId = null;
   const userPickedPaths = new Set();
 
+  const folderSetting = path.join(app.getPath('userData'), 'video-output.json');
+  let selectedFolder = '';
+  try {
+    const saved = JSON.parse(fs.readFileSync(folderSetting, 'utf8'));
+    if (typeof saved === 'string' && path.isAbsolute(saved)) selectedFolder = saved;
+  } catch { /* Use Downloads until a folder has been picked. */ }
+
+  async function pickOutputFolder() {
+    const result = await dialog.showOpenDialog(getMainWindow(), {
+      title: 'Choose where MIKI saves videos', defaultPath: getDownloadsDir(),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const dir = path.resolve(result.filePaths[0]);
+    fs.accessSync(dir, fs.constants.W_OK);
+    fs.writeFileSync(folderSetting, JSON.stringify(dir));
+    selectedFolder = dir;
+    return getStatus();
+  }
+
+  async function saveWebm({ bytes, title, resolution, aspect }) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 4 || bytes.length > 1024 ** 3 ||
+        Buffer.from(bytes.subarray(0, 4)).toString('hex') !== '1a45dfa3') {
+      return { ok: false, output: 'Invalid WebM or file exceeds 1 GB.' };
+    }
+    const filename = buildSafeFilename(title,
+      Object.hasOwn(RESOLUTION_TABLE, resolution) ? resolution : '1080p',
+      ['portrait', 'square'].includes(aspect) ? aspect : 'landscape', 'webm');
+    const outputPath = resolveOutputInDownloads(filename);
+    await fs.promises.writeFile(outputPath, bytes, { flag: 'wx' });
+    return { ok: true, data: { filename, outputPath }, output: 'Video saved.' };
+  }
+
   function getDownloadsDir() {
+    if (selectedFolder) return selectedFolder;
     try {
       return path.resolve(app.getPath('downloads'));
     } catch {
@@ -148,7 +182,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     }
     const baseName = path.basename(String(filename || 'miki-video.mp4'));
     const resolved = path.resolve(downloadsDir, baseName);
-    if (!resolved.startsWith(downloadsDir + path.sep)) {
+    if (path.dirname(resolved) !== downloadsDir) {
       return null;
     }
     return resolved;
@@ -260,7 +294,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       return {
         ok: false,
         output:
-          'FFmpeg not found on this PC. Install ffmpeg-static during desktop packaging or add ffmpeg to Windows PATH.',
+          'FFmpeg not found on this PC. Install @ffmpeg-installer/ffmpeg during desktop packaging or add ffmpeg to Windows PATH.',
       };
     }
 
@@ -286,7 +320,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     );
     const outputPath = resolveOutputInDownloads(filename);
     if (!outputPath) {
-      return { ok: false, output: 'Blocked: invalid output path outside Downloads.' };
+      return { ok: false, output: 'Blocked: invalid output path outside the output folder.' };
     }
 
     const fps = Math.round(clampNum(spec.fps, 15, 60, 30));
@@ -457,7 +491,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
             engine: 'ffmpeg',
             status: 'completed',
             progress: 100,
-            stage: `Saved ${filename} to Downloads`,
+            stage: `Saved ${filename}`,
             resolution,
             aspect,
             filename,
@@ -465,7 +499,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
           });
           resolve({
             ok: true,
-            output: `Saved ${filename} to Downloads.`,
+            output: `Saved ${filename}.`,
             data: { outputPath, filename, jobId },
           });
         } else {
@@ -510,7 +544,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     const filename = buildSafeFilename(spec.outputFilename || spec.title, resolution, aspect, 'mp4');
     const outputPath = resolveOutputInDownloads(filename);
     if (!outputPath) {
-      return { ok: false, output: 'Blocked: invalid output path outside Downloads.' };
+      return { ok: false, output: 'Blocked: invalid output path outside the output folder.' };
     }
 
     const jobId = `rm-${crypto.randomUUID().slice(0, 8)}`;
@@ -594,7 +628,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
         engine: 'remotion',
         status: 'completed',
         progress: 100,
-        stage: `Saved ${filename} to Downloads`,
+        stage: `Saved ${filename}`,
         resolution,
         aspect,
         filename,
@@ -602,7 +636,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       });
       return {
         ok: true,
-        output: `Saved ${filename} to Downloads.`,
+        output: `Saved ${filename}.`,
         data: { outputPath, filename, jobId },
       };
     } catch (err) {
@@ -625,8 +659,8 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
   function revealOutput(outputPath) {
     const downloadsDir = getDownloadsDir();
     const resolved = path.resolve(String(outputPath || ''));
-    if (!resolved.startsWith(downloadsDir + path.sep) || !fs.existsSync(resolved)) {
-      return { ok: false, output: 'File not found inside Downloads folder.' };
+    if (path.dirname(resolved) !== downloadsDir || !fs.existsSync(resolved)) {
+      return { ok: false, output: 'File not found inside the output folder.' };
     }
     shell.showItemInFolder(resolved);
     return { ok: true, output: 'Opened in Explorer.' };
@@ -640,9 +674,10 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     if (!ff.available || !ff.path) {
       return { ok: false, output: 'Bundled FFmpeg binary not available for MP4 conversion.' };
     }
-    const webmBase64 = typeof payload?.webmBase64 === 'string' ? payload.webmBase64 : '';
-    if (!webmBase64) {
-      return { ok: false, output: 'Empty video buffer received.' };
+    const bytes = payload?.bytes;
+    if (!(bytes instanceof Uint8Array) || bytes.length < 100 ||
+        Buffer.from(bytes.subarray(0, 4)).toString('hex') !== '1a45dfa3') {
+      return { ok: false, output: 'Invalid WebM recording.' };
     }
     const resolution = Object.prototype.hasOwnProperty.call(RESOLUTION_TABLE, payload.resolution)
       ? payload.resolution
@@ -652,18 +687,15 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     const dims = resolveDimensions(resolution, aspect);
     const fps = Math.round(clampNum(payload.fps, 15, 60, 30));
     const expectedSec = clampNum(payload.durationSec, 1, 900, 8);
-    const musicVolume = clampNum(payload.musicVolume, 0, 1, 0.15);
     const muteAudio = Boolean(payload.muteAudio);
     const filename = buildSafeFilename(payload.outputFilename || payload.title || 'topic-video', resolution, aspect, 'mp4');
     const outputPath = resolveOutputInDownloads(filename);
     if (!outputPath) {
-      return { ok: false, output: 'Blocked: invalid output path outside Downloads.' };
+      return { ok: false, output: 'Blocked: invalid output path outside the output folder.' };
     }
 
     const jobId = `mp4-${crypto.randomUUID().slice(0, 8)}`;
     const tmpWebm = path.join(os.tmpdir(), `miki-src-${jobId}.webm`);
-    let tmpVoice = null;
-    let tmpMusic = null;
     const tempFiles = [tmpWebm];
 
     const cleanupTmp = () => {
@@ -677,27 +709,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     };
 
     try {
-      const buf = Buffer.from(webmBase64, 'base64');
-      if (buf.length < 100) {
-        return { ok: false, output: 'Recorded WebM buffer is too small.' };
-      }
-      fs.writeFileSync(tmpWebm, buf);
-
-      if (!muteAudio && typeof payload.voiceBase64 === 'string' && payload.voiceBase64.length > 200) {
-        const ext = String(payload.voiceMimeType || '').includes('mpeg') ? 'mp3' : 'wav';
-        tmpVoice = path.join(os.tmpdir(), `miki-voice-${jobId}.${ext}`);
-        const cleanVoice = payload.voiceBase64.includes(',') ? payload.voiceBase64.split(',', 2)[1] : payload.voiceBase64;
-        fs.writeFileSync(tmpVoice, Buffer.from(cleanVoice, 'base64'));
-        tempFiles.push(tmpVoice);
-      }
-
-      if (!muteAudio && typeof payload.musicBase64 === 'string' && payload.musicBase64.length > 200) {
-        const ext = String(payload.musicMimeType || '').includes('mpeg') ? 'mp3' : 'wav';
-        tmpMusic = path.join(os.tmpdir(), `miki-music-${jobId}.${ext}`);
-        const cleanMusic = payload.musicBase64.includes(',') ? payload.musicBase64.split(',', 2)[1] : payload.musicBase64;
-        fs.writeFileSync(tmpMusic, Buffer.from(cleanMusic, 'base64'));
-        tempFiles.push(tmpMusic);
-      }
+      await fs.promises.writeFile(tmpWebm, bytes, { flag: 'wx' });
     } catch (err) {
       cleanupTmp();
       return { ok: false, output: err instanceof Error ? err.message : 'Failed to write temp media files.' };
@@ -715,64 +727,10 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       filename,
     });
 
-    const args = ['-y', '-hide_banner', '-loglevel', 'info', '-i', tmpWebm];
-    if (tmpVoice) {
-      args.push('-i', tmpVoice);
-    }
-    if (tmpMusic) {
-      args.push('-stream_loop', '-1', '-i', tmpMusic);
-    }
-
+    const args = ['-n', '-hide_banner', '-loglevel', 'info', '-f', 'matroska', '-i', tmpWebm];
     const vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=#040914,setsar=1,fps=${fps}`;
 
-    if (tmpVoice && tmpMusic) {
-      args.push(
-        '-filter_complex',
-        `[0:v]${vf}[v];[1:a]volume=1.0,aformat=channel_layouts=stereo[va];[2:a]volume=${musicVolume.toFixed(2)},aformat=channel_layouts=stereo[ma];[va][ma]amix=inputs=2:duration=first:dropout_transition=2[aout]`,
-        '-map',
-        '[v]',
-        '-map',
-        '[aout]',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-ac',
-        '2',
-        '-shortest'
-      );
-    } else if (tmpVoice) {
-      args.push(
-        '-vf',
-        vf,
-        '-map',
-        '0:v:0',
-        '-map',
-        '1:a:0',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-ac',
-        '2'
-      );
-    } else if (tmpMusic) {
-      args.push(
-        '-filter_complex',
-        `[0:v]${vf}[v];[1:a]volume=${musicVolume.toFixed(2)},aformat=channel_layouts=stereo[aout]`,
-        '-map',
-        '[v]',
-        '-map',
-        '[aout]',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-ac',
-        '2',
-        '-shortest'
-      );
-    } else if (muteAudio) {
+    if (muteAudio) {
       args.push('-vf', vf, '-an');
     } else {
       // Preserve any audio embedded in the WebM source (no forced -an!)
@@ -845,13 +803,13 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
             engine: 'ffmpeg',
             status: 'completed',
             progress: 100,
-            stage: `Saved ${filename} to Downloads`,
+            stage: `Saved ${filename}`,
             resolution,
             aspect,
             filename,
             outputPath,
           });
-          resolve({ ok: true, output: `Saved ${filename} to Downloads.`, data: { outputPath, filename, jobId } });
+          resolve({ ok: true, output: `Saved ${filename}.`, data: { outputPath, filename, jobId } });
         } else {
           const msg = `FFmpeg MP4 failed (code ${code}). ${stderrTail.slice(-180).trim()}`;
           emitProgress({ id: jobId, engine: 'ffmpeg', status: 'error', progress: 0, stage: msg, error: msg, resolution, aspect });
@@ -863,6 +821,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
 
   return {
     getStatus,
+    pickOutputFolder, saveWebm,
     pickSourceVideo,
     renderFfmpeg,
     renderRemotionNative,
@@ -872,4 +831,4 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
   };
 }
 
-module.exports = { createVideoEngine };
+module.exports = { createVideoEngine, detectFfmpeg };

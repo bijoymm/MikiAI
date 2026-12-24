@@ -1026,9 +1026,7 @@ export async function dispatchAgentCommand(
       return {
         ok: true,
         agent: 'coding',
-        modelUsed: hydrogen.providerUsed.toLowerCase().includes('hydrogen')
-          ? hydrogen.providerUsed
-          : `Gemini 4 Hydrogen (${hydrogen.providerUsed})`,
+        modelUsed: hydrogen.providerUsed,
         summary: hydrogen.reply,
       };
     } catch (err) {

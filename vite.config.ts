@@ -10,7 +10,7 @@ const pkg = JSON.parse(
 const appVersion = typeof pkg.version === 'string' ? pkg.version : '1.0.0';
 const versionParts = appVersion.split('.').map((n) => parseInt(n, 10) || 0);
 const appVersionCode =
-  versionParts[0] * 100 + versionParts[1] * 10 + (versionParts[2] ?? 0);
+  versionParts[0] * 10000000 + versionParts[1] * 100000 + (versionParts[2] ?? 0);
 
 export default defineConfig(() => {
   return {
@@ -32,8 +32,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});

@@ -1,0 +1,367 @@
+/**
+ * MIKI AI Assistant — Cloudflare Worker Cloud Backend
+ * Required: GEMINI_API_KEY, SUPABASE_URL, SUPABASE_ANON_KEY, MIKI_OPERATOR_ID
+ * Optional PC registration secret: MIKI_BRIDGE_TOKEN. Never use the PC WebSocket password here.
+ * WebSocket /live -> authenticated Gemini Live proxy
+ * Optional KV Binding (if you use /register-pc): MIKI_KV
+ * Endpoints:
+ *   POST /           -> general chat fallback (gemini-3.5-flash-lite / gemini-helium)
+ *   POST /script     -> video storyboard / coding (gemini-3.5-flash-lite / gemini-4-hydrogen)
+ *   POST /tts        -> Gemini TTS WAV (gemini-3.8-flash-lite-tts)
+ *   POST /media      -> Image (gemini-3.1-flash-lite-image)
+ *   GET  /pc-urls    -> registered PC bridge URLs
+ *   POST /register-pc -> register PC bridge URL
+ *   GET  /news       -> basic status
+ */
+
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const ALLOWED_ORIGIN = "*";
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+function extractText(interaction) {
+  if (typeof interaction?.output_text === "string" && interaction.output_text.trim()) {
+    return interaction.output_text;
+  }
+  const parts = [];
+  for (const step of interaction?.steps || []) {
+    if (step?.type === "model_output") {
+      for (const block of step?.content || []) {
+        if (block?.type === "text" && block.text) parts.push(block.text);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function extractBinaryOutput(interaction, targetType) {
+  const conv = targetType === "image" ? interaction?.output_image : interaction?.output_audio;
+  if (conv?.data) {
+    return {
+      data: conv.data,
+      mimeType: conv.mime_type || (targetType === "image" ? "image/png" : "audio/wav"),
+    };
+  }
+  for (const step of interaction?.steps || []) {
+    if (step?.type === "model_output") {
+      for (const block of step?.content || []) {
+        if (block?.type === targetType && block.data) {
+          return {
+            data: block.data,
+            mimeType: block.mime_type || (targetType === "image" ? "image/png" : "audio/wav"),
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function isOperator(authorization, env) {
+  if (!authorization?.startsWith("Bearer ") || !env.MIKI_OPERATOR_ID ||
+      !env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) return false;
+  try {
+    const endpoint = new URL("/auth/v1/user", env.SUPABASE_URL);
+    if (endpoint.protocol !== "https:") return false;
+    const res = await fetch(endpoint, {
+      headers: { Authorization: authorization, apikey: env.SUPABASE_ANON_KEY },
+      redirect: "error", signal: AbortSignal.timeout(6000),
+    });
+    return res.ok && (await res.json()).id === env.MIKI_OPERATOR_ID;
+  } catch {
+    return false;
+  }
+}
+
+function openLiveSession(url, env) {
+  const [client, socket] = Object.values(new WebSocketPair());
+  const voiceName = url.searchParams.get("voice") === "Charon" ? "Charon" : "Aoede";
+  let upstream;
+  let state = "auth";
+  const stop = (code, reason) => {
+    if (state === "closed") return;
+    state = "closed";
+    clearTimeout(timeout);
+    if (socket.readyState === 1) socket.close(code, reason);
+    if (upstream?.readyState === 1) upstream.close(1000, "Session ended");
+  };
+  const timeout = setTimeout(() => stop(1008, "Setup timed out"), 20000);
+  socket.accept();
+  socket.addEventListener("close", () => stop(1000, "Closed"));
+  socket.addEventListener("error", () => stop(1011, "Connection failed"));
+  socket.addEventListener("message", async ({ data }) => {
+    try {
+      if (typeof data !== "string" || data.length > 256000) return stop(1009, "Invalid frame");
+      const message = JSON.parse(data);
+      if (state === "ready") {
+        if (message.setup || message.token || !(message.clientContent || message.realtimeInput || message.toolResponse)) {
+          return stop(1008, "Unexpected frame");
+        }
+        upstream.send(data);
+        return;
+      }
+      if (state !== "auth" || message.type !== "auth") return stop(1008, "Authentication required");
+      state = "connecting";
+      if (!await isOperator("Bearer " + message.token, env)) return stop(1008, "Sign in as operator");
+      if (state === "closed") return;
+      const endpoint = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+      const res = await fetch(endpoint, {
+        headers: { Upgrade: "websocket", "x-goog-api-key": env.GEMINI_API_KEY },
+        redirect: "error", signal: AbortSignal.timeout(10000),
+      });
+      upstream = res.webSocket;
+      if (!upstream) return stop(1011, "Gemini Live unavailable");
+      upstream.accept();
+      if (state === "closed") return upstream.close(1000, "Client left");
+      upstream.binaryType = "arraybuffer";
+      upstream.addEventListener("message", (event) => {
+        try {
+          const frame = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
+          if (JSON.parse(frame).setupComplete) {
+            clearTimeout(timeout);
+            state = "ready";
+          }
+          if (socket.readyState === 1) socket.send(frame);
+        } catch { stop(1011, "Invalid upstream frame"); }
+      });
+      upstream.addEventListener("error", () => stop(1011, "Gemini Live failed"));
+      upstream.addEventListener("close", () => stop(1000, "Gemini Live closed"));
+      upstream.send(JSON.stringify({ setup: {
+        model: "models/" + (env.GEMINI_LIVE_MODEL || "gemini-4-live"),
+        generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } },
+        inputAudioTranscription: {}, outputAudioTranscription: {},
+        systemInstruction: { parts: [{ text: "You are MIKI. Respond in the user's language. Only call tools for explicit user requests. Never report a PC action as completed without a successful tool result. For topic videos use agent app, action create_video, prompt the exact user words including the topic. Send every subsequent answer, correction or cancellation to the same action. Ask the user the returned question exactly. Never invent missing format, length or style. Report started separately from saved." }] },
+        tools: [{ functionDeclarations: [{
+          name: "run_agent", description: "Request an action from the MIKI dashboard.",
+          parameters: { type: "OBJECT", required: ["agent", "action", "prompt"], properties: {
+            agent: { type: "STRING", enum: ["coding","research","browser","task","memory","system","app"] },
+            action: { type: "STRING", description: "For system use open_app, list_files, list_windows, focus_window, pc_control or telemetry." },
+            prompt: { type: "STRING", description: "Action target, e.g. notepad, downloads or volume_up." },
+            url: { type: "STRING" },
+          } },
+        }] }],
+      } }));
+    } catch { stop(1011, "Live connection failed"); }
+  });
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+async function callGeminiInteraction(apiKey, body) {
+  const res = await fetch(GEMINI_BASE, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({ store: false, ...body }),
+    signal: AbortSignal.timeout(120000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: data?.error?.message || `Gemini API HTTP ${res.status}`,
+    };
+  }
+  return { ok: true, status: 200, data };
+}
+
+function pickAspectRatio(width, height) {
+  const w = Number(width) || 1280;
+  const h = Number(height) || 720;
+  if (h > w * 1.15) return "9:16";
+  if (w > h * 1.15) return "16:9";
+  return "1:1";
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    // Lightweight health / PC discovery routes
+    if (path === "/health") {
+      return jsonResponse({
+        ok: true,
+        service: "miki-cloud-fallback",
+        hasApiKey: Boolean(env.GEMINI_API_KEY),
+        operatorConfigured: Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY && env.MIKI_OPERATOR_ID),
+        liveProtocol: 1,
+      });
+    }
+
+    if (path === "/news" && request.method === "GET") {
+      return jsonResponse({ ok: true, items: [] });
+    }
+    if (path === "/live") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return jsonResponse({ error: "WebSocket required" }, 426);
+      if (!env.GEMINI_API_KEY) return jsonResponse({ error: "Live unavailable" }, 503);
+      return openLiveSession(url, env);
+    }
+    if (path === "/register-pc" && request.method === "POST") {
+      if (!env.MIKI_BRIDGE_TOKEN || request.headers.get("Authorization") !== "Bearer " + env.MIKI_BRIDGE_TOKEN) {
+        return jsonResponse({ ok: false, error: "Registration denied." }, 403);
+      }
+      if (!env.MIKI_KV) return jsonResponse({ ok: false, error: "Missing MIKI_KV binding." }, 503);
+      const body = await request.json().catch(() => null);
+      if (!["home", "office"].includes(body?.device) || typeof body.url !== "string" ||
+          !/^wss:\/\/[a-z0-9-]+\.trycloudflare\.com\/?$/.test(body.url)) {
+        return jsonResponse({ ok: false, error: "Invalid device or tunnel URL." }, 400);
+      }
+      await env.MIKI_KV.put("pc:" + body.device, body.url, { expirationTtl: 86400 });
+      return jsonResponse({ ok: true });
+    }
+    if (path === "/operator" && request.method === "GET") {
+      return await isOperator(request.headers.get("Authorization"), env)
+        ? jsonResponse({ id: env.MIKI_OPERATOR_ID })
+        : jsonResponse({ error: "Operator sign-in required" }, 401);
+    }
+    const registry = path === "/pc-urls" && request.method === "GET";
+    if (!registry && request.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
+    if (!registry && !["/", "/script", "/media", "/tts"].includes(path)) return jsonResponse({ error: "Not found." }, 404);
+    if (!await isOperator(request.headers.get("Authorization"), env)) {
+      return jsonResponse({ ok: false, error: "Operator login required." }, 401);
+    }
+    if (registry) {
+      if (!env.MIKI_KV) return jsonResponse({ ok: true });
+      const [home, office] = await Promise.all(["home", "office"].map(device => env.MIKI_KV.get("pc:" + device)));
+      return jsonResponse({ ok: true, home, office });
+    }
+
+    const apiKey = env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return jsonResponse(
+        { ok: false, error: "GEMINI_API_KEY secret is not configured in Cloudflare Worker." },
+        500
+      );
+    }
+
+    let payload = {};
+    try {
+      payload = await request.json();
+    } catch {
+      return jsonResponse({ ok: false, error: "Invalid JSON body." }, 400);
+    }
+
+    // 1) POST /tts -> Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts)
+    if (path === "/tts") {
+      const text = String(payload?.text || "").trim().slice(0, 4000);
+      if (!text) return jsonResponse({ ok: false, error: "Missing text." }, 400);
+
+      const language = String(payload?.language || "bn").toLowerCase();
+      const langCode = language === "bn" ? "bn-BD" : "en-US";
+      const model = String(payload?.model || "gemini-3.8-flash-lite-tts");
+
+      const result = await callGeminiInteraction(apiKey, {
+        model,
+        input: [{ type: "user_input", content: [{
+          type: "text", text,
+          annotations: [{ type: "speech_metadata", style: "Natural, warm and clear narration in " + langCode }],
+        }] }],
+        response_format: { type: "audio" },
+        generation_config: { speech_config: [{ voice: "Kore" }] },
+      });
+
+      if (!result.ok) {
+        return jsonResponse({ ok: false, error: result.error }, result.status);
+      }
+      const audio = extractBinaryOutput(result.data, "audio");
+      if (!audio) {
+        return jsonResponse({ ok: false, error: "Gemini TTS returned no audio." }, 502);
+      }
+      return jsonResponse({
+        ok: true,
+        audioBase64: audio.data,
+        mimeType: audio.mimeType,
+        engine: model,
+      });
+    }
+
+    // 2) POST /media -> Image (gemini-3.1-flash-lite-image)
+    if (path === "/media") {
+      const kind = String(payload?.kind || "image").toLowerCase();
+      const prompt = String(payload?.prompt || "").trim().slice(0, 1200);
+      if (!prompt) return jsonResponse({ ok: false, error: "Missing prompt." }, 400);
+
+      if (kind !== "image") return jsonResponse({ ok: false, error: "Expected an image request." }, 400);
+      const imageModel = String(payload?.model || "gemini-3.1-flash-lite-image");
+      const result = await callGeminiInteraction(apiKey, {
+        model: imageModel,
+        input: prompt,
+        response_format: {
+          type: "image",
+          aspect_ratio: pickAspectRatio(payload?.width, payload?.height),
+        },
+      });
+      if (!result.ok) {
+        return jsonResponse({ ok: false, error: result.error }, result.status);
+      }
+      const img = extractBinaryOutput(result.data, "image");
+      if (!img) {
+        return jsonResponse({ ok: false, error: "Image model returned no image." }, 502);
+      }
+      return jsonResponse({
+        ok: true,
+        imageBase64: img.data,
+        mimeType: img.mimeType,
+        engine: imageModel,
+      });
+    }
+
+    // 3) POST /script & POST / -> Script, Coding & Chat fallback
+    const prompt = String(payload?.prompt || payload?.message || "").trim();
+    if (!prompt) return jsonResponse({ ok: false, error: "Missing prompt." }, 400);
+
+    const preferred = typeof payload?.preferredModel === "string" && /^gemini-[a-z0-9.-]+$/.test(payload.preferredModel)
+      ? payload.preferredModel : null;
+    const requestedModel = String(
+      payload?.model || preferred || (path === "/script" ? "gemini-3.5-flash-lite" : "gemini-helium")
+    );
+    const body = {
+      model: requestedModel,
+      input: prompt,
+    };
+    if (payload?.system) {
+      body.system_instruction = String(payload.system);
+    }
+    if (payload?.json) {
+      body.response_format = { type: "text", mime_type: "application/json" };
+    }
+
+    const result = await callGeminiInteraction(apiKey, body);
+    if (!result.ok) {
+      return jsonResponse({ ok: false, error: result.error }, result.status);
+    }
+    const text = extractText(result.data);
+    if (!text) return jsonResponse({ ok: false, error: 'Empty model response.' }, 502);
+    return jsonResponse({
+      ok: true,
+      text,
+      reply: text,
+      output_text: text,
+      providerUsed: requestedModel,
+      model: requestedModel,
+    });
+  },
+};

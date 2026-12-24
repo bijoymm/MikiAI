@@ -671,7 +671,7 @@ export function VoiceLockModal({
           </button>
           <button
             type="button"
-            disabled={controlsProtected}
+            disabled={controlsProtected || !state.profile || !hasExistingPin}
             onClick={() => onUpdateState({ ...state, guestMode: !state.guestMode })}
             className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-colors disabled:opacity-40 ${
               state.guestMode
@@ -680,7 +680,7 @@ export function VoiceLockModal({
             }`}
           >
             <Users className="h-4 w-4" />
-            {state.guestMode ? 'Guest Mode: ON' : 'Allow Other Voices'}
+            {state.guestMode ? 'Guest chat only' : 'Allow guest chat'}
           </button>
         </div>
 
