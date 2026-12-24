@@ -102,3 +102,26 @@ test('operator verification allows only the configured Supabase subject', async 
   assert.equal((await check('guest')).status,401);
   assert.deepEqual(await (await check('ok')).json(),{id:'owner'});
 });
+
+test('Omni route requires a session, approval and 3–15 seconds, never forwards supplied raw audio',async t=>{
+  let generated=0;
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    if (String(url).includes('/auth/v1/user')) return Response.json({id:'owner'});
+    const body=JSON.parse(init.body);
+    assert.equal(body.model,'gemini-omni-1.2-flash');
+    assert.equal(body.response_format.duration,'8s');
+    assert.equal(body.response_format.aspect_ratio,'9:16');
+    assert.equal(init.body.includes('private-example'),false);
+    assert.equal(body.store,false);
+    generated++;
+    return Response.json({steps:[{type:'model_output',content:[{type:'video',data:'mp4',mime_type:'video/mp4'}]}]});
+  });
+  const payload={imageBase64:'AAA',mimeType:'image/png',seconds:8,prompt:'Wave',dialogue:'Hello',portrait:true,
+    approved:true,audioBase64:'private-example'};
+  const send=extra=>worker.fetch(request('/video','valid',{...payload,...extra}),env);
+  assert.equal((await worker.fetch(request('/video',null,payload),env)).status,401);
+  assert.equal((await send({approved:false})).status,400);
+  assert.equal((await send({seconds:16})).status,400);
+  assert.equal((await (await send({})).json()).videoBase64,'mp4');
+  assert.equal(generated,1);
+});

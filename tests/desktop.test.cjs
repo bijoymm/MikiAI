@@ -104,3 +104,18 @@ test('video folder is selected in the main process and persists across launches'
   assert.equal(path.dirname(result.data.outputPath),h.root);
   assert.equal(fs.statSync(result.data.outputPath).size,4);
 });
+
+test('ComfyUI sends 5B action or audio-conditioned 14B Wan to a fixed H.264 output',()=>{
+  const {makeWorkflow}=require('../electron/comfyVideo.cjs');
+  const cfg={image:'i.png',portrait:true,prompt:'Wave',seconds:5};
+  const action=makeWorkflow(cfg);
+  const dialogue=makeWorkflow({...cfg,audio:'a.wav'});
+  assert.equal(action[11].class_type,'Wan22ImageToVideoLatent');
+  assert.equal(action[11].inputs.length,121);
+  assert.equal(action[14].inputs.audio,undefined);
+  assert.equal(dialogue[11].class_type,'WanSoundImageToVideo');
+  assert.equal(dialogue[11].inputs.length,81);
+  assert.equal(dialogue[8].inputs.audio,'a.wav');
+  assert.equal(dialogue[15].inputs['format.codec'],'h264');
+  assert.deepEqual(dialogue[14].inputs.audio,['8',0]);
+});

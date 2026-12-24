@@ -11,7 +11,7 @@ export type VoiceEnginePreference = 'local-cloned' | 'cloud-tts';
 export type VisualStyleKey = 'pixar-3d' | 'realistic' | 'motion-graphics';
 export type VideoLanguageKey = 'bn' | 'en';
 
-export const MAX_VIDEO_DURATION_SEC = 900; // 15 minutes unlimited-length support
+export const MAX_VIDEO_DURATION_SEC = 900; // Maximum length of a single export
 export const DEFAULT_MUSIC_VOLUME = 0.15;
 
 export interface VoiceSynthesisResult {
@@ -69,6 +69,9 @@ export interface HybridAdapters {
     model?: string;
     json?: boolean;
   }) => Promise<{ ok: boolean; text?: string; model?: string; error?: string }>;
+  localComfyVideo?: (payload: {
+    imageBase64: string; mimeType: string; prompt: string; seconds: number; portrait: boolean; audioBase64?: string;
+  }) => Promise<{ok:boolean; videoBase64?:string; error?:string}>;
   localComfyImage?: (payload: {
     prompt: string;
     width?: number;
@@ -83,7 +86,7 @@ export interface HybridAdapters {
   }>;
 }
 
-function getDefaultAdapters(): Required<Pick<HybridAdapters, 'workerBaseUrl' | 'fetchImpl'>> &
+export function getDefaultAdapters(): Required<Pick<HybridAdapters, 'workerBaseUrl' | 'fetchImpl'>> &
   Omit<HybridAdapters, 'workerBaseUrl' | 'fetchImpl'> {
   const bridge = typeof window !== 'undefined' ? window.mikiDesktop?.engines : undefined;
   return {
@@ -92,6 +95,7 @@ function getDefaultAdapters(): Required<Pick<HybridAdapters, 'workerBaseUrl' | '
     localVoiceTts: bridge?.localVoiceTts,
     localOllamaGenerate: bridge?.localOllamaGenerate,
     localComfyImage: bridge?.localComfyImage,
+    localComfyVideo: bridge?.localComfyVideo,
   };
 }
 
@@ -340,7 +344,7 @@ export async function generateSceneVisualHybrid(
     cloudErr = err instanceof Error ? err.message : 'Cloud /media unreachable';
   }
 
-  // 2. Local RTX 4060 Fallback: ComfyUI Flux.1 Schnell FP8
+  // 2. Local ComfyUI with the installed checkpoint
   if (adapters.localComfyImage) {
     try {
       const localImg = await adapters.localComfyImage({
@@ -358,7 +362,7 @@ export async function generateSceneVisualHybrid(
           mimeType,
           engine: 'local-comfyui-flux',
           fallbackUsed: true,
-          note: `ComfyUI Flux.1 Schnell fallback used (${cloudErr || 'cloud limit'}).`,
+          note: `ComfyUI fallback used (${cloudErr || 'cloud limit'}).`,
         };
       }
     } catch {
@@ -371,7 +375,7 @@ export async function generateSceneVisualHybrid(
     mimeType: 'image/png',
     engine: 'none',
     fallbackUsed: true,
-    note: `Visual image unavailable (${cloudErr || 'no provider'}) — keeping animated motion template.`,
+    note: `Visual image unavailable (${cloudErr || 'no provider'}).`,
   };
 }
 
@@ -387,6 +391,7 @@ export async function generateStoryboardHybrid(
     durationSec: number;
     codingMode?: boolean;
     preferredTheme?: VideoThemeKey;
+    direction?: string;
   },
   customAdapters?: HybridAdapters
 ): Promise<ScriptGenerationResult> {
@@ -397,7 +402,7 @@ export async function generateStoryboardHybrid(
 
   const systemPrompt =
     'You are a video storyboard director. Return ONLY valid JSON with keys: title, badgeText, theme (cyber|emerald|violet|amber), scenes (array of objects with label, headline, body, narration, caption, visualPrompt (detailed original composition, consistent character descriptions and setting across frames), visualKind [hero|stats|features|timeline|cta], optional bullets[], optional accentMetric, optional accentLabel).';
-  const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Tell a coherent original story with a beginning, a change and a resolution. Total narration at most ${Math.floor(options.durationSec * 1.8)} words. Write narration and a short caption naturally in ${langLabel}.`;
+  const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Tell a coherent original story with a beginning, a change and a resolution. Total narration at most ${Math.floor(options.durationSec * 1.8)} words. Write narration and a short caption naturally in ${langLabel}. ${options.direction || ""}`;
 
   let cloudError = '';
 
@@ -461,7 +466,7 @@ export async function generateStoryboardHybrid(
             narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
             engine: 'local-ollama-qwen14b',
             fallbackUsed: true,
-            note: `Local Ollama qwen2.5:14b fallback used (${cloudError}).`,
+            note: `Local Ollama ${ollama.model || "Qwen 14B"} fallback used (${cloudError}).`,
           };
         }
       }

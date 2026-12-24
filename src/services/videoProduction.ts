@@ -1,11 +1,16 @@
 import { extractVideoTopic, getVideoDimensions, parseVideoCommandIntent, type VideoProjectSpec } from './videoStudio';
 import {
-  generateSceneVisualHybrid, generateStoryboardHybrid, synthesizeVoiceoverHybrid,
+  generateSceneVisualHybrid, generateStoryboardHybrid, type ScriptGenerationResult,
   type HybridAdapters,
 } from './hybridMediaEngine';
 
+import { animateShot, divideText, timeShots } from './motionClips';
+import { narrate, recordedParts } from './narration';
+
+const lipSync = /lip[ -]?sync|লিপ[ -]?সিঙ্ক|লিপ[ -]?সিংক|ঠোঁট মিলিয়ে/gi;
+const action = /ai acting|live action|ai video|অভিনয়|অভিনয়|চলাফেরা|এআই ভিডিও/gi;
 export type VideoBrief = Partial<Pick<VideoProjectSpec, 'topic' | 'durationSec' | 'aspect' |
-  'visualStyle' | 'outputFormat' | 'resolution' | 'voiceEngine' | 'language' | 'musicMode' | 'muteAudio'>>;
+  'visualStyle' | 'outputFormat' | 'resolution' | 'voiceEngine' | 'language' | 'musicMode' | 'muteAudio' | 'motionMode'>>;
 const numbers: Record<string, number> = {
   এক: 1, দুই: 2, তিন: 3, চার: 4, পাঁচ: 5, ছয়: 6, দশ: 10, পনেরো: 15, বিশ: 20, ত্রিশ: 30,
   চল্লিশ: 40, পঁয়তাল্লিশ: 45, ষাট: 60, ek: 1, dui: 2, tin: 3, dosh: 10, bish: 20, trish: 30,
@@ -38,6 +43,9 @@ export function readVideoBrief(raw: string, previous: VideoBrief = {}) {
   }
   const look = text.match(style)?.at(-1);
   if (look) brief.visualStyle = /cartoon|কার্টুন|animated|3d animation/i.test(look) ? 'pixar-3d' : 'realistic';
+  if (text.match(lipSync)) brief.motionMode = 'dialogue';
+  else if (text.match(action)) brief.motionMode = 'action';
+  else if (/slideshow|স্লাইডশো/.test(text)) brief.motionMode = 'slides';
   if (text.match(cloneWords)) brief.voiceEngine = 'local-cloned';
   if (/cloud (?:voice|tts)|ক্লাউড ভয়েস/i.test(text)) brief.voiceEngine = 'cloud-tts';
   if (/in english|ইংরেজিতে/i.test(text)) brief.language = 'en';
@@ -47,7 +55,7 @@ export function readVideoBrief(raw: string, previous: VideoBrief = {}) {
   if (/auto (?:bg|music)|অটো মিউজিক/i.test(text)) brief.musicMode = 'auto';
   if (/selected (?:bg|music)|আমার মিউজিক/i.test(text)) brief.musicMode = 'selected';
   if (!brief.topic || /(?:topic|টপিক)\s*[:=]/i.test(text)) {
-    const stripped = text.replace(timeUnits, ' ').replace(style, ' ').replace(aspectWords, ' ')
+    const stripped = text.replace(lipSync,' ').replace(action,' ').replace(timeUnits, ' ').replace(style, ' ').replace(aspectWords, ' ')
       .replace(cloneWords, ' ').replace(noMusic, ' ').replace(silent, ' ')
       .replace(/(?:in english|in bangla|ইংরেজিতে|বাংলায়|বাংলায়|আমার মিউজিক|অটো মিউজিক|(?:auto|selected) (?:bg|music)|cloud (?:voice|tts))/gi, ' ')
       .replace(/এম\s*পি\s*(?:ফোর|4)|ওয়েবএম|ওয়েবএম|ফরম্যাটে?|স্টাইলে?|টপিক|তৈরি|নিয়ে|নিয়ে|আমাকে|দিয়ে|বানিয়ে|বানান|উপর|সম্পর্কে|এর\s+জন্য|আরও|\b(?:topic|style|er|upor|korun|toiri|kore|and|for me)\b/gi, ' ');
@@ -87,45 +95,71 @@ export async function produceVideo(
   const check = () => signal.throwIfAborted();
   check();
   if (!topic) throw Error('ভিডিওর বিষয় দিন।');
-  progress('গল্প ও স্ক্রিপ্ট তৈরি হচ্ছে', 2);
-  const story = await generateStoryboardHybrid(topic, { language, durationSec: spec.durationSec }, adapters);
-  check();
-  if (story.engine === 'offline-template') throw Error('AI স্ক্রিপ্ট তৈরি হয়নি। ' + story.note);
-  const dims = getVideoDimensions(spec.resolution, spec.aspect);
-  const scale = Math.min(1, 1280 / Math.max(dims.width, dims.height));
-  const scenes = story.scenes;
-  if (visualStyle !== 'motion-graphics') {
-    for (const [i, scene] of scenes.entries()) {
-      check();
-      progress('ছবি তৈরি হচ্ছে ' + (i + 1) + '/' + scenes.length, 10 + Math.round(65 * i / scenes.length));
-      const image = await generateSceneVisualHybrid(scene, {
-        style: visualStyle, width: Math.round(dims.width * scale), height: Math.round(dims.height * scale),
-      }, adapters);
-      check();
-      if (!image.ok || !image.imageUrl) throw Error('ছবি তৈরি হয়নি। ' + image.note);
-      scene.imageUrl = image.imageUrl;
-    }
+  const moving = spec.motionMode === 'action' || spec.motionMode === 'dialogue';
+  if (moving && visualStyle === 'motion-graphics') throw Error('For AI motion select Realistic or Cartoon.');
+  if (spec.motionMode === 'dialogue' && spec.muteAudio) throw Error('Enable audio for Lip Sync.');
+  if (!Number.isFinite(spec.durationSec) || spec.durationSec < 4 || spec.durationSec > 900) throw Error('Choose 4–900 seconds.');
+  const recorded = spec.motionMode==='dialogue' ? spec.recordedSpeech : undefined;
+  if (recorded && recorded.seconds!==spec.durationSec) throw Error('Set duration to '+recorded.seconds+' seconds to fit the recording.');
+  const nextPart = recorded ? await recordedParts(recorded.url,signal) : undefined;
+  const count = Math.ceil(spec.durationSec / 60);
+  const custom = spec.narrationOverride?.trim();
+  const sections = custom ? divideText(custom,count) : [];
+  const stories: ScriptGenerationResult[] = [];
+  for (let chapter=0;chapter<count;chapter++) {
+    check();
+    progress('গল্প ও স্ক্রিপ্ট '+(chapter+1)+'/'+count, 2+Math.round(8*chapter/count));
+    const previous = stories.at(-1)?.scenes.at(-1);
+    const direction = [
+      count>1 && 'Write part '+(chapter+1)+' of '+count+'. Continue the same original story. Only conclude in the final part.',
+      previous && 'Previous ending: '+previous.narration+' Cast and setting: '+previous.visualPrompt,
+      sections[chapter] && 'Plan visuals for this supplied narration: '+sections[chapter],
+      moving && 'Use only fictional adults. Include detailed action and camera direction in English in each visualPrompt.',
+      spec.motionMode==='dialogue' && 'Narration must be direct dialogue only, one short line per shot. One visible speaking adult facing camera, no narrator.',
+    ].filter(Boolean).join(' ');
+    const result = await generateStoryboardHybrid(topic, {language,durationSec:Math.round(spec.durationSec/count),direction},adapters);
+    check();
+    if (result.engine === 'offline-template') throw Error('AI স্ক্রিপ্ট তৈরি হয়নি। '+result.note);
+    stories.push(result);
   }
-  progress('ভয়েসওভার প্রস্তুত হচ্ছে', 80);
-  const narration = story.narrationScript;
-  if (!spec.muteAudio && narration.length > 4000) throw Error('স্ক্রিপ্ট ৪০০০ অক্ষরের বেশি। দৈর্ঘ্য কমান বা মিউট করে তৈরি করুন।');
-  const voice = spec.muteAudio ? null : await synthesizeVoiceoverHybrid(narration, {
-    language, preference: spec.voiceEngine, speed: 1,
-  }, adapters);
-  check();
-  if (voice && (!voice.ok || !voice.audioUrl)) throw Error(voice.note);
-  const weights = scenes.map(s => Math.max(1, (s.narration || s.caption || s.body).split(/\s+/).length));
-  const sum = weights.reduce((a, b) => a + b, 0);
-  let used = 0;
-  const frames = Math.round(spec.durationSec * spec.fps);
-  scenes.forEach((s, i) => {
-    s.durationInFrames = i === scenes.length - 1 ? frames - used : Math.max(1, Math.round(frames * weights[i] / sum));
-    used += s.durationInFrames;
-  });
-  progress(musicUrl ? 'ব্যাকগ্রাউন্ড অডিও মিক্স হচ্ছে' : 'ব্যাকগ্রাউন্ড অডিও ছাড়া রেন্ডার হচ্ছে', 95);
-  return {
-    ...spec, title: story.title, subtitle: story.subtitle, badgeText: story.badgeText, topic,
-    theme: story.theme, sourcePath: null, sourceName: null, scenes, voiceoverUrl: voice?.audioUrl ?? null,
-    voiceoverBase64: null, voiceoverMimeType: voice?.mimeType, musicUrl, musicBase64: null,
-  };
+  const story = stories[0];
+  const scenes = timeShots(stories.flatMap(s=>s.scenes),spec);
+  if (moving && !spec.muteAudio && custom && custom.split(/\s+/).length>spec.durationSec*3) {
+    throw Error('Choose more time for this narration before creating AI clips.');
+  }
+  const dims = getVideoDimensions(spec.resolution, spec.aspect);
+  const scale = Math.min(1,1280/Math.max(dims.width,dims.height));
+  const narration = custom || stories.map(s=>s.narrationScript).join(' ');
+  const voice = spec.muteAudio || spec.motionMode==='dialogue' ? null :
+    await narrate(narration,language,spec.voiceEngine,signal,(part,total)=>
+      progress('ভয়েসওভার '+part+'/'+total,10+Math.round(10*part/total)),adapters);
+  try {
+    if (visualStyle!=='motion-graphics') for (const [i,scene] of scenes.entries()) {
+      check();
+      const label = ' '+(i+1)+'/'+scenes.length;
+      const pct = 20+Math.round(73*i/scenes.length);
+      progress('ছবি তৈরি হচ্ছে'+label,pct);
+      const image = await generateSceneVisualHybrid(scene, {
+        style:visualStyle,width:Math.round(dims.width*scale),height:Math.round(dims.height*scale),
+      },adapters);
+      check();
+      if (!image.ok || !image.imageUrl) throw Error('ছবি তৈরি হয়নি। '+image.note);
+      if (moving) {
+        progress((spec.motionMode==='dialogue'?'Lip Sync':'AI acting')+label,pct);
+        const part = await nextPart?.(scene.durationInFrames!/spec.fps);
+        Object.assign(scene,await animateShot(scene,spec,image.imageBase64!,image.mimeType,signal,adapters,part));
+        progress((scene.clipProvider==='gemini'?'Gemini Omni':'Local Wan')+label,pct);
+      } else scene.imageUrl=image.imageUrl;
+    }
+    check();
+    progress(musicUrl ? 'ব্যাকগ্রাউন্ড অডিও মিক্স হচ্ছে' : 'রেন্ডার প্রস্তুত',95);
+    return {
+      ...spec,title:story.title,subtitle:story.subtitle,badgeText:story.badgeText,topic,
+      theme:story.theme,sourcePath:null,sourceName:null,scenes,voiceoverUrl:recorded?.url || voice,
+      voiceoverBase64:null,voiceoverMimeType:undefined,musicUrl,musicBase64:null,
+    };
+  } catch (error) {
+    for (const url of [voice,...scenes.map(s=>s.videoUrl)]) if (url?.startsWith('blob:')) URL.revokeObjectURL(url);
+    throw error;
+  }
 }

@@ -8,6 +8,7 @@
  *   POST /           -> general chat fallback (gemini-3.5-flash-lite / gemini-helium)
  *   POST /script     -> video storyboard / coding (gemini-3.5-flash-lite / gemini-4-hydrogen)
  *   POST /tts        -> Gemini TTS WAV (gemini-3.8-flash-lite-tts)
+ *   POST /video     -> Gemini Omni Flash image-to-video and native speech
  *   POST /media      -> Image (gemini-3.1-flash-lite-image)
  *   GET  /pc-urls    -> registered PC bridge URLs
  *   POST /register-pc -> register PC bridge URL
@@ -169,7 +170,7 @@ async function callGeminiInteraction(apiKey, body) {
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify({ store: false, ...body }),
-    signal: AbortSignal.timeout(120000),
+    signal: AbortSignal.timeout(body.model === "gemini-omni-1.2-flash" ? 420000 : 120000),
   });
 
   const data = await res.json().catch(() => ({}));
@@ -208,6 +209,7 @@ export default {
         hasApiKey: Boolean(env.GEMINI_API_KEY),
         operatorConfigured: Boolean(env.SUPABASE_URL && env.SUPABASE_ANON_KEY && env.MIKI_OPERATOR_ID),
         liveProtocol: 1,
+        videoModel: "gemini-omni-1.2-flash",
       });
     }
 
@@ -239,7 +241,7 @@ export default {
     }
     const registry = path === "/pc-urls" && request.method === "GET";
     if (!registry && request.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
-    if (!registry && !["/", "/script", "/media", "/tts"].includes(path)) return jsonResponse({ error: "Not found." }, 404);
+    if (!registry && !["/", "/script", "/media", "/tts", "/video"].includes(path)) return jsonResponse({ error: "Not found." }, 404);
     if (!await isOperator(request.headers.get("Authorization"), env)) {
       return jsonResponse({ ok: false, error: "Operator login required." }, 401);
     }
@@ -264,9 +266,51 @@ export default {
       return jsonResponse({ ok: false, error: "Invalid JSON body." }, 400);
     }
 
+    // Only the operator may submit a billable shot. Never upload cloned audio.
+    if (path === "/video") {
+      const seconds = Number(payload?.seconds);
+      const image = payload?.imageBase64;
+      const prompt = String(payload?.prompt || "").trim();
+      const line = String(payload?.dialogue || "").trim();
+      if (payload?.approved !== true || !Number.isInteger(seconds) || seconds < 3 || seconds > 15 ||
+          !prompt || prompt.length > 2400 || line.length > 700 ||
+          typeof image !== "string" || !image.length || image.length > 10000000 ||
+          !["image/jpeg","image/png","image/webp"].includes(payload?.mimeType)) {
+        return jsonResponse({error:"Invalid or unapproved clip."}, 400);
+      }
+      const instruction = [
+        "Make one continuous cinematic shot with original fictional adult subjects. No celebrities, copyrighted characters, nudity or graphic content. Preserve identity from the reference. No watermarks, text, score, music or singing.",
+        prompt,
+        line ? "Frame the adult speaker's face clearly. Keep mouth, jaw, breath, gestures and expression in natural sync with this exact spoken line in " +
+          (payload.language === "bn" ? "Bengali" : "English") + ". Dialogue only, no other audio. Say exactly " + JSON.stringify(line)
+          : "Silent shot. No speaking or soundtrack. Use lifelike motion, purposeful acting and physically natural camera movement."
+      ].join(" ");
+      const model = "gemini-omni-1.2-flash";
+      try {
+        const result = await callGeminiInteraction(apiKey, {
+          model, input: [
+            {type:"image",mime_type:payload.mimeType,data:image},
+            {type:"text",text:instruction}
+          ],
+          response_format:{type:"video",duration:seconds + "s",resolution:"720p",
+            aspect_ratio:payload.portrait === true ? "9:16" : "16:9"},
+        });
+        if (!result.ok) return jsonResponse({error:result.error},result.status);
+        const part = result.data?.steps?.filter(s => s.type === "model_output")
+          .flatMap(s => s.content || []).find(p => p.type === "video" && p.data);
+        if (!part || (part.mime_type && part.mime_type !== "video/mp4")) {
+          return jsonResponse({error:"No playable clip returned. Review the prompt and model access."},422);
+        }
+        return jsonResponse({ok:true,videoBase64:part.data,engine:model});
+      } catch {
+        return jsonResponse({error:"Video request failed or timed out. Check generation history before retrying."},504);
+      }
+    }
+
     // 1) POST /tts -> Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts)
     if (path === "/tts") {
-      const text = String(payload?.text || "").trim().slice(0, 4000);
+      const text = String(payload?.text || "").trim();
+      if (text.length > 4000) return jsonResponse({error: "Send narration in smaller segments."}, 413);
       if (!text) return jsonResponse({ ok: false, error: "Missing text." }, 400);
 
       const language = String(payload?.language || "bn").toLowerCase();

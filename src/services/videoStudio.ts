@@ -27,6 +27,9 @@ export interface VideoScene {
   narration?: string;
   visualPrompt?: string;
   imageUrl?: string;
+  videoUrl?: string;
+  clipAudio?: boolean;
+  clipProvider?: 'gemini' | 'comfy';
   audioUrl?: string;
   audioDurationSec?: number;
   durationInFrames?: number;
@@ -46,6 +49,9 @@ export interface VideoProjectSpec {
   theme: VideoThemeKey;
   /** Hybrid AI media controls (Owner voice requires consent) */
   voiceEngine?: 'local-cloned' | 'cloud-tts';
+  motionMode?: 'slides' | 'action' | 'dialogue';
+  narrationOverride?: string;
+  recordedSpeech?: {url:string; name:string; seconds:number};
   visualStyle?: 'pixar-3d' | 'realistic' | 'motion-graphics';
   language?: 'bn' | 'en';
   musicMode?: 'auto' | 'selected' | 'off';
@@ -776,7 +782,7 @@ export function parseAiStoryboardJson(
         label: String(s.label || `SCENE ${idx + 1}`).slice(0, 24).toUpperCase(),
         headline: String(s.headline || 'Highlight').slice(0, 80),
         body: String(s.body || '').slice(0, 140),
-        narration: narration.slice(0, 3000) || undefined,
+        narration: narration || undefined,
         visualPrompt: typeof s.visualPrompt === 'string' ? s.visualPrompt.trim().slice(0, 800) : undefined,
         caption: caption ? caption.slice(0, 220) : undefined,
         bullets: Array.isArray(s.bullets)

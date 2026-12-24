@@ -16,11 +16,16 @@ app.whenReady().then(async () => {
   const js = buildSync({
     stdin: { contents: `
       import {exportBrowserWebmVideo} from './src/components/views/VideoStudioView';
-      import {DEFAULT_VIDEO_SPEC} from './src/services/videoStudio';
+      import {DEFAULT_VIDEO_SPEC, DEFAULT_VIDEO_SCENES} from './src/services/videoStudio';
       window.runTest = async () => {
         const spec = {...DEFAULT_VIDEO_SPEC, outputFormat:'webm', resolution:'720p', durationSec:4, muteAudio:true};
         const {blob} = await exportBrowserWebmVideo(spec,()=>{},new AbortController().signal);
-        return new Uint8Array(await blob.arrayBuffer());
+        const url=URL.createObjectURL(blob);
+        try {
+          const scenes=[0,1].map(id=>({...DEFAULT_VIDEO_SCENES[0],id:String(id),videoUrl:url,durationInFrames:60}));
+          const motion=await exportBrowserWebmVideo({...spec,scenes},()=>{},new AbortController().signal);
+          return new Uint8Array(await motion.blob.arrayBuffer());
+        } finally { URL.revokeObjectURL(url); }
       };`, resolveDir: process.cwd() },
     write: false, bundle: true, format: 'iife', logOverride: {'empty-import-meta':'silent'}, define: {'process.env.NODE_ENV':'"production"','import.meta.env':'{}'},
   }).outputFiles[0].text;

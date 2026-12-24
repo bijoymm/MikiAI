@@ -228,7 +228,7 @@ jobs:
       - name: Assemble release APK
         if: steps.check_android.outputs.exists == 'true'
         working-directory: android
-        run: ./gradlew assembleRelease
+        run: bash gradlew :app:assembleRelease
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -243,7 +243,7 @@ jobs:
           SHA=$(sha256sum "$APK" | awk '{print tolower($1)}')
           SIZE=$(wc -c < "$APK" | tr -d ' ')
           echo "$SHA  $FILE_NAME" > android-sha256.txt
-          VER_CODE=$(grep -Eo 'versionCode[[:space:]]+[0-9]+' android/app/build.gradle | head -n 1 | awk '{print $2}' || echo "100")
+          VER_CODE=$(node -p "require('./android/app/build/outputs/apk/release/output-metadata.json').elements[0].versionCode")
           cat > android-meta.json <<EOF
           {
             "version": "${{ needs.meta.outputs.version }}",
@@ -359,6 +359,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          files: update-manifest.json
+          files: |
+            update-manifest.json
+            artifacts/android/**/*.apk
+            artifacts/android/android-sha256.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

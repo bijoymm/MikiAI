@@ -1,4 +1,4 @@
-import { AbsoluteFill, Audio, Img, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, Audio, Img, Video, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 import {
   DEFAULT_VIDEO_SCENES,
   THEME_PALETTES,
@@ -111,6 +111,17 @@ export function MikiVideoComposition({
   const bodySize = Math.round(minDim * (isPortrait ? 0.036 : 0.03));
   const cardPad = Math.round(minDim * 0.032);
 
+  if (scene.videoUrl) return (
+    <AbsoluteFill style={{background:'#000'}}>
+      <Sequence from={Math.round(sceneStarts[sceneIdx])} durationInFrames={Math.max(1,Math.round(framesPerScene))}>
+        <Video src={scene.videoUrl} muted={!!muteAudio || !scene.clipAudio} style={{width:'100%',height:'100%',objectFit:'cover'}}/>
+      </Sequence>
+      {enableCaptions !== false && scene.caption && <div style={{position:'absolute',bottom:'7%',left:'7%',width:'86%',color:'white',
+        textAlign:'center',fontSize:Math.min(width,height)*.039,background:'#000a',padding:'1.4%'}}>{scene.caption}</div>}
+      {!muteAudio && voiceoverUrl && <Audio src={voiceoverUrl}/>}
+      {!muteAudio && musicUrl && <Audio src={musicUrl} volume={musicVolume} loop/>}
+    </AbsoluteFill>
+  );
   return (
     <AbsoluteFill
       style={{

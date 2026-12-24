@@ -1,10 +1,13 @@
+import { clipPlayback } from './clipPlayback';
 import type { VideoProjectSpec } from './videoStudio';
 
 // Route both tracks to the recorder only. HTMLMediaElement preserves speech pitch.
 export async function prepareVideoAudio(spec: VideoProjectSpec, stream: MediaStream, signal: AbortSignal) {
   const tracks: HTMLAudioElement[] = [];
-  const ctx = !spec.muteAudio && (spec.voiceoverUrl || spec.musicUrl) ? new AudioContext() : null;
+  const ctx = !spec.muteAudio && (spec.voiceoverUrl || spec.musicUrl || spec.scenes?.some(s=>s.clipAudio)) ? new AudioContext() : null;
+  const clips = clipPlayback(spec,ctx,signal);
   const dispose = () => {
+    clips.dispose();
     signal.removeEventListener('abort', dispose);
     for (const audio of tracks) {
       audio.pause();
@@ -13,11 +16,12 @@ export async function prepareVideoAudio(spec: VideoProjectSpec, stream: MediaStr
     }
     if (ctx && ctx.state !== 'closed') void ctx.close();
   };
-  if (!ctx) return { start: async () => {}, dispose };
   try {
+    await clips.prepare();
+    if (!ctx) return {start: async () => {}, dispose,activate:clips.activate};
     signal.throwIfAborted();
     const out = ctx.createMediaStreamDestination();
-    const mix = ctx.createDynamicsCompressor();
+    const mix = clips.mix!;
     mix.connect(out);
     const music = ctx.createGain();
     music.connect(mix);
@@ -45,7 +49,7 @@ export async function prepareVideoAudio(spec: VideoProjectSpec, stream: MediaStr
         audio.src = url;
       });
       if (!isMusic && Number.isFinite(audio.duration)) {
-        const rate = audio.duration / (spec.durationSec - 0.18);
+        const rate = spec.recordedSpeech?.url === url ? 1 : audio.duration / (spec.durationSec - 0.18);
         if (rate > 1.5) throw Error('Narration is too long. Increase the duration or shorten the script.');
         audio.playbackRate = Math.max(0.9, rate);
       }
@@ -54,7 +58,7 @@ export async function prepareVideoAudio(spec: VideoProjectSpec, stream: MediaStr
     signal.addEventListener('abort', dispose, { once: true });
     stream.addTrack(out.stream.getAudioTracks()[0]);
     return {
-      dispose,
+      dispose, activate:clips.activate,
       async start() {
         signal.throwIfAborted();
         if (ctx.state === 'suspended') {

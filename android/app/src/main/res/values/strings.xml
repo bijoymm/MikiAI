@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MIKI AI Assistant</string>
+    <string name="title_activity_main">MIKI AI Assistant</string>
+    <string name="package_name">com.mavxon.miki</string>
+    <string name="custom_url_scheme">com.mavxon.miki</string>
+    <color name="miki_bg">#101321</color>
+</resources>

@@ -78,6 +78,11 @@ function findPythonExecutable() {
 }
 
 function findComfyLauncher() {
+  const root = 'D:/Comfy/Comfy/ComfyUI';
+  const python = path.join(root,'.venv','Scripts','python.exe');
+  if (fs.existsSync(python) && fs.existsSync(path.join(root,'main.py'))) {
+    return {cmd:python,cwd:root,args:['main.py','--listen','127.0.0.1','--port','8188','--lowvram','--disable-auto-launch']};
+  }
   const home = os.homedir();
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const desktopExe = path.join(localAppData, 'Programs', 'ComfyUI', 'ComfyUI.exe');
@@ -123,14 +128,14 @@ function findComfyLauncher() {
   return null;
 }
 
-function buildFluxSchnellWorkflow(prompt, width = 1024, height = 576, steps = 4) {
+function buildImageWorkflow(checkpoint,prompt, width = 1024, height = 576, steps = 4) {
   const safeW = Math.min(1536, Math.max(512, Math.round(width / 16) * 16));
   const safeH = Math.min(1536, Math.max(512, Math.round(height / 16) * 16));
   const seed = crypto.randomInt(1, 2147483640);
   return {
     '1': {
       class_type: 'CheckpointLoaderSimple',
-      inputs: { ckpt_name: 'flux1-schnell-fp8.safetensors' },
+      inputs: { ckpt_name: checkpoint },
     },
     '2': {
       class_type: 'CLIPTextEncode',
@@ -148,8 +153,8 @@ function buildFluxSchnellWorkflow(prompt, width = 1024, height = 576, steps = 4)
       class_type: 'KSampler',
       inputs: {
         seed,
-        steps: Math.min(12, Math.max(1, Math.round(steps))),
-        cfg: 1.0,
+        steps: /flux/i.test(checkpoint) ? Math.min(12, Math.max(1, Math.round(steps))) : 22,
+        cfg: /flux/i.test(checkpoint) ? 1.0 : 5.5,
         sampler_name: 'euler',
         scheduler: 'simple',
         denoise: 1.0,
@@ -244,7 +249,7 @@ function createLocalEngineSupervisor() {
         online: true,
         url: OLLAMA_URL,
         models,
-        hasQwen14b: models.some((m) => m.toLowerCase().includes('qwen2.5:14b')),
+        hasQwen14b: models.some((m) => /^qwen2[.]5(-coder)?:14b$/i.test(m)),
         note: lastSpawnNotes.ollama,
       };
     } catch {
@@ -255,7 +260,8 @@ function createLocalEngineSupervisor() {
   async function probeComfy() {
     try {
       const res = await fetchWithTimeout(`${COMFY_URL}/system_stats`, {}, 2000);
-      return { online: res.ok, url: COMFY_URL, note: lastSpawnNotes.comfyui };
+      const wan = res.ok ? await require('./comfyVideo.cjs').wanStatus().catch(()=>null) : null;
+      return { online: res.ok, url: COMFY_URL, note: lastSpawnNotes.comfyui, wan };
     } catch {
       return { online: false, url: COMFY_URL, note: lastSpawnNotes.comfyui };
     }
@@ -400,6 +406,7 @@ function createLocalEngineSupervisor() {
   }
 
   async function localVoiceTts(payload) {
+    if (String(payload?.text || '').length>4000) return {ok:false,error:'Split the narration into shorter parts.'};
     try {
       const res = await fetchWithTimeout(
         `${VOICE_URL}/tts`,
@@ -407,12 +414,12 @@ function createLocalEngineSupervisor() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            text: String(payload?.text || '').slice(0, 4000),
+            text: String(payload?.text || ''),
             language: String(payload?.language || 'en'),
             speed: Number(payload?.speed || 1),
           }),
         },
-        120_000
+        420_000
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok || !data.audioBase64) {
@@ -440,14 +447,18 @@ function createLocalEngineSupervisor() {
 
   async function localOllamaGenerate(payload) {
     try {
-      const model = String(payload?.model || 'qwen2.5:14b').trim();
+      let model = String(payload?.model || 'qwen2.5:14b').trim();
+      if (model === 'qwen2.5:14b') {
+        const {models} = await probeOllama();
+        if (!models.includes(model) && models.includes('qwen2.5-coder:14b')) model='qwen2.5-coder:14b';
+      }
       const body = {
         model,
         prompt: String(payload?.prompt || ''),
         system: payload?.system ? String(payload.system) : undefined,
         stream: false,
       };
-      if (payload?.json) body.format = 'json';
+      if (payload?.json) {body.format = 'json';body.keep_alive=0;}
       const res = await fetchWithTimeout(
         `${OLLAMA_URL}/api/generate`,
         {
@@ -455,7 +466,7 @@ function createLocalEngineSupervisor() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         },
-        120_000
+        420_000
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.response) {
@@ -469,7 +480,11 @@ function createLocalEngineSupervisor() {
 
   async function localComfyGenerateImage(payload) {
     try {
-      const workflow = buildFluxSchnellWorkflow(
+      const info = await fetchWithTimeout(COMFY_URL+'/object_info/CheckpointLoaderSimple',{},10000);
+      const choices = (await info.json()).CheckpointLoaderSimple.input.required.ckpt_name[0];
+      const checkpoint = choices.find(name=>/juggernaut.*xl/i.test(name)) || choices.find(name=>/flux1-schnell/i.test(name));
+      if (!checkpoint) throw Error('Install Juggernaut XL or Flux Schnell in ComfyUI.');
+      const workflow = buildImageWorkflow(checkpoint,
         String(payload?.prompt || ''),
         Number(payload?.width || 1024),
         Number(payload?.height || 576),
@@ -491,7 +506,7 @@ function createLocalEngineSupervisor() {
       const promptId = String(queued.prompt_id || '');
       if (!promptId) return { ok: false, error: 'ComfyUI did not return prompt_id.' };
 
-      const deadline = Date.now() + 120_000;
+      const deadline = Date.now() + 420_000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 1500));
         const histRes = await fetchWithTimeout(`${COMFY_URL}/history/${encodeURIComponent(promptId)}`, {}, 5000);
@@ -516,7 +531,7 @@ function createLocalEngineSupervisor() {
               ok: true,
               imageBase64: arr.toString('base64'),
               mimeType: viewRes.headers.get('content-type') || 'image/png',
-              engine: 'comfyui-flux-schnell-fp8',
+              engine: 'comfyui-'+checkpoint,
             };
           }
         }

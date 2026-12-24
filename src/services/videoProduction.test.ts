@@ -50,7 +50,7 @@ test('generated scenes retain narration separately from captions, aspect and req
       return Response.json({audioBase64:'TEST'});
     },
   });
-  assert.deepEqual(calls,['/script','/media','/media','/tts']);
+  assert.deepEqual(calls,['/script','/tts','/media','/media']);
   assert.equal(prepared.sourcePath,null);
   assert.equal(prepared.scenes?.reduce((n,s) => n + (s.durationInFrames || 0),0),450);
   assert.ok(prepared.scenes?.every(s => s.imageUrl));

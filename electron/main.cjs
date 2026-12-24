@@ -987,6 +987,9 @@ function registerIpcHandlers() {
       ? localEngineSupervisor.localOllamaGenerate(payload)
       : { ok: false, error: 'Local engine supervisor unavailable.' }
   );
+  guardedHandle('miki:local-comfy-video', async (_event,payload) =>
+    require('./comfyVideo.cjs').localComfyVideo(payload)
+  );
   guardedHandle('miki:local-comfy-image', async (_event, payload) =>
     localEngineSupervisor
       ? localEngineSupervisor.localComfyGenerateImage(payload)

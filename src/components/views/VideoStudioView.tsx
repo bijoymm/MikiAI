@@ -1,3 +1,4 @@
+import {Capacitor} from '@capacitor/core';
 import { Player } from '@remotion/player';
 import {
   CheckCircle2,
@@ -114,7 +115,7 @@ function generateLiveCompositionCode(spec: VideoProjectSpec): string {
   const safeTitle = JSON.stringify(spec.title);
   const safeSubtitle = JSON.stringify(spec.subtitle);
   const safeBadge = JSON.stringify(spec.badgeText);
-  const scenesJson = JSON.stringify(spec.scenes ?? DEFAULT_VIDEO_SCENES, null, 2)
+  const scenesJson = JSON.stringify(spec.scenes ?? DEFAULT_VIDEO_SCENES, (key,value)=>/^(audio|video|image)Url$/.test(key)?undefined:value, 2)
     .split('\n')
     .map((line, i) => (i === 0 ? line : `      ${line}`))
     .join('\n');
@@ -171,7 +172,7 @@ export async function exportBrowserWebmVideo(
   }
 
   const wantsNativeMp4 = spec.outputFormat === 'mp4' && !window.mikiDesktop?.video;
-  const withAudio = !spec.muteAudio && !!(spec.musicUrl || spec.voiceoverUrl);
+  const withAudio = !spec.muteAudio && !!(spec.musicUrl || spec.voiceoverUrl || spec.scenes?.some(s=>s.clipAudio));
   const mimeCandidates = wantsNativeMp4
     ? [withAudio ? 'video/mp4;codecs=avc1.42001f,mp4a.40.2' : 'video/mp4;codecs=avc1.42001f', 'video/mp4']
     : ['video/webm;codecs=vp9' + (withAudio ? ',opus' : ''), 'video/webm;codecs=vp8' + (withAudio ? ',opus' : ''), 'video/webm'];
@@ -280,6 +281,23 @@ export async function exportBrowserWebmVideo(
     const sceneDurMs = Math.max(1, sceneLengthsMs[sceneIdx]);
     const localRatio = Math.min(1, Math.max(0, localMs / sceneDurMs));
     const scene = activeScenes[sceneIdx];
+    const video = audio.activate(sceneIdx);
+    if (video) {
+      if (video.readyState < 2) return;
+      const scale = Math.max(cw/video.videoWidth,ch/video.videoHeight);
+      const w = scale*video.videoWidth, h = scale*video.videoHeight;
+      ctx.drawImage(video,(cw-w)/2,(ch-h)/2,w,h);
+      if (spec.enableCaptions!==false && scene.caption) {
+        ctx.save();
+        ctx.fillStyle='rgba(0,0,0,0.66)';
+        ctx.fillRect(cw*.06,ch*.78,cw*.88,minDim*.16);
+        ctx.fillStyle='white';
+        ctx.font='600 '+(minDim*.039)+'px sans-serif';
+        drawWrapped(scene.caption,cw/2,ch*.78+minDim*.053,cw*.83,minDim*.053,2,'center');
+        ctx.restore();
+      }
+      return;
+    }
 
     const fadeIn = Math.min(1, localRatio / 0.14);
     const fadeOut = localRatio > 0.86 ? (1 - localRatio) / 0.14 : 1;
@@ -909,6 +927,26 @@ export function VideoStudioView({
     } catch { setGenStatusText('Cannot read background audio.'); }
   };
 
+  const chooseSpeech = async (file?:File)=>{
+    if (!file) return;
+    if (file.size>120*1024*1024) {setSampleStatusNote('Choose a recording under 120 MB.');return;}
+    const url=URL.createObjectURL(file);
+    const audio=document.createElement("audio");
+    audio.preload='metadata';
+    audio.onloadedmetadata=()=>{
+      const seconds=Math.ceil(audio.duration);
+      if (!Number.isFinite(seconds) || audio.duration<4 || seconds>900) {
+        URL.revokeObjectURL(url);
+        setSampleStatusNote('Select a 4–900 second WAV or MP3 recording.');
+        return;
+      }
+      onChangeSpec({recordedSpeech:{url,name:file.name,seconds},durationSec:seconds,voiceEngine:'cloud-tts',muteAudio:false});
+      setSampleStatusNote(null);
+    };
+    audio.onerror=()=>{ URL.revokeObjectURL(url); setSampleStatusNote('Cannot decode recording. Use WAV or MP3.'); };
+    audio.src=url;
+  };
+
   // Persist custom TSX draft locally so user never loses edits
   useEffect(() => {
     try {
@@ -985,7 +1023,7 @@ export function VideoStudioView({
       muteAudio: spec.muteAudio,
       trimStartSec: spec.trimStartSec,
       trimEndSec: spec.trimEndSec,
-      scenes: activeScenes,
+      scenes: activeScenes.map(({imageUrl,videoUrl,audioUrl,...rest})=>rest),
     };
     setJsonDraft(JSON.stringify(editable, null, 2));
     setJsonError(null);
@@ -1047,15 +1085,16 @@ export function VideoStudioView({
       if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
         const sanitized = parsed.scenes
           .filter((item): item is VideoScene => Boolean(item && typeof item === 'object'))
-          .slice(0, 24)
           .map((item, idx) => ({
+            ...activeScenes.find(s=>s.id===item.id),
+            ...(typeof item.narration === "string" ? {narration:item.narration} : {}),
             id: typeof item.id === 'string' && item.id.trim() ? item.id : `scene-${idx + 1}`,
             label: typeof item.label === 'string' ? item.label.slice(0, 32) : `SCENE ${idx + 1}`,
             headline: typeof item.headline === 'string' ? item.headline.slice(0, 120) : `Scene ${idx + 1}`,
             body: typeof item.body === 'string' ? item.body.slice(0, 320) : '',
             visualKind: VISUAL_KINDS.includes(item.visualKind) ? item.visualKind : 'hero',
             ...(typeof item.caption === 'string' ? { caption: item.caption } : {}),
-            ...(typeof item.imageUrl === 'string' ? { imageUrl: item.imageUrl } : {}),
+
             ...(Array.isArray(item.bullets) ? { bullets: item.bullets.filter((b) => typeof b === 'string').slice(0, 5) } : {}),
             ...(typeof item.accentMetric === 'string' ? { accentMetric: item.accentMetric } : {}),
             ...(typeof item.accentLabel === 'string' ? { accentLabel: item.accentLabel } : {}),
@@ -1141,7 +1180,7 @@ export function VideoStudioView({
                 </span>
                 <span
                   className="inline-flex items-center gap-1.5"
-                  title={localEngines?.ollama.note || 'Ollama qwen2.5:14b (127.0.0.1:11434)'}
+                  title={localEngines?.ollama.note || 'Ollama Qwen 2.5 / Coder 14B (127.0.0.1:11434)'}
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
@@ -1152,7 +1191,7 @@ export function VideoStudioView({
                 </span>
                 <span
                   className="inline-flex items-center gap-1.5"
-                  title={localEngines?.comfyui.note || 'ComfyUI Flux.1 Schnell (127.0.0.1:8188)'}
+                  title={localEngines?.comfyui.note || 'ComfyUI · Juggernaut XL / Wan (127.0.0.1:8188)'}
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
@@ -1271,6 +1310,19 @@ export function VideoStudioView({
 
           {/* Unified Prompt / AI Generate / Render Action Deck */}
           <div className="space-y-2.5">
+            <div className="miki-motion" role="group" aria-label="Motion mode">
+              {(['slides','action','dialogue'] as const).map((mode,i)=>
+                <button type="button" key={mode} disabled={isBusy} aria-pressed={(spec.motionMode || 'slides')===mode}
+                  onClick={()=>onChangeSpec({motionMode:mode,...(mode==='dialogue'?{muteAudio:false}:{}),
+                    ...(mode!=='slides' && spec.visualStyle==='motion-graphics'?{visualStyle:'realistic'}:{})})}>
+                  {['Photo motion','AI acting','Lip Sync'][i]}
+                </button>)}
+              <span>{spec.motionMode==='dialogue' && spec.recordedSpeech?'Local Wan S2V · original recording':spec.motionMode==='dialogue' && spec.voiceEngine==='local-cloned'?'Local Wan S2V · voice consent required':
+                spec.motionMode && spec.motionMode!=='slides'?'Gemini Omni 720p · billed per shot · Wan fallback on PC':'Still images with camera motion'}</span>
+              {isElectron && spec.motionMode && spec.motionMode!=='slides' &&
+                <span>{!localEngines?.comfyui.online?'ComfyUI offline':
+                  localEngines.comfyui.wan?.[spec.motionMode]?'Local models detected':'Waiting for Wan models'}</span>}
+            </div>
             <form onSubmit={handleSubmitCommand} className="flex flex-col sm:flex-row gap-2">
               <input
                 ref={cmdInputRef}
@@ -1313,7 +1365,7 @@ export function VideoStudioView({
               {isElectron ? <>
                 <button type="button" disabled={isBusy} onClick={onChooseFolder} className="rounded-lg border border-sky-400/40 p-2">Choose save folder</button>
                 <span className="break-all text-slate-400">{engineStatus?.downloadsDir}</span>
-              </> : <span>Uses browser download settings</span>}
+              </> : <span>{Capacitor.getPlatform()==='android'?'Android Downloads · MIKI':'Uses browser download settings'}</span>}
             </div>
             {genStatusText ? (
               <div className="rounded-lg border border-violet-400/20 bg-violet-500/8 px-3 py-1.5 text-[11px] font-mono text-violet-200">
@@ -1457,6 +1509,22 @@ export function VideoStudioView({
           <div className="flex-1 overflow-y-auto p-4 space-y-5 max-h-[540px] xl:max-h-none">
             {inspectorTab === 'ai' ? (
               <>
+                <label className="block space-y-2 text-xs">
+                  <span className="font-semibold">{spec.motionMode==='dialogue'?'Spoken lines':'Narration'} · {spec.narrationOverride?.trim().length || 'Auto'}</span>
+                  <textarea rows={4} value={spec.narrationOverride || ''} placeholder="Leave blank for AI writing, or paste your full script here."
+                    className="block w-full rounded-xl border border-slate-700 bg-slate-950 p-3 leading-5 text-slate-100"
+                    onChange={e=>onChangeSpec({narrationOverride:e.target.value})}/>
+                  <span className="block text-slate-400">Long scripts are split automatically. Choose enough time for every line.</span>
+                </label>
+                {isElectron && spec.motionMode==='dialogue' && <div className="space-y-2 rounded-xl border border-slate-700 p-3 text-xs">
+                  <strong>Use a recorded performance</strong>
+                  <p className="leading-5 text-slate-300">Choose your own spoken WAV or MP3. Wan uses it locally instead of generating a voice. Paste a matching transcript above for captions.</p>
+                  {spec.recordedSpeech ? <>
+                    <div className="break-all">{spec.recordedSpeech.name} · {spec.recordedSpeech.seconds}s</div>
+                    <button type="button" disabled={isBusy} className="text-sky-300" onClick={()=>onChangeSpec({recordedSpeech:undefined})}>Remove recording</button>
+                  </> : <input className="w-full cursor-pointer" aria-label="Upload spoken dialogue" type="file" accept=".mp3,.wav"
+                    disabled={isBusy} onChange={e=>{void chooseSpeech(e.target.files?.[0]); e.target.value='';}}/>}
+                </div>}
                 {/* Owner Voice Cloning */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -1474,6 +1542,7 @@ export function VideoStudioView({
                   </div>
 
                   <select
+                    disabled={spec.motionMode==='dialogue' && !!spec.recordedSpeech}
                     value={spec.voiceEngine ?? 'cloud-tts'}
                     onChange={(e) =>
                       onChangeSpec({ voiceEngine: e.target.value as VoiceEnginePreference })
@@ -1481,7 +1550,7 @@ export function VideoStudioView({
                     className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
                   >
                     <option value="local-cloned">My voice · approval required</option>
-                    <option value="cloud-tts">Cloud Gemini TTS Only</option>
+                    <option value="cloud-tts">{spec.motionMode==='dialogue'?(spec.recordedSpeech?'Use recorded speech':'Gemini native dialogue'):'Gemini voiceover'}</option>
                   </select>
 
                   <div className="grid grid-cols-2 gap-2">

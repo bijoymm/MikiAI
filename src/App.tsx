@@ -1,3 +1,5 @@
+import { DesignBar, savedDesign, WorkspaceHome } from './components/WorkspaceDesign';
+import { saveAndroidVideo } from './services/androidVideo';
 import { readVideoBrief, produceVideo, type VideoBrief } from './services/videoProduction';
 import { CLOUD_FALLBACK_ENDPOINT as operatorWorker } from './services/workerClient';
 import type { Session } from '@supabase/supabase-js';
@@ -480,6 +482,9 @@ export default function App() {
   const productionRef = useRef<AbortController | null>(null);
   const videoSpecRef = useRef<VideoProjectSpec>(videoSpec);
   useEffect(() => {
+    const generated = (project:VideoProjectSpec)=>[project.recordedSpeech?.url,project.voiceoverUrl,...(project.scenes || []).map(s=>s.videoUrl)];
+    const keep = new Set(generated(videoSpec));
+    for (const url of generated(videoSpecRef.current)) if (url?.startsWith('blob:') && !keep.has(url)) URL.revokeObjectURL(url);
     videoSpecRef.current = videoSpec;
   }, [videoSpec]);
   const [videoEngineStatus, setVideoEngineStatus] = useState<VideoEngineStatus | null>(null);
@@ -1796,6 +1801,15 @@ export default function App() {
           announceCompletion('ভিডিও সেভ হয়েছে', outputPath, 'ভিডিও সেভ হয়েছে।');
           return;
         }
+        const phonePath = await saveAndroidVideo(blob, spec.title, abortCtrl.signal);
+        if (phonePath) {
+          setActiveVideoJob({id:jobId, engine:'browser-webm', status:'completed', progress:100,
+            filename, stage:phonePath, resolution:spec.resolution, aspect:spec.aspect,
+            startedAt:Date.now(),finishedAt:Date.now()});
+          pushVideoActivity('done', phonePath);
+          announceCompletion('ভিডিও সেভ হয়েছে', phonePath, 'ভিডিও সেভ হয়েছে।');
+          return;
+        }
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -1849,6 +1863,12 @@ export default function App() {
 
   const generateAndSave = useCallback(async (spec: VideoProjectSpec) => {
     if (productionRef.current || browserExportAbortRef.current) return;
+    if (spec.motionMode && spec.motionMode!=='slides') {
+      const owner = spec.motionMode==='dialogue' && (spec.voiceEngine==='local-cloned' || !!spec.recordedSpeech);
+      const notice = owner ? 'Local Wan S2V • Owner audio stays on this PC. Gemini script and image charges may apply.' :
+        'Gemini Omni 720p • '+spec.durationSec+' seconds. Google may charge for video, images, text and speech. Cancelling may not stop charges for submitted shots.';
+      if (!window.confirm(notice+'\nভিডিও তৈরি শুরু করবেন?')) return;
+    }
     const ctrl = new AbortController();
     productionRef.current = ctrl;
     const base = { id: 'ai-' + Date.now(), engine: 'browser-webm' as const, resolution: spec.resolution,
@@ -1856,6 +1876,11 @@ export default function App() {
     setDismissedGlobalJobId(null);
     setActiveSection('video-studio');
     try {
+      if (spec.motionMode==='dialogue' && (spec.recordedSpeech || spec.voiceEngine==='local-cloned')) {
+        const local = await window.mikiDesktop?.engines?.getStatus();
+        if (!local?.comfyui.wan?.dialogue) throw Error('Local Lip Sync needs the Windows app, ComfyUI and completed Wan S2V downloads.');
+        ctrl.signal.throwIfAborted();
+      }
       const ready = await produceVideo(spec, ctrl.signal, (stage, progress) => {
         setActiveVideoJob({ ...base, status: 'preparing', stage, progress });
         pushVideoActivity('code', stage);
@@ -4119,6 +4144,8 @@ export default function App() {
     };
   }, [handleCheckForUpdates, updatePrefs.autoCheckOnStartup, updatePrefs.checkIntervalHours]);
 
+  const [design,setDesign] = useState(savedDesign);
+  const [detailed,setDetailed] = useState(false);
   const activeSectionLabel =
     NAV_ITEMS.find((item) => item.id === activeSection)?.label ?? 'Command Center';
 
@@ -4132,7 +4159,7 @@ export default function App() {
   // Commands remain locked behind the user's salted SHA-256 Command PIN.
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
+    <div data-design={design} className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
       {showLogin && !session && (
         <div role="dialog" aria-label="Operator sign in" aria-modal="true" className="fixed inset-0 z-[150] overflow-auto bg-[#060D1A]">
           <button className="absolute left-5 top-4 z-10 p-2 text-sm text-sky-300" onClick={() => setShowLogin(false)}>← Back to dashboard</button>
@@ -4221,14 +4248,20 @@ export default function App() {
           }
         />
 
+        <DesignBar design={design} select={setDesign} detailed={detailed}
+          toggle={activeSection==='command-center'?()=>setDetailed(v=>!v):undefined}/>
         <main
           className={`flex-1 min-h-0 px-4 py-4 lg:px-5 lg:py-3 pb-24 lg:pb-3 max-w-[2000px] w-full mx-auto ${
-            activeSection === 'command-center'
+            activeSection === 'command-center' && detailed
               ? 'lg:flex lg:flex-col lg:overflow-hidden'
               : 'lg:overflow-y-auto'
           }`}
         >
-          {activeSection === 'command-center' ? (
+          {activeSection==='command-center' && !detailed &&
+            <WorkspaceHome design={design} telemetry={telemetry} online={localPcOnline} logs={logs}
+              voice={voiceState} toggleMic={handleToggleVoice} send={handleSendMessage} navigate={setActiveSection}
+              tasks={openTaskCount} recent={activeTaskLabels[0]} job={activeVideoJob?.stage}/>}
+          {activeSection === 'command-center' && detailed ? (
             <>
               {/* Mobile Command Center Layout */}
               <MobileCommandCenter
@@ -4631,8 +4664,13 @@ export default function App() {
               engineStatus={videoEngineStatus}
               question={videoQuestion}
               onGenerate={(topic) => requireCommandPin('Generate Video', () => {
-                if (videoBriefRef.current || topic) handleApplyVideoCommand(topic, true);
-                else void generateAndSave(videoSpecRef.current);
+                if (videoBriefRef.current) handleApplyVideoCommand(topic,true);
+                else {
+                  const current = videoSpecRef.current;
+                  const changes = topic ? readVideoBrief(topic).brief : {};
+                  if (topic && !changes.topic) changes.topic = topic;
+                  void generateAndSave({...current,...changes});
+                }
               })}
               onChooseFolder={() => requireCommandPin('Choose output folder', () => {
                 void window.mikiDesktop?.video?.pickOutputFolder().then(status => {

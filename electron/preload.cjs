@@ -73,6 +73,7 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
     localVoiceTts: (payload) => ipcRenderer.invoke('miki:local-voice-tts', payload),
     localVoiceLock: (payload) => ipcRenderer.invoke('miki:local-voice-lock', payload),
     localOllamaGenerate: (payload) => ipcRenderer.invoke('miki:local-ollama-generate', payload),
+    localComfyVideo: (payload) => ipcRenderer.invoke('miki:local-comfy-video', payload),
     localComfyImage: (payload) => ipcRenderer.invoke('miki:local-comfy-image', payload),
   },
 });

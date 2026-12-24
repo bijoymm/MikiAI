@@ -192,6 +192,7 @@ export interface LocalEnginesStatus {
     note?: string | null;
   };
   comfyui: {
+    wan?: {action:boolean; dialogue:boolean} | null;
     online: boolean;
     url: string;
     note?: string | null;
@@ -258,6 +259,7 @@ export interface MikiDesktopEnginesBridge {
     model?: string;
     json?: boolean;
   }) => Promise<{ ok: boolean; text?: string; model?: string; error?: string }>;
+  localComfyVideo: NonNullable<import('../services/hybridMediaEngine').HybridAdapters['localComfyVideo']>;
   localComfyImage: (payload: {
     prompt: string;
     width?: number;

@@ -4,7 +4,7 @@ This project keeps the **React + Vite web app** fast and clean while shipping re
 
 ## 1. Local and connected modes
 
-Local Windows commands run through Electron without Python, Supabase, or Cloudflare. Try `list windows`, `open notepad`, or `show downloads files`. A web browser alone cannot run native commands. Local AI generation requires Ollama and the selected model, normally `qwen2.5:14b`. Windows bundles FFmpeg for MP4 export. The release workflow additionally installs native Remotion components.
+Local Windows commands run through Electron without Python, Supabase, or Cloudflare. Try `list windows`, `open notepad`, or `show downloads files`. A web browser alone cannot run native commands. Local AI generation requires Ollama and the selected model, either `qwen2.5:14b` or the installed `qwen2.5-coder:14b`. Windows bundles FFmpeg for MP4 export. The release workflow additionally installs native Remotion components.
 
 ### Supabase and remote operation
 
@@ -35,7 +35,21 @@ The Python tunnel is optional. Regenerate both scripts from the updated `pcRegis
 
 ### Video Studio
 
-Try “সুন্দরবন নিয়ে ৩০ সেকেন্ডের কার্টুন ভিডিও বানাও, MP4 পোর্ট্রেট”. Supply missing information in follow-up turns. The app requests a storyboard, illustrations, narration and then creates a timed motion slideshow with captions. It stops if an essential generation step fails. Rendering runs in real time. Keep the app open during export.
+Switch **Bloom**, **Atlas** or **Pulse** above the workspace to change the layout on this device. **Details** opens the full dashboard.
+
+Try “সুন্দরবন নিয়ে ৩০ সেকেন্ডের রিয়েলিস্টিক AI acting ভিডিও বানাও, MP4 পোর্ট্রেট”. Voice commands ask for missing details. In Studio choose a mode, enter a topic and select **Generate & Save**.
+
+- **Photo motion** uses still images with camera movement.
+- **AI acting** turns images into moving shots and applies narration separately.
+- **Lip Sync** requests native speech from Gemini Omni. Generated dialogue can differ from the script. On Windows, select a spoken WAV or MP3 for local Wan S2V. The recording stays on the PC. Paste a matching transcript for captions. ComfyUI retains inputs and outputs in its local directories.
+- A cloud video job needs operator sign-in, model access, quota and in-app confirmation. Each 720p shot lasts 3–15 seconds. Longer exports use multiple shots. Cancel stops further submissions. An accepted provider job can finish and incur charges.
+- One export is 4–900 seconds. The app breaks long scripts into smaller TTS requests. Allow time for the speech and keep the app open during real-time export. Android 10 and newer save in Downloads/MIKI. Earlier versions use app-specific downloads. Choose WebM if your device lacks an MP4 encoder.
+
+#### Local generation on Windows
+
+MIKI tries Gemini first. On Windows, it can use Ollama for planning, Juggernaut XL or Flux Schnell for images, and ComfyUI Wan for acting or speech-driven video. Standard narration uses Gemini. A recorded performance or compatible, approved local clone can drive Wan without cloud speech. The phone and web clients cannot run desktop models through the command bridge.
+
+Run `powershell.exe -NoProfile -File scripts/install-wan.ps1` to install or resume Wan. The defaults are `F:\MIKI-Models` and `D:\Comfy\Comfy\ComfyUI`. Use `-Root` and `-Comfy` for other locations. The installer adds the model paths to extra_model_paths.yaml and downloads six pinned files from Comfy-Org, about 35.4 GB in total. It verifies each SHA-256 before renaming the file. See download-progress.csv in the model directory. Restart ComfyUI after adding new search paths. Studio checks model availability every ten seconds. Video inference on 8 GB VRAM can require substantial time and system memory.
 
 Windows remembers the output folder you pick. The browser uses its own download settings. Add local audio files to the Studio before starting a job. Auto selects by topic words in the filename, falling back to the first track. Without a library there is no background music.
 
@@ -63,17 +77,16 @@ npm run electron:dev
 ```
 
 ## 3. Build Android App (.apk)
-On your PC (requires Android Studio + JDK installed):
+Use JDK 21 and Android SDK 36 on Windows. Set JAVA_HOME and ANDROID_HOME or use a local JDK in release/tools and the default Android SDK location. The native project is included.
 
-```bash
-npm install @capacitor/core @capacitor/android
-npm install -D @capacitor/cli
-npx cap add android
-npm run cap:sync
-npm run cap:android
+```powershell
+npm.cmd install --legacy-peer-deps
+npm.cmd run android:release
 ```
 
-Inside Android Studio: **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
+This increments the patch version, syncs Capacitor, assembles the release, verifies the signature and copies the result to release/MIKI-AI-<version>.apk. To use a just-built Windows version and its exact web assets, run `powershell.exe -NoProfile -File scripts/android-release.ps1 -SkipWebBuild` instead.
+
+The first local build creates a signing key in `%USERPROFILE%\.miki-ai\android-signing`. The password is protected by Windows DPAPI for the current account. Keep a secure backup of the key and a separately protected recoverable password before migrating PCs. Updates must use the same signer. Never commit signing secrets. GitHub release builds use the separate ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets.
 
 ## 4. Security Notes
 - Electron runs with `contextIsolation: true`, `nodeIntegration: false`, and `sandbox: true`.
