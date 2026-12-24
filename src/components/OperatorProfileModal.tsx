@@ -1,4 +1,4 @@
-import { Camera, Check, RotateCcw, User, X } from 'lucide-react';
+import { Camera, Check, Lock, RotateCcw, Unlock, User, X } from 'lucide-react';
 import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { sanitizeAvatarUrl, type SyncState } from '../services/supabaseStore';
@@ -10,6 +10,8 @@ interface OperatorProfileModalProps {
   defaultAvatarUrl: string;
   userEmail?: string | null;
   syncState: SyncState;
+  pinLockEnabled?: boolean;
+  onTogglePinLock?: (enabled: boolean) => void;
   onClose: () => void;
   onSave: (next: OperatorProfile) => void;
 }
@@ -46,6 +48,8 @@ export function OperatorProfileModal({
   defaultAvatarUrl,
   userEmail,
   syncState,
+  pinLockEnabled = false,
+  onTogglePinLock,
   onClose,
   onSave,
 }: OperatorProfileModalProps) {
@@ -219,6 +223,45 @@ export function OperatorProfileModal({
           {userEmail ? (
             <div className="rounded-lg border border-sky-400/12 bg-[#060D1A]/60 px-3 py-1.5 font-mono text-[11px] text-slate-400">
               Account: {userEmail}
+            </div>
+          ) : null}
+
+          {onTogglePinLock ? (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-sky-400/20 bg-[#060D1A]/75 px-3.5 py-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {pinLockEnabled ? (
+                  <Lock className="h-4 w-4 shrink-0 text-amber-300" />
+                ) : (
+                  <Unlock className="h-4 w-4 shrink-0 text-emerald-300" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-100">Command PIN Lock</div>
+                  <div className="text-[10.5px] text-slate-400">
+                    {pinLockEnabled
+                      ? 'Enabled — PIN required before commands'
+                      : 'Disabled — commands run immediately'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={pinLockEnabled}
+                onClick={() => onTogglePinLock(!pinLockEnabled)}
+                className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors ${
+                  pinLockEnabled
+                    ? 'border-amber-400/60 bg-amber-400/30'
+                    : 'border-slate-600 bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4.5 w-4.5 rounded-full transition-transform ${
+                    pinLockEnabled
+                      ? 'translate-x-5 bg-amber-300'
+                      : 'translate-x-0.5 bg-slate-400'
+                  }`}
+                />
+              </button>
             </div>
           ) : null}
 

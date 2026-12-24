@@ -11,6 +11,9 @@ export interface DesktopTelemetrySnapshot {
   diskPercent: number;
   diskUsedGb: number;
   diskTotalGb: number;
+  gpuName?: string;
+  gpuUtilPercent?: number;
+  gpuTempC?: number;
   uptimeSeconds: number;
   hostname: string;
   platform: string;
@@ -39,19 +42,49 @@ export interface MikiDesktopBridge {
     keys?: string;
   }) => Promise<DesktopActionResult>;
   pcControl?: (
-    action: 'volume_up' | 'volume_down' | 'volume_mute' | 'media_play_pause' | 'media_next' | 'media_prev' | 'lock_screen' | 'minimize_all'
+    action:
+      | 'volume_up'
+      | 'volume_down'
+      | 'volume_mute'
+      | 'media_play_pause'
+      | 'media_next'
+      | 'media_prev'
+      | 'lock_screen'
+      | 'minimize_all'
+      | 'shutdown'
+      | 'restart'
+      | 'cancel_shutdown'
+      | 'sleep'
   ) => Promise<DesktopActionResult>;
-  organizeFolder?: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
+  organizeFolder?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music') => Promise<DesktopActionResult>;
   liveSearch?: (query: string) => Promise<DesktopActionResult>;
   liveRead?: (url: string) => Promise<DesktopActionResult>;
-  listUserFiles: (folder: 'downloads' | 'documents' | 'desktop', query?: string) => Promise<DesktopActionResult>;
-  readUserTextFile: (folder: 'downloads' | 'documents' | 'desktop', filename: string) => Promise<DesktopActionResult>;
+  listUserFiles: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', query?: string) => Promise<DesktopActionResult>;
+  readUserTextFile: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', filename: string) => Promise<DesktopActionResult>;
   writeUserTextFile: (
-    folder: 'downloads' | 'documents' | 'desktop',
+    folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
     filename: string,
     content: string
   ) => Promise<DesktopActionResult>;
-  findDuplicateFiles: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
+  findDuplicateFiles: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music') => Promise<DesktopActionResult>;
+  readPdfFile?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', filename?: string) => Promise<DesktopActionResult>;
+  createFolder?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', relativeName: string) => Promise<DesktopActionResult>;
+  deleteItem?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', relativeName: string) => Promise<DesktopActionResult>;
+  renameItem?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', oldName: string, newName: string) => Promise<DesktopActionResult>;
+  moveItem?: (
+    srcFolder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
+    srcName: string,
+    destFolder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
+    destName?: string
+  ) => Promise<DesktopActionResult>;
+  copyItem?: (
+    srcFolder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
+    srcName: string,
+    destFolder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
+    destName?: string
+  ) => Promise<DesktopActionResult>;
+  listWindows?: () => Promise<DesktopActionResult>;
+  focusWindow?: (query: string) => Promise<DesktopActionResult>;
   update?: MikiDesktopUpdateBridge;
   video?: MikiDesktopVideoBridge;
   engines?: MikiDesktopEnginesBridge;
@@ -204,6 +237,23 @@ export interface MikiDesktopEnginesBridge {
     engine?: string;
     reason?: string;
     error?: string;
+  }>;
+  localVoiceLock?: (payload: {
+    action: 'status' | 'enroll' | 'verify' | 'clear';
+    audioBase64?: string;
+    sampleRate?: number;
+    threshold?: number;
+    id?: string;
+  }) => Promise<{
+    type: 'voice_result';
+    id: string;
+    ok: boolean;
+    action: 'status' | 'enroll' | 'verify' | 'clear';
+    neuralAvailable: boolean;
+    hasProfile: boolean;
+    matched?: boolean;
+    score?: number;
+    message: string;
   }>;
   localOllamaGenerate: (payload: {
     prompt: string;

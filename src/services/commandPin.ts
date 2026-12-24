@@ -12,8 +12,27 @@
  */
 
 export const COMMAND_PIN_STORAGE_KEY = 'miki.commandPin.v1';
+export const COMMAND_PIN_ENABLED_STORAGE_KEY = 'miki.commandPinEnabled.v1';
 export const COMMAND_PIN_MIN_LENGTH = 4;
 export const COMMAND_PIN_MAX_LENGTH = 8;
+
+export function isCommandPinEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(COMMAND_PIN_ENABLED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setCommandPinEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(COMMAND_PIN_ENABLED_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export interface StoredCommandPin {
   saltHex: string;

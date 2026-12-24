@@ -17,8 +17,9 @@ import { createPortal } from 'react-dom';
 import {
   buildVoiceProfileFromFrames,
   hashOwnerPin,
-  scoreVoiceMatch,
+  scoreVoiceSession,
   verifyOwnerPin,
+  VOICE_LOCK_DEFAULT_THRESHOLD,
   VOICE_LOCK_MIN_ENROLL_FRAMES,
   VOICE_LOCK_SAMPLE_RATE,
   type VoiceBridgeResult,
@@ -289,7 +290,56 @@ export function VoiceLockModal({
       setLiveRms(Math.min(1, rms * 8));
     }, 80);
 
-    // Primary bulletproof path: MediaRecorder -> decodeAudioData (works reliably on Windows Chrome/Edge!)
+    // Primary path: raw Web Audio PCM (EXACT same pipeline as live Gemini voice verification —
+    // avoids Opus lossy codec mismatch that lowered owner match scores!)
+    if (typeof ctx.createScriptProcessor === 'function') {
+      try {
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const silent = ctx.createGain();
+        silent.gain.value = 0;
+        const frames: Float32Array[] = [];
+
+        const finishRawPcm = () => {
+          if (finished) return;
+          finished = true;
+          processor.onaudioprocess = null;
+          try {
+            processor.disconnect();
+            silent.disconnect();
+          } catch {
+            // Ignore
+          }
+          const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+          cleanupMedia();
+          void ctx.close().catch(() => {});
+          emitDecoded(frames, elapsedSec);
+        };
+
+        processor.onaudioprocess = (ev) => {
+          if (finished) return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          const resampled = downsampleFloat32(
+            ch,
+            ev.inputBuffer.sampleRate || ctx.sampleRate || VOICE_LOCK_SAMPLE_RATE,
+            VOICE_LOCK_SAMPLE_RATE
+          );
+          const rawRms = computeRms(resampled);
+          if (rawRms > peakRms) peakRms = rawRms;
+          frames.push(new Float32Array(applyGentleMicGain(resampled, rawRms)));
+        };
+
+        source.connect(processor);
+        processor.connect(silent);
+        silent.connect(ctx.destination);
+        cleanupRef.current = finishRawPcm;
+        endTimer = window.setTimeout(finishRawPcm, durationMs);
+        return;
+      } catch {
+        // Fall through to MediaRecorder fallback below
+      }
+    }
+
+    // Fallback path: MediaRecorder -> decodeAudioData
     if (typeof MediaRecorder !== 'undefined') {
       const preferredTypes = [
         'audio/webm;codecs=opus',
@@ -357,50 +407,13 @@ export function VoiceLockModal({
         endTimer = window.setTimeout(stopRecorder, durationMs);
         return;
       } catch {
-        // Fall through to ScriptProcessorNode fallback below
+        // Nothing else available
       }
     }
 
-    // Fallback path when MediaRecorder is unavailable
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    const silent = ctx.createGain();
-    silent.gain.value = 0;
-    const frames: Float32Array[] = [];
-
-    const finishFallback = () => {
-      if (finished) return;
-      finished = true;
-      processor.onaudioprocess = null;
-      try {
-        processor.disconnect();
-        silent.disconnect();
-      } catch {
-        // Ignore
-      }
-      const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
-      cleanupMedia();
-      void ctx.close().catch(() => {});
-      emitDecoded(frames, elapsedSec);
-    };
-
-    processor.onaudioprocess = (ev) => {
-      if (finished) return;
-      const ch = ev.inputBuffer.getChannelData(0);
-      const resampled = downsampleFloat32(
-        ch,
-        ev.inputBuffer.sampleRate || ctx.sampleRate || VOICE_LOCK_SAMPLE_RATE,
-        VOICE_LOCK_SAMPLE_RATE
-      );
-      const rawRms = computeRms(resampled);
-      if (rawRms > peakRms) peakRms = rawRms;
-      frames.push(new Float32Array(applyGentleMicGain(resampled, rawRms)));
-    };
-
-    source.connect(processor);
-    processor.connect(silent);
-    silent.connect(ctx.destination);
-    cleanupRef.current = finishFallback;
-    endTimer = window.setTimeout(finishFallback, durationMs);
+    cleanupMedia();
+    void ctx.close().catch(() => {});
+    emitDecoded([], 0.1);
   };
 
   const handleEnroll = async () => {
@@ -471,21 +484,20 @@ export function VoiceLockModal({
     setTesting(true);
     await captureMicSeconds(2400, (frames, _b64, peakRms) => {
       setTesting(false);
-      const scores: number[] = [];
-      for (const f of frames) {
-        const res = scoreVoiceMatch(state.profile!, f, VOICE_LOCK_SAMPLE_RATE);
-        if (res.active) scores.push(res.score);
-      }
-      if (scores.length < 3) {
-        setStatusMsg(`No clear speech detected during test (peak RMS ${peakRms.toFixed(3)}). মাইকে একটু জোরে কথা বলুন।`);
+      const res = scoreVoiceSession(
+        state.profile!,
+        frames,
+        VOICE_LOCK_SAMPLE_RATE,
+        state.threshold
+      );
+      if (res.activeFrames < 2) {
+        setStatusMsg(`কোনো পরিষ্কার কথা পাওয়া যায়নি (peak RMS ${peakRms.toFixed(3)})। মাইকের কাছে এসে স্বাভাবিকভাবে বলুন।`);
         return;
       }
-      const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-      const matched = avg >= state.threshold;
       setStatusMsg(
-        matched
-          ? `MATCHED (${Math.round(avg * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — MIKI accepts this voice.`
-          : `BLOCKED (${Math.round(avg * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — MIKI ignores this voice. (নিজের ভয়েস ব্লক হলে Sensitivity একটু কমান অথবা Re-Enroll করুন।)`
+        res.matched
+          ? `MATCHED (${Math.round(res.score * 100)}% vs ${Math.round(state.threshold * 100)}% threshold · ${res.voicedFrames} voiced frames) — মিকি আপনার কণ্ঠ চিনতে পেরেছে!`
+          : `BLOCKED (${Math.round(res.score * 100)}% vs ${Math.round(state.threshold * 100)}% threshold) — Sensitivity একটু কমান (যেমন 55–62%) অথবা Re-Enroll (4s) দিন।`
       );
     });
   };
@@ -769,12 +781,25 @@ export function VoiceLockModal({
           <div className="mt-3 border-t border-sky-400/10 pt-3">
             <div className="flex items-center justify-between text-[10.5px] font-mono text-slate-300">
               <span>Match Sensitivity</span>
-              <span>{Math.round(state.threshold * 100)}%</span>
+              <div className="flex items-center gap-2">
+                <span>{Math.round(state.threshold * 100)}%</span>
+                {Math.abs(state.threshold - VOICE_LOCK_DEFAULT_THRESHOLD) > 0.01 && !controlsProtected ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateState({ ...state, threshold: VOICE_LOCK_DEFAULT_THRESHOLD })
+                    }
+                    className="rounded border border-sky-400/30 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/15"
+                  >
+                    Reset 62%
+                  </button>
+                ) : null}
+              </div>
             </div>
             <input
               type="range"
-              min={0.6}
-              max={0.92}
+              min={0.45}
+              max={0.88}
               step={0.02}
               disabled={controlsProtected}
               value={state.threshold}
@@ -784,10 +809,15 @@ export function VoiceLockModal({
               className="mt-1.5 w-full accent-sky-400 disabled:opacity-40"
             />
             <div className="flex justify-between text-[9.5px] font-mono text-slate-500">
-              <span>Relaxed (60%)</span>
-              <span>Balanced (76%)</span>
-              <span>Strict (92%)</span>
+              <span>Relaxed (45%)</span>
+              <span>Balanced (62%)</span>
+              <span>Strict (88%)</span>
             </div>
+            {state.profile && (!state.profile.subVectors || state.profile.subVectors.length === 0) ? (
+              <p className="mt-2 rounded-lg border border-amber-400/25 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] text-amber-200">
+                পুরনো ভয়েসপ্রিন্ট পাওয়া গেছে — ভালো রেজাল্টের জন্য একবার <strong>Re-Enroll (4s)</strong> দিন।
+              </p>
+            ) : null}
           </div>
         </div>
 

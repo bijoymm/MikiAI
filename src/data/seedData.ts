@@ -23,7 +23,7 @@ export const INITIAL_TELEMETRY: SystemTelemetry = {
   diskPercent: 0,
   diskUsedGb: 0,
   diskTotalGb: 0,
-  gpuName: 'Not connected',
+  gpuName: '',
   gpuTempC: 0,
   gpuUtilPercent: 0,
   networkMbps: 0,

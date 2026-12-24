@@ -17,6 +17,7 @@ const path = require('node:path');
 const { createDesktopUpdater } = require('./updater.cjs');
 const { createVideoEngine } = require('./videoEngine.cjs');
 const { createLocalEngineSupervisor } = require('./localEngines.cjs');
+const { readPdfFile } = require('./pdfReader.cjs');
 
 const IS_DEV = !app.isPackaged;
 const DEV_URL = process.env.MIKI_DEV_URL || 'http://localhost:3000';
@@ -71,8 +72,11 @@ function getAllowedFolderRoot(folderKey) {
     downloads: path.join(home, 'Downloads'),
     documents: path.join(home, 'Documents'),
     desktop: path.join(home, 'Desktop'),
+    pictures: path.join(home, 'Pictures'),
+    videos: path.join(home, 'Videos'),
+    music: path.join(home, 'Music'),
   };
-  return map[folderKey] || null;
+  return map[String(folderKey || '').toLowerCase()] || null;
 }
 
 function resolveConfinedPath(folderKey, filename) {
@@ -110,6 +114,55 @@ function getCpuUsageSample() {
 }
 
 let prevCpu = getCpuUsageSample();
+let cachedStaticGpuName = null;
+let staticGpuChecked = false;
+
+async function collectGpuTelemetry() {
+  // 1. Try nvidia-smi for real GPU name + utilization % + temperature °C
+  const smi = await execFilePromise(
+    'nvidia-smi',
+    ['--query-gpu=name,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
+    2500
+  );
+  if (smi.ok && smi.output) {
+    const firstLine = smi.output.split(/\r?\n/)[0] || '';
+    const parts = firstLine.split(',').map((s) => s.trim());
+    if (parts[0]) {
+      return {
+        gpuName: parts[0],
+        gpuUtilPercent: Math.min(100, Math.max(0, Math.round(Number(parts[1]) || 0))),
+        gpuTempC: Math.max(0, Math.round(Number(parts[2]) || 0)),
+      };
+    }
+  }
+
+  // 2. Fallback once to Windows CIM VideoController name (AMD/Intel/Integrated)
+  if (!staticGpuChecked) {
+    staticGpuChecked = true;
+    if (process.platform === 'win32') {
+      const cim = await execFilePromise(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch "Microsoft Basic" } | Select-Object -First 1 -ExpandProperty Name)',
+        ],
+        3500
+      );
+      if (cim.ok && cim.output) {
+        const cleaned = cim.output.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+        if (cleaned) cachedStaticGpuName = cleaned;
+      }
+    }
+  }
+
+  return {
+    gpuName: cachedStaticGpuName || '',
+    gpuUtilPercent: 0,
+    gpuTempC: 0,
+  };
+}
 
 async function collectHardwareTelemetry() {
   const curCpu = getCpuUsageSample();
@@ -143,6 +196,8 @@ async function collectHardwareTelemetry() {
     }
   }
 
+  const gpu = await collectGpuTelemetry();
+
   return {
     cpuPercent,
     ramPercent,
@@ -151,6 +206,9 @@ async function collectHardwareTelemetry() {
     diskPercent,
     diskUsedGb,
     diskTotalGb,
+    gpuName: gpu.gpuName,
+    gpuUtilPercent: gpu.gpuUtilPercent,
+    gpuTempC: gpu.gpuTempC,
     uptimeSeconds: Math.round(os.uptime()),
     hostname: os.hostname(),
     platform: process.platform,
@@ -305,12 +363,79 @@ function registerIpcHandlers() {
     if (key === 'lock_screen') {
       return execFilePromise('rundll32.exe', ['user32.dll,LockWorkStation'], 5000);
     }
+    if (key === 'shutdown') {
+      const res = await execFilePromise('shutdown.exe', ['/s', '/t', '30'], 5000);
+      return res.ok
+        ? { ok: true, output: 'PC ৩০ সেকেন্ডের মধ্যে বন্ধ (Shutdown) হবে। বাতিল করতে বলুন "Cancel shutdown"।' }
+        : res;
+    }
+    if (key === 'restart') {
+      const res = await execFilePromise('shutdown.exe', ['/r', '/t', '30'], 5000);
+      return res.ok
+        ? { ok: true, output: 'PC ৩০ সেকেন্ডের মধ্যে রিস্টার্ট হবে। বাতিল করতে বলুন "Cancel shutdown"।' }
+        : res;
+    }
+    if (key === 'cancel_shutdown') {
+      const res = await execFilePromise('shutdown.exe', ['/a'], 5000);
+      return res.ok
+        ? { ok: true, output: 'Shutdown / Restart বাতিল করা হয়েছে।' }
+        : { ok: false, output: 'কোনো চলমান shutdown/restart পাওয়া যায়নি।' };
+    }
+    if (key === 'sleep') {
+      const res = await execFilePromise('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], 5000);
+      return res.ok ? { ok: true, output: 'PC Sleep মোডে যাচ্ছে।' } : res;
+    }
     const script = scripts[key];
     if (!script) {
       return { ok: false, output: `Unsupported PC control action: ${key}` };
     }
     const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
     return res.ok ? { ok: true, output: `Executed ${key.replace(/_/g, ' ')}.` } : res;
+  });
+
+  guardedHandle('miki:list-windows', async () => {
+    if (process.platform !== 'win32') {
+      return { ok: false, output: 'Window list requires Windows (.exe) mode.' };
+    }
+    const script =
+      'Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | Select-Object -First 25 ProcessName, MainWindowTitle | ConvertTo-Json -Compress';
+    const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 8000);
+    if (!res.ok) return res;
+    try {
+      const raw = JSON.parse(res.output);
+      const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+      return {
+        ok: true,
+        output: list.map((w) => `${w.ProcessName}: ${w.MainWindowTitle}`).join('\n') || 'No open windows found.',
+        data: { windows: list },
+      };
+    } catch {
+      return res;
+    }
+  });
+
+  guardedHandle('miki:focus-window', async (_event, rawQuery) => {
+    if (process.platform !== 'win32') {
+      return { ok: false, output: 'App window switching requires Windows (.exe) mode.' };
+    }
+    const query = String(rawQuery || '').trim().slice(0, 80);
+    if (!query) return { ok: false, output: 'No app/window name provided.' };
+    const b64 = Buffer.from(query, 'utf8').toString('base64');
+    const script = [
+      `$q = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')).ToLower()`,
+      '$p = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and ($_.ProcessName.ToLower().Contains($q) -or $_.MainWindowTitle.ToLower().Contains($q)) } | Select-Object -First 1',
+      'if (-not $p) { Write-Output "NOT_FOUND"; exit 0 }',
+      'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport(\\"user32.dll\\")] public static extern bool ShowWindow(IntPtr h, int n);" -Name Win -Namespace Miki',
+      '[Miki.Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null',
+      '[Miki.Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null',
+      'Write-Output ("FOCUSED:" + $p.ProcessName + " — " + $p.MainWindowTitle)',
+    ].join('; ');
+    const res = await execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 9000);
+    if (!res.ok) return res;
+    if (res.output.includes('NOT_FOUND')) {
+      return { ok: false, output: `"${query}" নামের কোনো খোলা উইন্ডো পাওয়া যায়নি।` };
+    }
+    return { ok: true, output: res.output.replace(/^FOCUSED:/, 'Switched to ') };
   });
 
   guardedHandle('miki:organize-folder', async (_event, folderKey) => {
@@ -547,10 +672,123 @@ function registerIpcHandlers() {
     }
     try {
       const text = String(content || '').slice(0, 250 * 1024);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, text, 'utf8');
       return { ok: true, output: `Saved ${path.basename(target)} in ${folderKey}.` };
     } catch (err) {
       return { ok: false, output: err instanceof Error ? err.message : 'File write error.' };
+    }
+  });
+
+  guardedHandle('miki:read-pdf', async (_event, folderKey, filename) => {
+    let target = null;
+    if (filename && String(filename).trim()) {
+      target = resolveConfinedPath(folderKey, filename);
+    } else if (mainWindowRef) {
+      const picked = await dialog.showOpenDialog(mainWindowRef, {
+        title: 'Select PDF to read',
+        properties: ['openFile'],
+        filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+      });
+      if (picked.canceled || !picked.filePaths.length) {
+        return { ok: false, output: 'PDF selection cancelled.' };
+      }
+      target = picked.filePaths[0];
+    }
+    if (!target || !fs.existsSync(target)) {
+      return { ok: false, output: 'PDF file not found or path outside allowed folder.' };
+    }
+    const res = readPdfFile(target, 20000);
+    if (!res.ok) return { ok: false, output: res.error || 'Could not extract PDF text.' };
+    return {
+      ok: true,
+      output: res.text,
+      data: { filename: path.basename(target), chars: res.text.length },
+    };
+  });
+
+  guardedHandle('miki:create-folder', async (_event, folderKey, relativeName) => {
+    const target = resolveConfinedPath(folderKey, relativeName);
+    if (!target) {
+      return { ok: false, output: 'Blocked: invalid folder name or path outside allowed folder.' };
+    }
+    try {
+      fs.mkdirSync(target, { recursive: true });
+      return { ok: true, output: `Created folder "${relativeName}" in ${folderKey}.` };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Folder create error.' };
+    }
+  });
+
+  guardedHandle('miki:delete-item', async (_event, folderKey, relativeName) => {
+    const target = resolveConfinedPath(folderKey, relativeName);
+    if (!target || !fs.existsSync(target)) {
+      return { ok: false, output: 'File or folder not found inside allowed folder.' };
+    }
+    try {
+      // Safe delete: moves to Recycle Bin so accidental voice deletes are recoverable
+      await shell.trashItem(target);
+      return { ok: true, output: `Moved "${relativeName}" (${folderKey}) to Recycle Bin.` };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Delete failed.' };
+    }
+  });
+
+  guardedHandle('miki:rename-item', async (_event, folderKey, oldName, newName) => {
+    const src = resolveConfinedPath(folderKey, oldName);
+    const dest = resolveConfinedPath(folderKey, newName);
+    if (!src || !dest || !fs.existsSync(src)) {
+      return { ok: false, output: 'Source not found or invalid target name.' };
+    }
+    if (fs.existsSync(dest)) {
+      return { ok: false, output: `"${newName}" already exists in ${folderKey}.` };
+    }
+    try {
+      fs.renameSync(src, dest);
+      return { ok: true, output: `Renamed "${oldName}" → "${newName}" in ${folderKey}.` };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Rename failed.' };
+    }
+  });
+
+  guardedHandle('miki:move-item', async (_event, srcFolder, srcName, destFolder, destName) => {
+    const src = resolveConfinedPath(srcFolder, srcName);
+    const dest = resolveConfinedPath(destFolder, destName || srcName);
+    if (!src || !dest || !fs.existsSync(src)) {
+      return { ok: false, output: 'Source not found or destination outside allowed folders.' };
+    }
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      try {
+        fs.renameSync(src, dest);
+      } catch {
+        fs.cpSync(src, dest, { recursive: true });
+        fs.rmSync(src, { recursive: true, force: true });
+      }
+      return {
+        ok: true,
+        output: `Moved "${srcName}" from ${srcFolder} to ${destFolder}/${destName || srcName}.`,
+      };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Move failed.' };
+    }
+  });
+
+  guardedHandle('miki:copy-item', async (_event, srcFolder, srcName, destFolder, destName) => {
+    const src = resolveConfinedPath(srcFolder, srcName);
+    const dest = resolveConfinedPath(destFolder, destName || srcName);
+    if (!src || !dest || !fs.existsSync(src)) {
+      return { ok: false, output: 'Source not found or destination outside allowed folders.' };
+    }
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.cpSync(src, dest, { recursive: true, force: false, errorOnExist: true });
+      return {
+        ok: true,
+        output: `Copied "${srcName}" from ${srcFolder} to ${destFolder}/${destName || srcName}.`,
+      };
+    } catch (err) {
+      return { ok: false, output: err instanceof Error ? err.message : 'Copy failed.' };
     }
   });
 
@@ -663,6 +901,19 @@ function registerIpcHandlers() {
     localEngineSupervisor
       ? localEngineSupervisor.localVoiceTts(payload)
       : { ok: false, reason: 'unavailable', error: 'Local engine supervisor unavailable.' }
+  );
+  guardedHandle('miki:local-voice-lock', async (_event, payload) =>
+    localEngineSupervisor
+      ? localEngineSupervisor.localVoiceLock(payload)
+      : {
+          type: 'voice_result',
+          id: String(payload?.id || ''),
+          ok: false,
+          action: payload?.action || 'status',
+          neuralAvailable: false,
+          hasProfile: false,
+          message: 'Local engine supervisor unavailable.',
+        }
   );
   guardedHandle('miki:local-ollama-generate', async (_event, payload) =>
     localEngineSupervisor

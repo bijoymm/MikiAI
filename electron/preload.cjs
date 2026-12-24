@@ -24,6 +24,16 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
   writeUserTextFile: (folder, filename, content) =>
     ipcRenderer.invoke('miki:write-file', folder, filename, content),
   findDuplicateFiles: (folder) => ipcRenderer.invoke('miki:find-duplicates', folder),
+  readPdfFile: (folder, filename) => ipcRenderer.invoke('miki:read-pdf', folder, filename),
+  createFolder: (folder, relativeName) => ipcRenderer.invoke('miki:create-folder', folder, relativeName),
+  deleteItem: (folder, relativeName) => ipcRenderer.invoke('miki:delete-item', folder, relativeName),
+  renameItem: (folder, oldName, newName) => ipcRenderer.invoke('miki:rename-item', folder, oldName, newName),
+  moveItem: (srcFolder, srcName, destFolder, destName) =>
+    ipcRenderer.invoke('miki:move-item', srcFolder, srcName, destFolder, destName),
+  copyItem: (srcFolder, srcName, destFolder, destName) =>
+    ipcRenderer.invoke('miki:copy-item', srcFolder, srcName, destFolder, destName),
+  listWindows: () => ipcRenderer.invoke('miki:list-windows'),
+  focusWindow: (query) => ipcRenderer.invoke('miki:focus-window', query),
   update: {
     getState: () => ipcRenderer.invoke('miki:update-get-state'),
     check: () => ipcRenderer.invoke('miki:update-check'),
@@ -59,6 +69,7 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
     getVoiceSampleStatus: () => ipcRenderer.invoke('miki:voice-sample-status'),
     saveVoiceSample: (payload) => ipcRenderer.invoke('miki:voice-save-sample', payload),
     localVoiceTts: (payload) => ipcRenderer.invoke('miki:local-voice-tts', payload),
+    localVoiceLock: (payload) => ipcRenderer.invoke('miki:local-voice-lock', payload),
     localOllamaGenerate: (payload) => ipcRenderer.invoke('miki:local-ollama-generate', payload),
     localComfyImage: (payload) => ipcRenderer.invoke('miki:local-comfy-image', payload),
   },

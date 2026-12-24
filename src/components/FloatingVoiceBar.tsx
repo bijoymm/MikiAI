@@ -1,4 +1,4 @@
-import { Mic, Shield, ShieldCheck, Square, Users } from 'lucide-react';
+import { Mic, Shield, ShieldCheck, Square, Users, VolumeX } from 'lucide-react';
 import {
   type MikiVoiceGender,
   VOICE_NAME_BY_GENDER,
@@ -9,6 +9,7 @@ interface FloatingVoiceBarProps {
   voiceState: VoiceState;
   lastTranscript: string;
   onToggleVoice: () => void;
+  onStopSpeaking?: () => void;
   voiceGender: MikiVoiceGender;
   onSelectVoiceGender: (gender: MikiVoiceGender) => void;
   isMutedByVoice?: boolean;
@@ -20,6 +21,7 @@ export function FloatingVoiceBar({
   voiceState,
   lastTranscript,
   onToggleVoice,
+  onStopSpeaking,
   voiceGender,
   onSelectVoiceGender,
   isMutedByVoice = false,
@@ -61,6 +63,18 @@ export function FloatingVoiceBar({
           )}
           {isActive ? 'STOP SESSION' : 'TALK TO MIKI'}
         </button>
+
+        {voiceState === 'speaking' && !isMutedByVoice && onStopSpeaking ? (
+          <button
+            type="button"
+            onClick={onStopSpeaking}
+            title="Interrupt MIKI mid-sentence"
+            className="flex items-center gap-1.5 rounded-full border border-rose-400/50 bg-rose-500/20 px-3.5 py-1.5 text-[11px] font-bold tracking-[0.04em] text-rose-100 hover:bg-rose-500/35 transition-colors whitespace-nowrap shrink-0"
+          >
+            <VolumeX className="h-3.5 w-3.5" />
+            STOP
+          </button>
+        ) : null}
 
         <div className="min-w-[180px] max-w-[380px]">
           <div className="flex items-center gap-2">

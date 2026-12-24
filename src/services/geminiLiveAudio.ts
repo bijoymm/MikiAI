@@ -545,6 +545,7 @@ export interface GeminiLiveSessionCallbacks {
   voiceGender: MikiVoiceGender;
   onStateChange: (state: VoiceState) => void;
   onMuteChange?: (muted: boolean) => void;
+  onBeforeMute?: () => Promise<void>;
   onMicLevel?: (label: string, rms: number, active: boolean) => void;
   onOutputLevel?: (level: number) => void;
   onTranscript?: (text: string, role: 'operator' | 'miki') => void;
@@ -591,6 +592,8 @@ export class GeminiLiveAudioClient {
   private lastDirectCmdKey = '';
   private recentInputWindow = '';
   private recentInputResetAt = 0;
+  private mutePending = false;
+  private interruptedUntilMs = 0;
 
   constructor(callbacks: GeminiLiveSessionCallbacks) {
     this.callbacks = callbacks;
@@ -623,6 +626,46 @@ export class GeminiLiveAudioClient {
 
   public getOutputLevel(): number {
     return this.currentOutputLevel;
+  }
+
+  /**
+   * Immediately stops MIKI's currently playing speech (mid-sentence barge-in)
+   * while keeping the mic & live session connected.
+   */
+  public stopSpeaking(): void {
+    this.interruptedUntilMs = Date.now() + 900;
+    this.stopQueuedPlayback();
+    this.callbacks.onTurnComplete?.();
+    if (!this.stopped) {
+      this.setState('listening');
+      this.callbacks.onStatusLog?.('INFO', 'MIKI speech interrupted — listening.');
+    }
+  }
+
+  /**
+   * Public mute setter so text commands ("mute" / "চুপ হও") behave identically
+   * to voice mute commands.
+   */
+  public async requestMute(muted: boolean): Promise<void> {
+    if (!muted) {
+      this.mutePending = false;
+      this.setMutedByVoice(false);
+      return;
+    }
+    if (this.isMutedByVoice || this.mutePending) return;
+    this.mutePending = true;
+    this.stopQueuedPlayback();
+    if (this.callbacks.onBeforeMute) {
+      try {
+        await this.callbacks.onBeforeMute();
+      } catch {
+        // Proceed with mute even if announcement fails
+      }
+    }
+    this.mutePending = false;
+    if (!this.stopped) {
+      this.setMutedByVoice(true);
+    }
   }
 
   private ensureOutputAnalyser(): AnalyserNode | null {
@@ -1045,11 +1088,11 @@ export class GeminiLiveAudioClient {
 
       const command = detectVoiceMuteCommand(parsed.inputTranscript);
       if (command === 'mute') {
-        this.setMutedByVoice(true);
+        void this.requestMute(true);
         return;
       }
       if (command === 'unmute') {
-        this.setMutedByVoice(false);
+        void this.requestMute(false);
       } else if (!this.isMutedByVoice && this.activeSources.size === 0) {
         this.setState('thinking');
       }
@@ -1074,8 +1117,8 @@ export class GeminiLiveAudioClient {
     }
 
     // Audio Output Gate: silently drop incoming PCM chunks while muted by voice
-    // (outgoing mic streaming remains active so "Miki speak" / "কথা বলো" still works)
-    if (!this.isMutedByVoice) {
+    // or right after a manual stopSpeaking() barge-in.
+    if (!this.isMutedByVoice && !this.mutePending && Date.now() > this.interruptedUntilMs) {
       for (const base64Audio of parsed.audioChunksBase64) {
         this.enqueuePcm24kAudio(base64Audio);
       }

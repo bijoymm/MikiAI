@@ -524,6 +524,56 @@ function createLocalEngineSupervisor() {
     }
   }
 
+  async function localVoiceLock(payload) {
+    const action =
+      payload?.action === 'enroll' || payload?.action === 'verify' || payload?.action === 'clear'
+        ? payload.action
+        : 'status';
+    const id = String(payload?.id || `vl-${Date.now()}`);
+    try {
+      const endpoint = `${VOICE_URL}/voice-lock/${action}`;
+      const res =
+        action === 'status'
+          ? await fetchWithTimeout(endpoint, {}, 4000)
+          : await fetchWithTimeout(
+              endpoint,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  audioBase64: payload?.audioBase64 ? String(payload.audioBase64) : undefined,
+                  sampleRate: Number(payload?.sampleRate || 16000),
+                  threshold:
+                    typeof payload?.threshold === 'number' ? payload.threshold : undefined,
+                }),
+              },
+              action === 'enroll' ? 30_000 : 8_000
+            );
+      const data = await res.json().catch(() => ({}));
+      return {
+        type: 'voice_result',
+        id,
+        ok: Boolean(data.ok),
+        action,
+        neuralAvailable: Boolean(data.neuralAvailable),
+        hasProfile: Boolean(data.hasProfile),
+        matched: typeof data.matched === 'boolean' ? data.matched : undefined,
+        score: typeof data.score === 'number' ? data.score : undefined,
+        message: String(data.message || data.error || (res.ok ? 'OK' : `HTTP ${res.status}`)),
+      };
+    } catch (err) {
+      return {
+        type: 'voice_result',
+        id,
+        ok: false,
+        action,
+        neuralAvailable: false,
+        hasProfile: false,
+        message: err instanceof Error ? err.message : 'Local voice engine offline.',
+      };
+    }
+  }
+
   function shutdownAll() {
     for (const [key, proc] of spawned.entries()) {
       killProcessTree(proc);
@@ -537,6 +587,7 @@ function createLocalEngineSupervisor() {
     getVoiceSampleStatus,
     saveVoiceSample,
     localVoiceTts,
+    localVoiceLock,
     localOllamaGenerate,
     localComfyGenerateImage,
     shutdownAll,

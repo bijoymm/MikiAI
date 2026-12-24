@@ -1,28 +1,49 @@
 import { Player } from '@remotion/player';
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Code2,
-  Cpu,
   Download,
   FileJson2,
   Film,
   FolderOpen,
   Image as ImageIcon,
+  Layers,
   Maximize2,
   Mic,
-  MonitorPlay,
   Music,
   Play,
   RefreshCw,
-  SlidersHorizontal,
+  Settings2,
   Sparkles,
   Square,
   Upload,
   Volume2,
   VolumeX,
+  Wand2,
+  X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AbsoluteFill,
+  Audio,
+  Easing,
+  Img,
+  interpolate,
+  random,
+  Sequence,
+  spring,
+  useCurrentFrame,
+  useVideoConfig,
+  Video,
+} from 'remotion';
 import { MikiVideoComposition } from '../../remotion/MikiVideoComposition';
+import { CustomTsxErrorBoundary } from '../CustomTsxErrorBoundary';
+import {
+  compileCustomRemotionTsx,
+  CUSTOM_TSX_TEMPLATES,
+} from '../../services/customTsxRunner';
 import {
   blobToBase64,
   computeSceneDurationsFromAudio,
@@ -52,6 +73,7 @@ import {
   type VideoRenderJob,
   type VideoResolutionKey,
   type VideoScene,
+  type VideoSceneVisualKind,
   type VideoThemeKey,
 } from '../../services/videoStudio';
 
@@ -655,6 +677,16 @@ export async function exportBrowserWebmVideo(
   });
 }
 
+const VISUAL_KINDS: VideoSceneVisualKind[] = ['hero', 'stats', 'features', 'timeline', 'cta'];
+
+function formatDurationLabel(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0s';
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
 export function VideoStudioView({
   spec,
   onChangeSpec,
@@ -672,11 +704,29 @@ export function VideoStudioView({
 }: VideoStudioViewProps) {
   const [commandInput, setCommandInput] = useState('');
   const [lastPreviewHint, setLastPreviewHint] = useState<string | null>(null);
-  const [codeTab, setCodeTab] = useState<'tsx' | 'json'>('tsx');
+  const [inspectorTab, setInspectorTab] = useState<'ai' | 'export' | 'scenes' | 'code'>('ai');
+  const [codeTab, setCodeTab] = useState<'tsx' | 'custom' | 'json'>('tsx');
+  const [selectedSceneIdx, setSelectedSceneIdx] = useState(0);
   const [jsonDraft, setJsonDraft] = useState('');
   const [jsonError, setJsonError] = useState<string | null>(null);
-  const [showInspector, setShowInspector] = useState(true);
   const [justUpdatedCode, setJustUpdatedCode] = useState(false);
+  const [customTsxDraft, setCustomTsxDraft] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('miki.customTsxDraft.v1');
+      if (saved && saved.trim().length > 20) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return CUSTOM_TSX_TEMPLATES[0].code;
+  });
+  const [customTsxActive, setCustomTsxActive] = useState(false);
+  const [customTsxVersion, setCustomTsxVersion] = useState(0);
+  const [customTsxError, setCustomTsxError] = useState<string | null>(null);
+  const [customTsxExportName, setCustomTsxExportName] = useState<string | null>(null);
+  const [compiledCustomComp, setCompiledCustomComp] = useState<React.ComponentType<
+    Record<string, unknown>
+  > | null>(null);
+  const [codeModalOpen, setCodeModalOpen] = useState(false);
 
   // Local RTX 4060 engine health + Owner Voice Cloning state
   const [localEngines, setLocalEngines] = useState<LocalEnginesStatus | null>(null);
@@ -689,6 +739,7 @@ export function VideoStudioView({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const cmdInputRef = useRef<HTMLInputElement | null>(null);
 
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
   const isElectron = engineStatus?.platform === 'electron';
@@ -697,8 +748,25 @@ export function VideoStudioView({
   const isBusy =
     generatingFullVideo || activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
 
-  const cmdInputRef = useRef<HTMLInputElement | null>(null);
+  const activeScenes = useMemo(
+    () => (spec.scenes && spec.scenes.length > 0 ? spec.scenes : DEFAULT_VIDEO_SCENES),
+    [spec.scenes],
+  );
+  const safeSceneIdx = Math.min(Math.max(0, selectedSceneIdx), Math.max(0, activeScenes.length - 1));
+  const selectedScene = activeScenes[safeSceneIdx] ?? activeScenes[0];
   const liveCode = useMemo(() => generateLiveCompositionCode(spec), [spec]);
+  const palette = THEME_PALETTES[spec.theme] ?? THEME_PALETTES.cyber;
+
+  useEffect(() => {
+    if (selectedSceneIdx >= activeScenes.length) {
+      setSelectedSceneIdx(Math.max(0, activeScenes.length - 1));
+    }
+  }, [activeScenes.length, selectedSceneIdx]);
+
+  const updateSceneAt = (idx: number, patch: Partial<VideoScene>) => {
+    const next = activeScenes.map((scene, i) => (i === idx ? { ...scene, ...patch } : scene));
+    onChangeSpec({ scenes: next });
+  };
 
   const refreshLocalEngines = useCallback(async () => {
     const api = window.mikiDesktop?.engines;
@@ -806,7 +874,7 @@ export function VideoStudioView({
     const musicVol = spec.musicVolume ?? DEFAULT_MUSIC_VOLUME;
 
     setGeneratingFullVideo(true);
-    setGenStatusText('1/4 Generating storyboard & script (Cloud Gemini -> Ollama qwen2.5:14b)...');
+    setGenStatusText('1/4 Generating storyboard & script (Cloud Gemini → Ollama qwen2.5:14b)...');
     onLogActivity?.('code', `AI Script started for "${topic}" (${language.toUpperCase()})`);
 
     try {
@@ -836,7 +904,7 @@ export function VideoStudioView({
       }
 
       // 3/4 Generate Voiceover (DEFAULT Local Cloned -> Cloud Gemini TTS fallback)
-      setGenStatusText('3/4 Generating voiceover (Local Cloned -> Cloud Gemini TTS)...');
+      setGenStatusText('3/4 Generating voiceover (Local Cloned → Cloud Gemini TTS)...');
       const voiceRes = await synthesizeVoiceoverHybrid(story.narrationScript, {
         language,
         preference: voicePref,
@@ -882,7 +950,8 @@ export function VideoStudioView({
         musicVolume: musicVol,
         outputFormat: 'mp4',
       });
-      setGenStatusText('Ready! Preview live or click Render & Download MP4.');
+      setSelectedSceneIdx(0);
+      setGenStatusText('Ready — preview live or click Render & Download MP4.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Generation error';
       setGenStatusText(`Error: ${msg}`);
@@ -891,6 +960,66 @@ export function VideoStudioView({
       setGeneratingFullVideo(false);
     }
   };
+
+  // Persist custom TSX draft locally so user never loses edits
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('miki.customTsxDraft.v1', customTsxDraft);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customTsxDraft]);
+
+  const handleRunCustomTsx = useCallback(
+    (sourceOverride?: string) => {
+      const code = sourceOverride ?? customTsxDraft;
+      const runtimeScope: Record<string, unknown> = {
+        React,
+        useState,
+        useEffect,
+        useMemo,
+        useRef,
+        useCallback,
+        AbsoluteFill,
+        Audio,
+        Easing,
+        Img,
+        Video,
+        Sequence,
+        interpolate,
+        spring,
+        random,
+        useCurrentFrame,
+        useVideoConfig,
+      };
+      const compiled = compileCustomRemotionTsx<React.ComponentType<Record<string, unknown>>>(
+        code,
+        runtimeScope,
+      );
+      if (!compiled.ok || !compiled.Component) {
+        setCustomTsxError(compiled.error || 'Compilation failed.');
+        onLogActivity?.('render', `Custom TSX error: ${compiled.error || 'Failed'}`);
+        return;
+      }
+      const UserComp = compiled.Component;
+      const WrappedComp: React.ComponentType<Record<string, unknown>> = (props) => (
+        <CustomTsxErrorBoundary
+          resetKey={String(props.__mikiResetKey ?? '')}
+          onError={(msg) => setCustomTsxError(msg)}
+        >
+          <UserComp {...props} />
+        </CustomTsxErrorBoundary>
+      );
+      setCompiledCustomComp(() => WrappedComp);
+      setCustomTsxExportName(compiled.exportName || 'CustomScene');
+      setCustomTsxError(null);
+      setCustomTsxActive(true);
+      setCustomTsxVersion((v) => v + 1);
+      setJustUpdatedCode(true);
+      onLogActivity?.('code', `Custom TSX running live: <${compiled.exportName || 'CustomScene'} />`);
+    },
+    [customTsxDraft, onLogActivity],
+  );
 
   // Sync JSON editor draft whenever spec changes externally (voice command or controls)
   useEffect(() => {
@@ -906,10 +1035,11 @@ export function VideoStudioView({
       muteAudio: spec.muteAudio,
       trimStartSec: spec.trimStartSec,
       trimEndSec: spec.trimEndSec,
+      scenes: activeScenes,
     };
     setJsonDraft(JSON.stringify(editable, null, 2));
     setJsonError(null);
-  }, [spec]);
+  }, [spec, activeScenes]);
 
   // Brief calm highlight when agent updates video code live
   useEffect(() => {
@@ -964,6 +1094,27 @@ export function VideoStudioView({
       if (parsed.trimEndSec === null || (typeof parsed.trimEndSec === 'number' && Number.isFinite(parsed.trimEndSec))) {
         patch.trimEndSec = parsed.trimEndSec;
       }
+      if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
+        const sanitized = parsed.scenes
+          .filter((item): item is VideoScene => Boolean(item && typeof item === 'object'))
+          .slice(0, 24)
+          .map((item, idx) => ({
+            id: typeof item.id === 'string' && item.id.trim() ? item.id : `scene-${idx + 1}`,
+            label: typeof item.label === 'string' ? item.label.slice(0, 32) : `SCENE ${idx + 1}`,
+            headline: typeof item.headline === 'string' ? item.headline.slice(0, 120) : `Scene ${idx + 1}`,
+            body: typeof item.body === 'string' ? item.body.slice(0, 320) : '',
+            visualKind: VISUAL_KINDS.includes(item.visualKind) ? item.visualKind : 'hero',
+            ...(typeof item.caption === 'string' ? { caption: item.caption } : {}),
+            ...(typeof item.imageUrl === 'string' ? { imageUrl: item.imageUrl } : {}),
+            ...(Array.isArray(item.bullets) ? { bullets: item.bullets.filter((b) => typeof b === 'string').slice(0, 5) } : {}),
+            ...(typeof item.accentMetric === 'string' ? { accentMetric: item.accentMetric } : {}),
+            ...(typeof item.accentLabel === 'string' ? { accentLabel: item.accentLabel } : {}),
+            ...(typeof item.durationInFrames === 'number' && item.durationInFrames > 0
+              ? { durationInFrames: Math.round(item.durationInFrames) }
+              : {}),
+          }));
+        if (sanitized.length > 0) patch.scenes = sanitized;
+      }
       setJsonError(null);
       onChangeSpec(patch);
     } catch {
@@ -971,303 +1122,144 @@ export function VideoStudioView({
     }
   };
 
-  // Real live pipeline step tracker
-  const pipelineSteps = [
-    { key: 'intent', label: '1. Command', done: activityLog.length > 0 || justUpdatedCode || Boolean(activeJob), active: false },
-    { key: 'code', label: '2. Scene Code', done: Boolean(lastCodeUpdatedAt) || Boolean(activeJob), active: justUpdatedCode },
-    { key: 'preview', label: '3. Live Preview', done: true, active: !isBusy && activeJob?.status !== 'completed' },
-    { key: 'render', label: '4. Render / Export', done: activeJob?.status === 'completed', active: isBusy },
-    { key: 'save', label: '5. Saved', done: activeJob?.status === 'completed', active: false },
-  ];
-
   const durationInFrames = Math.max(60, Math.round(spec.durationSec * spec.fps));
   const playerWrapperClass =
     spec.aspect === 'portrait'
-      ? 'mx-auto w-full max-w-[270px]'
+      ? 'mx-auto w-full max-w-[290px]'
       : spec.aspect === 'square'
-        ? 'mx-auto w-full max-w-[360px]'
-        : 'mx-auto w-full max-w-[640px]';
+        ? 'mx-auto w-full max-w-[420px]'
+        : 'mx-auto w-full max-w-[780px]';
+
+  const safeExportName = buildSafeOutputFilename(
+    spec.outputFilename || spec.title,
+    spec.resolution,
+    spec.aspect,
+    isElectron && ffmpegReady ? 'mp4' : 'webm',
+  );
+
+  // Per-scene estimated duration for storyboard strip display
+  const totalEstimatedFrames = activeScenes.reduce(
+    (sum, s) => sum + (s.durationInFrames && s.durationInFrames > 0 ? s.durationInFrames : 0),
+    0,
+  );
+  const sceneDurationsSec = activeScenes.map((s) => {
+    if (s.durationInFrames && s.durationInFrames > 0 && totalEstimatedFrames > 0) {
+      return Math.max(1, (s.durationInFrames / spec.fps));
+    }
+    return spec.durationSec / Math.max(1, activeScenes.length);
+  });
 
   return (
-    <div className="space-y-4">
-      {/* Header + Engine Status + Parallel Work Badge */}
-      <div className="miki-panel rounded-2xl p-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-2 text-sky-300">
-          <Film className="h-5 w-5" />
-          <h1 className="text-lg font-semibold text-slate-50">MIKI Video Studio</h1>
+    <div className="space-y-3.5">
+      {/* Compact Pro Studio Header */}
+      <header className="miki-panel rounded-2xl px-4 py-3 flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0">
+          <div className="flex items-center gap-2.5">
+            <Film className="h-4 w-4 text-sky-400 shrink-0" />
+            <h1 className="text-sm sm:text-[15px] font-semibold tracking-tight text-slate-50 truncate">
+              Video Studio
+            </h1>
+          </div>
+
+          <span className="hidden sm:inline text-slate-700">|</span>
+
+          {/* Quiet inline engine status dots — zero pill clutter */}
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] font-mono text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  ffmpegReady ? 'bg-emerald-400' : isElectron ? 'bg-amber-400' : 'bg-sky-400'
+                }`}
+              />
+              <span className={ffmpegReady ? 'text-slate-200' : ''}>
+                {ffmpegReady ? 'FFmpeg MP4' : isElectron ? 'FFmpeg missing' : 'Browser WebM'}
+              </span>
+            </span>
+
+            {isElectron ? (
+              <>
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  title={localEngines?.voice.note || 'Local Voice AI (127.0.0.1:8766)'}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      localEngines?.voice.online ? 'bg-emerald-400' : 'bg-slate-600'
+                    }`}
+                  />
+                  <span className={localEngines?.voice.online ? 'text-slate-200' : ''}>Voice</span>
+                </span>
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  title={localEngines?.ollama.note || 'Ollama qwen2.5:14b (127.0.0.1:11434)'}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      localEngines?.ollama.online ? 'bg-emerald-400' : 'bg-slate-600'
+                    }`}
+                  />
+                  <span className={localEngines?.ollama.online ? 'text-slate-200' : ''}>Ollama</span>
+                </span>
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  title={localEngines?.comfyui.note || 'ComfyUI Flux.1 Schnell (127.0.0.1:8188)'}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      localEngines?.comfyui.online ? 'bg-emerald-400' : 'bg-slate-600'
+                    }`}
+                  />
+                  <span className={localEngines?.comfyui.online ? 'text-slate-200' : ''}>ComfyUI</span>
+                </span>
+              </>
+            ) : null}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
-              ffmpegReady
-                ? 'border-emerald-400/40 bg-emerald-500/12 text-emerald-200'
-                : 'border-amber-400/35 bg-amber-500/10 text-amber-200'
-            }`}
-          >
-            <MonitorPlay className="h-3.5 w-3.5" />
-            {ffmpegReady
-              ? `FFmpeg (${engineStatus?.ffmpegSource})`
-              : isElectron
-                ? 'FFmpeg not found'
-                : 'Browser WebM'}
-          </span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {isElectron ? (
-            <>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
-                  localEngines?.voice.online
-                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
-                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
-                }`}
-                title={localEngines?.voice.note || 'Local Voice AI (127.0.0.1:8766)'}
-              >
-                <Mic className="h-3 w-3" />
-                Voice:8766
-              </span>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
-                  localEngines?.ollama.online
-                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
-                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
-                }`}
-                title={localEngines?.ollama.note || 'Ollama qwen2.5:14b (127.0.0.1:11434)'}
-              >
-                <Cpu className="h-3 w-3" />
-                Ollama
-              </span>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
-                  localEngines?.comfyui.online
-                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
-                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
-                }`}
-                title={localEngines?.comfyui.note || 'ComfyUI Flux.1 Schnell (127.0.0.1:8188)'}
-              >
-                <ImageIcon className="h-3 w-3" />
-                ComfyUI
-              </span>
-              <button
-                type="button"
-                disabled={restartingEngines}
-                onClick={() => void handleRestartOfflineEngines()}
-                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2 py-1 text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
-                title="Retry starting offline local engines"
-              >
-                <RefreshCw className={`h-3 w-3 ${restartingEngines ? 'animate-spin' : ''}`} />
-                Auto-Start
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={restartingEngines}
+              onClick={() => void handleRestartOfflineEngines()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/60 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50 transition-colors cursor-pointer"
+              title="Retry starting offline local AI engines"
+            >
+              <RefreshCw className={`h-3 w-3 ${restartingEngines ? 'animate-spin' : ''}`} />
+              Auto-Start
+            </button>
           ) : null}
           {onOpenAvatarFullscreen ? (
             <button
               type="button"
               onClick={onOpenAvatarFullscreen}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/35 bg-violet-500/12 px-2.5 py-1 text-violet-100 hover:bg-violet-500/22"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/60 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:border-violet-400/50 hover:text-violet-100 transition-colors cursor-pointer"
             >
-              <Maximize2 className="h-3.5 w-3.5" />
-              Avatar Fullscreen
+              <Maximize2 className="h-3 w-3" />
+              Avatar
             </button>
           ) : null}
-          <button
-            type="button"
-            onClick={() => setShowInspector((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-sky-200 hover:bg-sky-500/20"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            {showInspector ? 'Hide Settings' : 'Show Settings'}
-          </button>
         </div>
-      </div>
+      </header>
 
-      {/* Live Pipeline Step Tracker */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-        {pipelineSteps.map((step) => (
-          <div
-            key={step.key}
-            className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] font-mono transition-colors ${
-              step.active
-                ? 'border-sky-300/60 bg-sky-500/16 text-sky-100'
-                : step.done
-                  ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
-                  : 'border-sky-400/12 bg-[#060D1A]/60 text-slate-500'
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full shrink-0 ${
-                step.active
-                  ? 'bg-sky-300'
-                  : step.done
-                    ? 'bg-emerald-400'
-                    : 'bg-slate-600'
-              }`}
-            />
-            <span className="truncate">{step.label}</span>
-          </div>
-        ))}
-      </div>
-
-      {/* Quick Voice/Text Command Bar + One-Click Hybrid AI Video Generator */}
-      <form
-        onSubmit={handleSubmitCommand}
-        className="miki-panel rounded-2xl p-3 flex flex-col gap-2.5"
-      >
-        <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
-          <input
-            ref={cmdInputRef}
-            type="text"
-            value={commandInput}
-            onChange={(e) => setCommandInput(e.target.value)}
-            placeholder='Say or type topic: "Future of AI 2 min 4k portrait" or "Coxs Bazar travel video"'
-            className="flex-1 rounded-xl border border-sky-400/20 bg-[#060D1A]/80 px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
-          />
-          {lastPreviewHint ? (
-            <span className="text-[11px] font-mono text-emerald-300 px-1 truncate max-w-[240px]">
-              {lastPreviewHint}
-            </span>
-          ) : null}
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/12 px-3.5 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/22 transition-colors"
-          >
-            Apply Live
-          </button>
-          <button
-            type="button"
-            disabled={generatingFullVideo}
-            onClick={() => void handleGenerateFullTopicVideo()}
-            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/45 bg-violet-500/20 px-4 py-2 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors"
-          >
-            <Sparkles className={`h-3.5 w-3.5 ${generatingFullVideo ? 'animate-pulse' : ''}`} />
-            {generatingFullVideo ? 'Generating AI Assets...' : 'Generate AI Voice + Visuals + Music'}
-          </button>
-        </div>
-        {genStatusText ? (
-          <div className="text-[11px] font-mono text-sky-200 px-1">{genStatusText}</div>
-        ) : null}
-      </form>
-
-      {/* Main Split Workspace: [Live Code + Agent Activity] | [Live Remotion Preview] */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
-        {/* LEFT PANE: Live Remotion Code Screen + Live Activity Trace */}
-        <section
-          className={`miki-panel rounded-2xl p-4 flex flex-col gap-3 min-w-0 transition-colors ${
-            justUpdatedCode ? 'border-emerald-400/55' : ''
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Code2 className="h-4 w-4 text-sky-300" />
-              <span className="text-xs font-semibold text-slate-100">
-                Agent Live Code Screen
-              </span>
-              {justUpdatedCode ? (
-                <span className="font-mono text-[10px] text-emerald-300">
-                  ● UPDATED LIVE
-                </span>
-              ) : null}
-            </div>
-            <div className="inline-flex rounded-lg border border-sky-400/20 bg-[#060D1A]/80 p-0.5 text-[10.5px] font-mono">
-              <button
-                type="button"
-                onClick={() => setCodeTab('tsx')}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
-                  codeTab === 'tsx' ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400'
-                }`}
-              >
-                <Code2 className="h-3 w-3" />
-                Scene TSX
-              </button>
-              <button
-                type="button"
-                onClick={() => setCodeTab('json')}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
-                  codeTab === 'json' ? 'bg-sky-400/20 text-sky-100' : 'text-slate-400'
-                }`}
-              >
-                <FileJson2 className="h-3 w-3" />
-                Edit JSON
-              </button>
-            </div>
-          </div>
-
-          {codeTab === 'tsx' ? (
-            <pre className="flex-1 min-h-[260px] max-h-[340px] overflow-auto rounded-xl border border-sky-400/18 bg-[#040914] p-3.5 font-mono text-[11.5px] leading-relaxed text-sky-100/95">
-              <code>{liveCode}</code>
-            </pre>
-          ) : (
-            <div className="flex flex-1 flex-col gap-1.5">
-              <textarea
-                value={jsonDraft}
-                onChange={(e) => handleJsonChange(e.target.value)}
-                spellCheck={false}
-                className="flex-1 min-h-[260px] max-h-[340px] w-full resize-none rounded-xl border border-sky-400/22 bg-[#040914] p-3.5 font-mono text-[11.5px] leading-relaxed text-emerald-100 focus:border-sky-400/55 focus:outline-none"
-              />
-              {jsonError ? (
-                <span className="text-[11px] font-mono text-amber-300">{jsonError}</span>
-              ) : (
-                <span className="text-[10.5px] font-mono text-emerald-300/80">
-                  Live synced — edits apply straight to the preview on the right.
-                </span>
-              )}
-            </div>
-          )}
-
-          {/* Compact Live Activity Log */}
-          <div className="rounded-xl border border-sky-400/15 bg-[#060D1A]/75 p-3 space-y-1.5 max-h-[140px] overflow-y-auto">
-            <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-400">
-              <span>Live Work Log</span>
-              <span>{activityLog.length} events</span>
-            </div>
-            {activityLog.length === 0 ? (
-              <p className="text-[11px] text-slate-500">
-                ভয়েস বা টেক্সটে ভিডিও এডিটের কমান্ড দিন — কোথায় কী কাজ হচ্ছে এখানে লাইভ দেখা যাবে।
-              </p>
-            ) : (
-              activityLog.slice(0, 8).map((item) => (
-                <div key={item.id} className="flex items-start gap-2 text-[11px]">
-                  <span className="font-mono text-slate-500 shrink-0">{item.time}</span>
-                  <span
-                    className={
-                      item.kind === 'done'
-                        ? 'text-emerald-300'
-                        : item.kind === 'render'
-                          ? 'text-sky-300'
-                          : item.kind === 'code'
-                            ? 'text-violet-300'
-                            : 'text-slate-200'
-                    }
-                  >
-                    {item.text}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-
-        {/* RIGHT PANE: Real-time Remotion Video Preview + Render Progress */}
-        <section className="miki-panel rounded-2xl p-4 flex flex-col justify-between gap-4 min-w-0">
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Play className="h-4 w-4 text-emerald-300" />
-                <span className="text-xs font-semibold text-slate-100">Live Remotion Preview</span>
-                <span className="font-mono text-[11px] text-sky-300">{dims.label}</span>
-              </div>
-              <span className="font-mono text-[11px] text-slate-400">
-                {spec.durationSec}s · {spec.fps} fps
-              </span>
-            </div>
-
+      {/* Main Split NLE Workspace: Cinema Monitor + Right 4-Tab Pro Inspector */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_390px] gap-4 items-stretch">
+        {/* LEFT: Cinema Reference Monitor + Unified Command & Render Bar */}
+        <section className="miki-panel rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between gap-3.5 min-w-0">
+          {/* Dark Reference Monitor Stage */}
+          <div className="flex-1 flex flex-col justify-center rounded-xl border border-slate-800/80 bg-[#02060F] px-3 py-4 sm:px-5 sm:py-5 min-h-[280px] sm:min-h-[380px]">
             <div className={playerWrapperClass}>
               <div
-                className="relative w-full overflow-hidden rounded-xl border border-sky-400/25 bg-[#040914] shadow-[0_18px_48px_-20px_rgba(2,6,23,0.9)]"
+                className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-black shadow-[0_24px_64px_-20px_rgba(0,0,0,0.95)]"
                 style={{ aspectRatio: `${dims.width} / ${dims.height}` }}
               >
                 <Player
-                  key={`${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}-${Boolean(spec.voiceoverUrl)}-${Boolean(spec.musicUrl)}`}
-                  component={MikiVideoComposition}
+                  key={`${customTsxActive ? `custom-${customTsxVersion}` : 'default'}-${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}-${Boolean(spec.voiceoverUrl)}-${Boolean(spec.musicUrl)}`}
+                  component={
+                    customTsxActive && compiledCustomComp
+                      ? compiledCustomComp
+                      : MikiVideoComposition
+                  }
                   inputProps={{
                     title: spec.title,
                     subtitle: spec.subtitle,
@@ -1279,6 +1271,7 @@ export function VideoStudioView({
                     musicVolume: spec.musicVolume ?? DEFAULT_MUSIC_VOLUME,
                     enableCaptions: spec.enableCaptions !== false,
                     muteAudio: spec.muteAudio,
+                    __mikiResetKey: customTsxVersion,
                   }}
                   durationInFrames={durationInFrames}
                   fps={spec.fps}
@@ -1291,24 +1284,96 @@ export function VideoStudioView({
                 />
               </div>
             </div>
+
+            {/* Quiet unboxed monitor telemetry line */}
+            <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-1 text-[11px] font-mono text-slate-500">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <span className="text-slate-300 tabular-nums">
+                  {dims.width}×{dims.height}
+                </span>
+                <span>·</span>
+                <span className="tabular-nums">{spec.fps} fps</span>
+                <span>·</span>
+                <span className="tabular-nums">{formatDurationLabel(spec.durationSec)}</span>
+                <span>·</span>
+                <span className="uppercase">{isElectron && ffmpegReady ? 'MP4' : 'WebM'}</span>
+                <span>·</span>
+                <span className="capitalize">{spec.theme}</span>
+                {customTsxActive ? (
+                  <>
+                    <span>·</span>
+                    <button
+                      type="button"
+                      onClick={() => setCustomTsxActive(false)}
+                      className="text-violet-300 hover:text-violet-200 underline underline-offset-2 cursor-pointer"
+                      title="Click to switch back to default storyboard composition"
+                    >
+                      Custom TSX ({customTsxExportName || 'Live'})
+                    </button>
+                  </>
+                ) : null}
+              </div>
+              <span className="truncate max-w-[260px] text-slate-500" title={safeExportName}>
+                {safeExportName}
+              </span>
+            </div>
           </div>
 
-          {/* Active Render Progress + Action Buttons */}
-          <div className="space-y-3">
+          {/* Unified Prompt / AI Generate / Render Action Deck */}
+          <div className="space-y-2.5">
+            <form onSubmit={handleSubmitCommand} className="flex flex-col sm:flex-row gap-2">
+              <input
+                ref={cmdInputRef}
+                type="text"
+                value={commandInput}
+                onChange={(e) => setCommandInput(e.target.value)}
+                placeholder='Topic or command: "Future of AI 2 min 4k portrait" or "Coxs Bazar travel video"'
+                className="flex-1 min-w-0 rounded-xl border border-slate-700/70 bg-[#040A16] px-3.5 py-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none transition-colors"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center justify-center rounded-xl border border-slate-700/70 bg-slate-900/75 px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-white transition-colors shrink-0 cursor-pointer"
+              >
+                Apply
+              </button>
+              <button
+                type="button"
+                disabled={generatingFullVideo}
+                onClick={() => void handleGenerateFullTopicVideo()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/20 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${generatingFullVideo ? 'animate-pulse' : ''}`} />
+                {generatingFullVideo ? 'Generating...' : 'Generate AI Video'}
+              </button>
+            </form>
+
+            {lastPreviewHint ? (
+              <div className="px-1 text-[11px] font-mono text-emerald-300/90 truncate">
+                {lastPreviewHint}
+              </div>
+            ) : null}
+
+            {genStatusText ? (
+              <div className="rounded-lg border border-violet-400/20 bg-violet-500/8 px-3 py-1.5 text-[11px] font-mono text-violet-200">
+                {genStatusText}
+              </div>
+            ) : null}
+
+            {/* Active Render Progress Bar */}
             {activeJob && activeJob.status !== 'idle' ? (
-              <div className="rounded-xl border border-sky-400/25 bg-[#060D1A]/85 p-3 space-y-2">
+              <div className="rounded-xl border border-slate-700/60 bg-[#040A16]/90 px-3.5 py-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="inline-flex items-center gap-2 font-medium text-slate-100 truncate">
                     {activeJob.status === 'completed' ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                     ) : null}
-                    {activeJob.stage}
+                    <span className="truncate">{activeJob.stage}</span>
                   </span>
                   <span className="font-mono text-[11px] tabular-nums text-sky-300 shrink-0">
                     {activeJob.progress}%
                   </span>
                 </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                   <div
                     className={`h-full transition-[width] duration-200 ${
                       activeJob.status === 'error'
@@ -1321,7 +1386,7 @@ export function VideoStudioView({
                   />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-[10.5px] text-slate-400">
+                  <span className="font-mono text-[10.5px] text-slate-500">
                     {activeJob.engine} · {activeJob.resolution.toUpperCase()} {activeJob.aspect}
                   </span>
                   <div className="flex items-center gap-2">
@@ -1329,7 +1394,7 @@ export function VideoStudioView({
                       <button
                         type="button"
                         onClick={onCancelRender}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20"
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 cursor-pointer"
                       >
                         <Square className="h-3 w-3" />
                         Cancel
@@ -1339,7 +1404,7 @@ export function VideoStudioView({
                       <button
                         type="button"
                         onClick={() => onRevealOutput(activeJob.outputPath!)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 cursor-pointer"
                       >
                         <FolderOpen className="h-3 w-3" />
                         Show in Downloads
@@ -1350,364 +1415,923 @@ export function VideoStudioView({
               </div>
             ) : null}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {/* Primary Export Action Row */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onStartRender('auto')}
+                className="flex-1 min-w-[200px] inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Download className="h-4 w-4" />
+                {isBusy
+                  ? `Rendering ${activeJob?.progress ?? 0}%...`
+                  : isElectron && ffmpegReady
+                    ? `Render & Download ${spec.resolution.toUpperCase()} MP4`
+                    : `Download ${spec.resolution.toUpperCase()} WebM`}
+              </button>
+
               {isElectron && spec.sourcePath && ffmpegReady ? (
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => onStartRender('ffmpeg')}
-                  className="flex items-center justify-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-4 py-2.5 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/12 px-3.5 py-2.5 text-xs font-medium text-emerald-100 hover:bg-emerald-500/22 disabled:opacity-50 transition-colors cursor-pointer"
                 >
-                  <Download className="h-4 w-4" />
-                  Render {spec.resolution.toUpperCase()} MP4
+                  FFmpeg Clip
                 </button>
               ) : null}
+
               {isElectron && remotionNativeReady ? (
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() => onStartRender('remotion')}
-                  className="flex items-center justify-center gap-2 rounded-xl border border-violet-400/45 bg-violet-500/18 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/28 disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900/70 px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-violet-400/45 hover:text-violet-100 disabled:opacity-50 transition-colors cursor-pointer"
                 >
-                  <Sparkles className="h-4 w-4" />
                   Remotion MP4
                 </button>
               ) : null}
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => onStartRender('auto')}
-                className="sm:col-span-2 flex items-center justify-center gap-2 rounded-xl border border-sky-400/45 bg-sky-500/20 px-4 py-2.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
-              >
-                <Download className="h-4 w-4" />
-                {isBusy
-                  ? `Rendering ${activeJob?.progress ?? 0}% (অন্য কাজ করতে পারেন)...`
-                  : isElectron && ffmpegReady
-                    ? `Render & Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait ' : ''}MP4`
-                    : `Download ${spec.resolution.toUpperCase()} ${spec.aspect === 'portrait' ? 'Portrait ' : ''}WebM`}
-              </button>
             </div>
           </div>
         </section>
+
+        {/* RIGHT: 4-Tab Pro Studio Inspector */}
+        <aside className="miki-panel rounded-2xl flex flex-col min-w-0 overflow-hidden">
+          {/* Underline Tab Bar */}
+          <nav className="grid grid-cols-4 border-b border-slate-800/80 px-2 pt-1.5">
+            {(
+              [
+                { id: 'ai', label: 'AI Studio', icon: Wand2 },
+                { id: 'export', label: 'Export', icon: Settings2 },
+                { id: 'scenes', label: 'Scenes', icon: Layers },
+                { id: 'code', label: 'Code', icon: Code2 },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => {
+              const active = inspectorTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setInspectorTab(id)}
+                  className={`relative flex items-center justify-center gap-1.5 px-2 py-2.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    active ? 'text-sky-200' : 'text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{label}</span>
+                  {id === 'code' && justUpdatedCode ? (
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  ) : null}
+                  {active ? (
+                    <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-sky-400" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Scrollable Inspector Content */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-5 max-h-[540px] xl:max-h-none">
+            {inspectorTab === 'ai' ? (
+              <>
+                {/* Owner Voice Cloning */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      <Mic className="h-3.5 w-3.5 text-sky-400" />
+                      Owner Voice Cloning
+                    </span>
+                    <span
+                      className={`text-[10.5px] font-mono ${
+                        localEngines?.voice.hasOwnerVoice ? 'text-emerald-300' : 'text-amber-300/90'
+                      }`}
+                    >
+                      {localEngines?.voice.hasOwnerVoice ? 'Sample Ready' : 'No Sample'}
+                    </span>
+                  </div>
+
+                  <select
+                    value={spec.voiceEngine ?? 'local-cloned'}
+                    onChange={(e) =>
+                      onChangeSpec({ voiceEngine: e.target.value as VoiceEnginePreference })
+                    }
+                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                  >
+                    <option value="local-cloned">Local Cloned → Cloud Gemini TTS</option>
+                    <option value="cloud-tts">Cloud Gemini TTS Only</option>
+                  </select>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleRecordVoiceSample()}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                        recordingSample
+                          ? 'border-rose-400/60 bg-rose-500/20 text-rose-100'
+                          : 'border-slate-700/70 bg-slate-900/70 text-slate-200 hover:border-sky-400/50'
+                      }`}
+                    >
+                      <Mic className={`h-3.5 w-3.5 ${recordingSample ? 'animate-pulse' : ''}`} />
+                      {recordingSample ? 'Stop (10s)' : 'Record 10s'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileUploadRef.current?.click()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/70 px-3 py-2 text-[11px] font-medium text-slate-200 hover:border-sky-400/50 transition-colors cursor-pointer"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Upload WAV
+                    </button>
+                    <input
+                      ref={fileUploadRef}
+                      type="file"
+                      accept="audio/*,.wav,.mp3,.webm"
+                      className="hidden"
+                      onChange={(e) => void handleUploadVoiceSample(e)}
+                    />
+                  </div>
+                  {sampleStatusNote ? (
+                    <p className="text-[11px] font-mono text-sky-300">{sampleStatusNote}</p>
+                  ) : null}
+                </div>
+
+                <div className="border-t border-slate-800/80" />
+
+                {/* Visual Style & Language */}
+                <div className="space-y-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <ImageIcon className="h-3.5 w-3.5 text-violet-400" />
+                    Visual Style
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ['pixar-3d', '3D Pixar'],
+                        ['realistic', 'Realistic'],
+                        ['motion-graphics', 'Motion'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => onChangeSpec({ visualStyle: val })}
+                        className={`rounded-lg border px-2 py-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                          (spec.visualStyle ?? 'pixar-3d') === val
+                            ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
+                            : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-1">
+                    <select
+                      value={spec.language ?? 'bn'}
+                      onChange={(e) =>
+                        onChangeSpec({ language: e.target.value as VideoLanguageKey })
+                      }
+                      className="flex-1 rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                    >
+                      <option value="bn">Bangla (বাংলা)</option>
+                      <option value="en">English</option>
+                    </select>
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={spec.enableCaptions !== false}
+                        onChange={(e) => onChangeSpec({ enableCaptions: e.target.checked })}
+                        className="accent-sky-400 h-3.5 w-3.5"
+                      />
+                      Captions
+                    </label>
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-800/80" />
+
+                {/* Background Music Mix */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      <Music className="h-3.5 w-3.5 text-emerald-400" />
+                      Background Music
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-emerald-300">
+                      {Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.6}
+                    step={0.01}
+                    value={spec.musicVolume ?? DEFAULT_MUSIC_VOLUME}
+                    onChange={(e) => onChangeSpec({ musicVolume: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500">
+                    <span className={spec.voiceoverUrl ? 'text-emerald-300/90' : ''}>
+                      {spec.voiceoverUrl ? 'Voice ready' : 'Voice: standby'}
+                    </span>
+                    <span>·</span>
+                    <span className={spec.musicUrl ? 'text-emerald-300/90' : ''}>
+                      {spec.musicUrl ? 'Music ready' : 'Music: Lyria → Ambient'}
+                    </span>
+                  </div>
+                </div>
+              </>
+            ) : null}
+
+            {inspectorTab === 'export' ? (
+              <>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Resolution
+                    </span>
+                    <span className="text-[10.5px] font-mono text-slate-500">
+                      {RESOLUTION_LABELS[spec.resolution]}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {RESOLUTIONS.map((res) => (
+                      <button
+                        key={res}
+                        type="button"
+                        onClick={() => onChangeSpec({ resolution: res })}
+                        className={`rounded-lg border px-2 py-2 font-mono text-[11px] font-semibold transition-colors cursor-pointer ${
+                          spec.resolution === res
+                            ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                            : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {res.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Aspect Ratio
+                    </span>
+                    <span className="text-[10.5px] font-mono text-slate-500">
+                      {ASPECT_LABELS[spec.aspect]}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {ASPECTS.map((asp) => (
+                      <button
+                        key={asp}
+                        type="button"
+                        onClick={() => onChangeSpec({ aspect: asp })}
+                        className={`rounded-lg border px-2 py-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                          spec.aspect === asp
+                            ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                            : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {asp === 'landscape' ? '16:9' : asp === 'portrait' ? '9:16' : '1:1'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Color Theme
+                  </span>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {THEMES.map((t) => {
+                      const pal = THEME_PALETTES[t];
+                      const active = spec.theme === t;
+                      return (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => onChangeSpec({ theme: t })}
+                          className={`flex flex-col items-center gap-1.5 rounded-lg border p-2 text-[10.5px] capitalize transition-colors cursor-pointer ${
+                            active
+                              ? 'border-sky-400/70 bg-slate-900/90 text-slate-100'
+                              : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span
+                            className="h-3.5 w-full rounded-sm"
+                            style={{
+                              background: `linear-gradient(90deg, ${pal.primary}, ${pal.secondary})`,
+                            }}
+                          />
+                          {t}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Duration
+                    </span>
+                    <span className="text-[10.5px] font-mono text-sky-300">
+                      Up to {formatDurationLabel(MAX_VIDEO_DURATION_SEC)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="range"
+                      min={4}
+                      max={MAX_VIDEO_DURATION_SEC}
+                      step={1}
+                      value={Math.min(MAX_VIDEO_DURATION_SEC, spec.durationSec)}
+                      onChange={(e) => onChangeSpec({ durationSec: Number(e.target.value) })}
+                      className="flex-1 accent-sky-400"
+                    />
+                    <input
+                      type="number"
+                      min={4}
+                      max={MAX_VIDEO_DURATION_SEC}
+                      value={spec.durationSec}
+                      onChange={(e) =>
+                        onChangeSpec({
+                          durationSec: Math.min(
+                            MAX_VIDEO_DURATION_SEC,
+                            Math.max(4, Math.round(Number(e.target.value) || 12)),
+                          ),
+                        })
+                      }
+                      className="w-16 rounded-lg border border-slate-700/70 bg-[#040A16] px-2 py-1.5 text-xs font-mono text-sky-200 text-center focus:border-sky-400/60 focus:outline-none"
+                    />
+                    <span className="text-[11px] font-mono text-slate-500">s</span>
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-800/80" />
+
+                {/* FFmpeg Source Clip Controls */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      FFmpeg Clip Edit
+                    </span>
+                    {isElectron ? (
+                      <button
+                        type="button"
+                        onClick={onPickSourceVideo}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-900/70 px-2.5 py-1 text-[11px] text-sky-200 hover:border-sky-400/50 cursor-pointer"
+                      >
+                        <Upload className="h-3 w-3" />
+                        Pick Video
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
+                      <span>Trim Start (s)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={spec.trimStartSec}
+                        onChange={(e) =>
+                          onChangeSpec({ trimStartSec: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs font-mono text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
+                      <span>Trim End (s)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={spec.trimEndSec ?? ''}
+                        onChange={(e) =>
+                          onChangeSpec({
+                            trimEndSec:
+                              e.target.value === ''
+                                ? null
+                                : Math.max(0.5, Number(e.target.value) || 0),
+                          })
+                        }
+                        placeholder="Auto"
+                        className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={spec.speed}
+                      onChange={(e) => onChangeSpec({ speed: Number(e.target.value) })}
+                      className="rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs font-mono text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                    >
+                      {[0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((spd) => (
+                        <option key={spd} value={spd}>
+                          {spd}x
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => onChangeSpec({ muteAudio: !spec.muteAudio })}
+                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        spec.muteAudio
+                          ? 'border-amber-400/45 bg-amber-500/12 text-amber-200'
+                          : 'border-slate-700/70 bg-slate-900/70 text-slate-300'
+                      }`}
+                    >
+                      {spec.muteAudio ? (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      )}
+                      {spec.muteAudio ? 'Audio Muted' : 'Audio On'}
+                    </button>
+                  </div>
+                  {spec.sourceName ? (
+                    <p className="text-[11px] font-mono text-emerald-300/90 truncate">
+                      Source: {spec.sourceName}
+                    </p>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+
+            {inspectorTab === 'scenes' ? (
+              <>
+                {/* Global Title / Subtitle / Badge */}
+                <div className="space-y-2.5">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Project Info
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={spec.title}
+                    onChange={(e) => onChangeSpec({ title: e.target.value, topic: e.target.value })}
+                    placeholder="Video title / topic"
+                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    maxLength={140}
+                    value={spec.subtitle}
+                    onChange={(e) => onChangeSpec({ subtitle: e.target.value })}
+                    placeholder="Subtitle"
+                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    maxLength={32}
+                    value={spec.badgeText}
+                    onChange={(e) => onChangeSpec({ badgeText: e.target.value })}
+                    placeholder="Badge text"
+                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-1.5 text-xs font-mono text-sky-200 focus:border-sky-400/60 focus:outline-none"
+                  />
+                </div>
+
+                <div className="border-t border-slate-800/80" />
+
+                {/* Selected Scene Inspector */}
+                {selectedScene ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                        Scene {String(safeSceneIdx + 1).padStart(2, '0')} / {activeScenes.length}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={safeSceneIdx === 0}
+                          onClick={() => setSelectedSceneIdx((i) => Math.max(0, i - 1))}
+                          className="rounded-md border border-slate-700/70 bg-slate-900/70 p-1 text-slate-300 hover:text-white disabled:opacity-35 cursor-pointer"
+                          aria-label="Previous scene"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={safeSceneIdx >= activeScenes.length - 1}
+                          onClick={() =>
+                            setSelectedSceneIdx((i) => Math.min(activeScenes.length - 1, i + 1))
+                          }
+                          className="rounded-md border border-slate-700/70 bg-slate-900/70 p-1 text-slate-300 hover:text-white disabled:opacity-35 cursor-pointer"
+                          aria-label="Next scene"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedScene.imageUrl ? (
+                      <div className="overflow-hidden rounded-lg border border-slate-800 bg-black aspect-video">
+                        <img
+                          src={selectedScene.imageUrl}
+                          alt={selectedScene.headline}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                    ) : null}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
+                        <span>Label</span>
+                        <input
+                          type="text"
+                          value={selectedScene.label}
+                          onChange={(e) => updateSceneAt(safeSceneIdx, { label: e.target.value })}
+                          className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                        />
+                      </label>
+                      <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
+                        <span>Layout</span>
+                        <select
+                          value={selectedScene.visualKind}
+                          onChange={(e) =>
+                            updateSceneAt(safeSceneIdx, {
+                              visualKind: e.target.value as VideoSceneVisualKind,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 capitalize focus:border-sky-400/60 focus:outline-none"
+                        >
+                          {VISUAL_KINDS.map((kind) => (
+                            <option key={kind} value={kind}>
+                              {kind}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
+                      <span>Headline</span>
+                      <input
+                        type="text"
+                        value={selectedScene.headline}
+                        onChange={(e) => updateSceneAt(safeSceneIdx, { headline: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
+                      <span>Body</span>
+                      <textarea
+                        rows={2}
+                        value={selectedScene.body}
+                        onChange={(e) => updateSceneAt(safeSceneIdx, { body: e.target.value })}
+                        className="w-full resize-none rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+
+                    <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
+                      <span>Caption</span>
+                      <input
+                        type="text"
+                        value={selectedScene.caption ?? ''}
+                        onChange={(e) => updateSceneAt(safeSceneIdx, { caption: e.target.value })}
+                        placeholder="Optional subtitle caption"
+                        className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-400/60 focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
+            {inspectorTab === 'code' ? (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg border border-slate-800 bg-[#040A16] p-0.5 text-[10.5px] font-mono">
+                    <button
+                      type="button"
+                      onClick={() => setCodeTab('tsx')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer ${
+                        codeTab === 'tsx' ? 'bg-sky-500/20 text-sky-100' : 'text-slate-500'
+                      }`}
+                    >
+                      TSX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCodeTab('custom')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer ${
+                        codeTab === 'custom' ? 'bg-violet-500/25 text-violet-100' : 'text-slate-500'
+                      }`}
+                    >
+                      Custom TSX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCodeTab('json')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 cursor-pointer ${
+                        codeTab === 'json' ? 'bg-emerald-500/20 text-emerald-100' : 'text-slate-500'
+                      }`}
+                    >
+                      <FileJson2 className="h-3 w-3" />
+                      JSON
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCodeModalOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-900/70 px-2 py-1 text-[10.5px] text-slate-300 hover:text-white cursor-pointer"
+                    title="Open large code editor"
+                  >
+                    <Maximize2 className="h-3 w-3" />
+                  </button>
+                </div>
+
+                {codeTab === 'tsx' ? (
+                  <pre className="min-h-[220px] max-h-[280px] overflow-auto rounded-xl border border-slate-800 bg-[#02060F] p-3 font-mono text-[10.5px] leading-relaxed text-sky-100/90">
+                    <code>{liveCode}</code>
+                  </pre>
+                ) : codeTab === 'custom' ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {CUSTOM_TSX_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => {
+                            setCustomTsxDraft(tpl.code);
+                            handleRunCustomTsx(tpl.code);
+                          }}
+                          className="rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1 text-[10px] font-mono text-slate-300 hover:border-violet-400/50 hover:text-violet-100 cursor-pointer"
+                          title={tpl.description}
+                        >
+                          {tpl.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <textarea
+                      value={customTsxDraft}
+                      onChange={(e) => setCustomTsxDraft(e.target.value)}
+                      spellCheck={false}
+                      placeholder="Paste custom Remotion TSX component (export default function MyScene() { ... })"
+                      className="min-h-[210px] max-h-[280px] w-full resize-y rounded-xl border border-violet-500/25 bg-[#02060F] p-3 font-mono text-[10.5px] leading-relaxed text-violet-100 focus:border-violet-400/60 focus:outline-none"
+                    />
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleRunCustomTsx()}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 px-3 py-1.5 text-[11px] font-semibold cursor-pointer transition-colors"
+                      >
+                        <Play className="h-3 w-3" />
+                        Run Live
+                      </button>
+                      {customTsxActive ? (
+                        <button
+                          type="button"
+                          onClick={() => setCustomTsxActive(false)}
+                          className="rounded-lg border border-slate-700/70 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          Use Default
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {customTsxError ? (
+                      <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[10.5px] font-mono text-rose-200 break-words">
+                        {customTsxError}
+                      </p>
+                    ) : customTsxActive ? (
+                      <p className="text-[10.5px] font-mono text-emerald-300/90">
+                        Running &lt;{customTsxExportName || 'CustomScene'} /&gt; in Live Preview. (MP4 CLI export uses default scenes JSON.)
+                      </p>
+                    ) : (
+                      <p className="text-[10.5px] font-mono text-slate-500">
+                        Safe sandbox: React + Remotion hooks ready. Click Run Live to preview.
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <textarea
+                      value={jsonDraft}
+                      onChange={(e) => handleJsonChange(e.target.value)}
+                      spellCheck={false}
+                      className="min-h-[220px] max-h-[280px] w-full resize-none rounded-xl border border-slate-800 bg-[#02060F] p-3 font-mono text-[10.5px] leading-relaxed text-emerald-100 focus:border-sky-400/55 focus:outline-none"
+                    />
+                    {jsonError ? (
+                      <p className="text-[10.5px] font-mono text-amber-300">{jsonError}</p>
+                    ) : (
+                      <p className="text-[10.5px] font-mono text-emerald-300/80">
+                        Live synced — edits apply to preview, timeline &amp; MP4 export.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-800/80 bg-[#040A16] p-3 space-y-1.5 max-h-[160px] overflow-y-auto">
+                  <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-slate-500">
+                    <span>Activity Log</span>
+                    <span>{activityLog.length}</span>
+                  </div>
+                  {activityLog.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">
+                      Generate a video or apply a command to see live progress here.
+                    </p>
+                  ) : (
+                    activityLog.slice(0, 8).map((item) => (
+                      <div key={item.id} className="flex items-start gap-2 text-[10.5px]">
+                        <span className="font-mono text-slate-600 shrink-0">{item.time}</span>
+                        <span
+                          className={
+                            item.kind === 'done'
+                              ? 'text-emerald-300'
+                              : item.kind === 'render'
+                                ? 'text-sky-300'
+                                : item.kind === 'code'
+                                  ? 'text-violet-300'
+                                  : 'text-slate-300'
+                          }
+                        >
+                          {item.text}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </aside>
       </div>
 
-      {/* Collapsible Full Export & Edit Controls Bar */}
-      {showInspector ? (
-        <section className="miki-panel rounded-2xl p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="space-y-2">
-            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-              Resolution
-            </label>
-            <div className="grid grid-cols-4 gap-1.5">
-              {RESOLUTIONS.map((res) => (
-                <button
-                  key={res}
-                  type="button"
-                  onClick={() => onChangeSpec({ resolution: res })}
-                  className={`rounded-lg border px-2 py-1.5 font-mono text-[11px] font-semibold ${
-                    spec.resolution === res
-                      ? 'border-sky-300 bg-sky-400/20 text-sky-100'
-                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
-                  }`}
-                >
-                  {res.toUpperCase()}
-                </button>
-              ))}
-            </div>
-            <div className="text-[10.5px] font-mono text-slate-400">
-              {RESOLUTION_LABELS[spec.resolution]} · {dims.width}×{dims.height}
-            </div>
+      {/* Bottom Visual Storyboard Timeline Strip */}
+      <section className="miki-panel rounded-2xl p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-3 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wider text-slate-300">
+              <Layers className="h-3.5 w-3.5 text-sky-400" />
+              Storyboard Timeline
+            </span>
+            <span className="font-mono text-slate-500">
+              {activeScenes.length} scenes · {formatDurationLabel(spec.durationSec)}
+            </span>
           </div>
-
-          <div className="space-y-2">
-            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-              Orientation & Theme
-            </label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {ASPECTS.map((asp) => (
-                <button
-                  key={asp}
-                  type="button"
-                  onClick={() => onChangeSpec({ aspect: asp })}
-                  className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
-                    spec.aspect === asp
-                      ? 'border-sky-300 bg-sky-400/20 text-sky-100'
-                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
-                  }`}
-                >
-                  {asp === 'landscape' ? '16:9' : asp === 'portrait' ? '9:16' : '1:1'}
-                </button>
-              ))}
-            </div>
-            <div className="grid grid-cols-4 gap-1">
-              {THEMES.map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => onChangeSpec({ theme: t })}
-                  className={`rounded-lg border px-1 py-1 text-[10px] capitalize ${
-                    spec.theme === t
-                      ? 'border-sky-300 bg-sky-400/20 text-slate-100'
-                      : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
-                  }`}
-                >
-                  {t}
-                </button>
-              ))}
-            </div>
+          <div className="flex items-center gap-3 text-[10.5px] font-mono text-slate-500">
+            <span className={spec.voiceoverUrl ? 'text-emerald-300/90' : ''}>
+              {spec.voiceoverUrl ? '● Voice Track' : '○ No Voice'}
+            </span>
+            <span className={spec.musicUrl ? 'text-emerald-300/90' : ''}>
+              {spec.musicUrl
+                ? `● Music ${Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%`
+                : '○ Music Standby'}
+            </span>
           </div>
+        </div>
 
-          <div className="space-y-2">
-            <label className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
-              <span>Title, Subtitle & Duration</span>
-              <span className="text-sky-300">Max 900s</span>
-            </label>
-            <input
-              type="text"
-              maxLength={80}
-              value={spec.title}
-              onChange={(e) => onChangeSpec({ title: e.target.value, topic: e.target.value })}
-              placeholder="Video title / topic"
-              className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
-            />
-            <input
-              type="text"
-              maxLength={140}
-              value={spec.subtitle}
-              onChange={(e) => onChangeSpec({ subtitle: e.target.value })}
-              placeholder="Subtitle"
-              className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
-            />
-            <div className="flex items-center gap-2">
-              <input
-                type="range"
-                min={4}
-                max={MAX_VIDEO_DURATION_SEC}
-                step={1}
-                value={Math.min(MAX_VIDEO_DURATION_SEC, spec.durationSec)}
-                onChange={(e) => onChangeSpec({ durationSec: Number(e.target.value) })}
-                className="flex-1 accent-sky-400"
-              />
-              <input
-                type="number"
-                min={4}
-                max={MAX_VIDEO_DURATION_SEC}
-                value={spec.durationSec}
-                onChange={(e) =>
-                  onChangeSpec({
-                    durationSec: Math.min(MAX_VIDEO_DURATION_SEC, Math.max(4, Math.round(Number(e.target.value) || 12))),
-                  })
-                }
-                className="w-16 rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-sky-200 text-center"
-              />
-              <span className="text-[10.5px] font-mono text-slate-400">s</span>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                FFmpeg Clip Edit
-              </label>
-              {isElectron ? (
-                <button
-                  type="button"
-                  onClick={onPickSourceVideo}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] text-sky-200"
-                >
-                  <Upload className="h-3 w-3" />
-                  Pick
-                </button>
-              ) : null}
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              <input
-                type="number"
-                min={0}
-                step={0.5}
-                value={spec.trimStartSec}
-                onChange={(e) => onChangeSpec({ trimStartSec: Math.max(0, Number(e.target.value) || 0) })}
-                placeholder="Start s"
-                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100"
-              />
-              <input
-                type="number"
-                min={0}
-                step={0.5}
-                value={spec.trimEndSec ?? ''}
-                onChange={(e) =>
-                  onChangeSpec({
-                    trimEndSec: e.target.value === '' ? null : Math.max(0.5, Number(e.target.value) || 0),
-                  })
-                }
-                placeholder="End s"
-                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100 placeholder:text-slate-500"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={spec.speed}
-                onChange={(e) => onChangeSpec({ speed: Number(e.target.value) })}
-                className="rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-slate-100"
-              >
-                {[0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((spd) => (
-                  <option key={spd} value={spd}>
-                    {spd}x
-                  </option>
-                ))}
-              </select>
+        <div className="flex gap-2.5 overflow-x-auto pb-1">
+          {activeScenes.map((scene, idx) => {
+            const active = idx === safeSceneIdx;
+            const durSec = sceneDurationsSec[idx] ?? 3;
+            const sharePct = Math.max(8, Math.round((durSec / Math.max(1, spec.durationSec)) * 100));
+            return (
               <button
+                key={scene.id || idx}
                 type="button"
-                onClick={() => onChangeSpec({ muteAudio: !spec.muteAudio })}
-                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium ${
-                  spec.muteAudio
-                    ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
-                    : 'border-sky-400/20 bg-[#060D1A]/80 text-slate-300'
+                onClick={() => {
+                  setSelectedSceneIdx(idx);
+                  setInspectorTab('scenes');
+                }}
+                className={`group relative w-[198px] shrink-0 overflow-hidden rounded-xl border text-left transition-all cursor-pointer ${
+                  active
+                    ? 'border-sky-400/80 ring-1 ring-sky-400/35 shadow-[0_8px_24px_-12px_rgba(56,189,248,0.5)]'
+                    : 'border-slate-800 hover:border-slate-600'
                 }`}
               >
-                {spec.muteAudio ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-                {spec.muteAudio ? 'Muted' : 'Audio On'}
-              </button>
-            </div>
-            <div className="text-[10.5px] text-slate-500 truncate">
-              {spec.sourceName ? `Source: ${spec.sourceName}` : ASPECT_LABELS[spec.aspect]}
-            </div>
-          </div>
-          {/* Hybrid Voice Cloning + Visual Style + Music Mix Row */}
-          <div className="md:col-span-2 lg:col-span-4 border-t border-sky-400/12 pt-3 grid grid-cols-1 md:grid-cols-3 gap-4">
-            {/* Owner Voice Cloning Sample (DEFAULT) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                <span className="inline-flex items-center gap-1.5">
-                  <Mic className="h-3.5 w-3.5 text-sky-300" />
-                  Owner Voice (Default Local → Cloud)
-                </span>
-                <span className={localEngines?.voice.hasOwnerVoice ? 'text-emerald-300' : 'text-amber-300'}>
-                  {localEngines?.voice.hasOwnerVoice ? 'Sample Ready' : 'No Sample'}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={spec.voiceEngine ?? 'local-cloned'}
-                  onChange={(e) =>
-                    onChangeSpec({ voiceEngine: e.target.value as VoiceEnginePreference })
+                {/* Visual thumbnail canvas */}
+                <div
+                  className="relative h-[92px] w-full p-2.5 flex flex-col justify-between overflow-hidden"
+                  style={
+                    scene.imageUrl
+                      ? undefined
+                      : {
+                          background: `linear-gradient(135deg, ${palette.bgStart} 0%, ${palette.bgEnd} 100%)`,
+                        }
                   }
-                  className="flex-1 min-w-[150px] rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1.5 text-[11px] text-slate-100"
                 >
-                  <option value="local-cloned">Local Cloned → Cloud TTS</option>
-                  <option value="cloud-tts">Cloud Gemini TTS Only</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void handleToggleRecordVoiceSample()}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
-                    recordingSample
-                      ? 'border-rose-400/60 bg-rose-500/20 text-rose-100'
-                      : 'border-sky-400/35 bg-sky-500/12 text-sky-100 hover:bg-sky-500/22'
-                  }`}
-                >
-                  <Mic className={`h-3 w-3 ${recordingSample ? 'animate-pulse' : ''}`} />
-                  {recordingSample ? 'Stop (10s)' : 'Record 10s'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileUploadRef.current?.click()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/25 bg-[#060D1A]/80 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-sky-400/45"
-                >
-                  <Upload className="h-3 w-3" />
-                  WAV
-                </button>
-                <input
-                  ref={fileUploadRef}
-                  type="file"
-                  accept="audio/*,.wav,.mp3,.webm"
-                  className="hidden"
-                  onChange={(e) => void handleUploadVoiceSample(e)}
-                />
-              </div>
-              {sampleStatusNote ? (
-                <div className="text-[10.5px] font-mono text-sky-300">{sampleStatusNote}</div>
-              ) : null}
-            </div>
+                  {scene.imageUrl ? (
+                    <>
+                      <img
+                        src={scene.imageUrl}
+                        alt={scene.headline}
+                        className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/25" />
+                    </>
+                  ) : null}
 
-            {/* Visual Style & Language */}
-            <div className="space-y-2">
-              <label className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                <ImageIcon className="h-3.5 w-3.5 text-violet-300" />
-                Visual Style & Language
-              </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    ['pixar-3d', '3D Pixar'],
-                    ['realistic', 'Realistic'],
-                    ['motion-graphics', 'Motion'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => onChangeSpec({ visualStyle: val })}
-                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
-                      (spec.visualStyle ?? 'pixar-3d') === val
-                        ? 'border-violet-300 bg-violet-400/20 text-violet-100'
-                        : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
+                  <div className="relative flex items-center justify-between text-[10px] font-mono">
+                    <span className="font-semibold text-white/95">
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    <span className="text-slate-300/90 tabular-nums">
+                      {durSec.toFixed(1)}s
+                    </span>
+                  </div>
+
+                  <div className="relative space-y-0.5">
+                    <div className="text-[9.5px] font-mono uppercase tracking-wider text-sky-300/90 truncate">
+                      {scene.visualKind}
+                    </div>
+                    <div className="text-[11.5px] font-semibold leading-snug text-white line-clamp-2">
+                      {scene.headline}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Proportional timeline duration bar */}
+                <div className="h-[3px] w-full bg-slate-900">
+                  <div
+                    className={`h-full ${active ? 'bg-sky-400' : 'bg-slate-600 group-hover:bg-slate-400'}`}
+                    style={{ width: `${Math.min(100, sharePct * 2)}%` }}
+                  />
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Expandable Large Custom TSX / Scene JSON Editor Modal */}
+      {codeModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#02060F]/85 backdrop-blur-sm p-4">
+          <div className="w-full max-w-4xl rounded-2xl border border-slate-700/80 bg-[#071020] shadow-[0_32px_96px_-20px_rgba(0,0,0,0.95)] flex flex-col max-h-[88vh] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+              <div className="flex items-center gap-3">
+                <Code2 className="h-4 w-4 text-violet-300" />
+                <span className="text-sm font-semibold text-slate-100">
+                  {codeTab === 'json' ? 'Full Scene JSON Editor' : 'Custom Remotion TSX Editor'}
+                </span>
               </div>
               <div className="flex items-center gap-2">
-                <select
-                  value={spec.language ?? 'bn'}
-                  onChange={(e) => onChangeSpec({ language: e.target.value as VideoLanguageKey })}
-                  className="flex-1 rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-[11px] text-slate-100"
+                {codeTab !== 'json' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleRunCustomTsx();
+                      setCodeModalOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Run &amp; Close
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setCodeModalOpen(false)}
+                  className="rounded-lg border border-slate-700/70 bg-slate-900/70 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Close editor"
                 >
-                  <option value="bn">Bangla (বাংলা)</option>
-                  <option value="en">English</option>
-                </select>
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={spec.enableCaptions !== false}
-                    onChange={(e) => onChangeSpec({ enableCaptions: e.target.checked })}
-                    className="accent-sky-400"
-                  />
-                  Captions
-                </label>
+                  <X className="h-4 w-4" />
+                </button>
               </div>
             </div>
-
-            {/* Background Music Volume (default 15%) */}
-            <div className="space-y-2">
-              <label className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                <span className="inline-flex items-center gap-1.5">
-                  <Music className="h-3.5 w-3.5 text-emerald-300" />
-                  Background Music
-                </span>
-                <span className="text-emerald-300">
-                  {Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%
-                </span>
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={0.6}
-                step={0.01}
-                value={spec.musicVolume ?? DEFAULT_MUSIC_VOLUME}
-                onChange={(e) => onChangeSpec({ musicVolume: Number(e.target.value) })}
-                className="w-full accent-emerald-400"
+            <div className="flex-1 p-4 flex flex-col gap-2 min-h-0">
+              {codeTab !== 'json' ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CUSTOM_TSX_TEMPLATES.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => setCustomTsxDraft(tpl.code)}
+                      className="rounded-md border border-slate-800 bg-slate-900/70 px-2.5 py-1 text-[11px] font-mono text-slate-300 hover:border-violet-400/50 hover:text-violet-100 cursor-pointer"
+                    >
+                      Load {tpl.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              <textarea
+                value={codeTab === 'json' ? jsonDraft : customTsxDraft}
+                onChange={(e) =>
+                  codeTab === 'json'
+                    ? handleJsonChange(e.target.value)
+                    : setCustomTsxDraft(e.target.value)
+                }
+                spellCheck={false}
+                className="flex-1 min-h-[380px] w-full resize-none rounded-xl border border-slate-800 bg-[#02060F] p-4 font-mono text-xs leading-relaxed text-slate-100 focus:border-violet-400/60 focus:outline-none"
               />
-              <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-slate-400">
-                <span>{spec.voiceoverUrl ? 'Voice track loaded' : 'Voice: ready to generate'}</span>
-                <span>·</span>
-                <span>{spec.musicUrl ? 'Music track loaded' : 'Music: Lyria → Ambient'}</span>
-              </div>
+              {(codeTab === 'json' ? jsonError : customTsxError) ? (
+                <p className="text-xs font-mono text-rose-300">
+                  {codeTab === 'json' ? jsonError : customTsxError}
+                </p>
+              ) : null}
             </div>
           </div>
-        </section>
+        </div>
       ) : null}
     </div>
   );
 }
+

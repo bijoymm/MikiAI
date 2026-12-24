@@ -172,3 +172,105 @@ test('executeDesktopPcCommand routes natively to window.mikiDesktop methods', as
     'pc:volume_up',
   ]);
 });
+
+test('detectDirectDesktopPcCommand and executeDesktopPcCommand support PDF, folder CRUD, window switch, and power actions', async () => {
+  assert.equal(detectDirectDesktopPcCommand('shutdown pc')?.prompt, 'shutdown');
+  assert.equal(detectDirectDesktopPcCommand('restart computer')?.prompt, 'restart');
+  assert.equal(detectDirectDesktopPcCommand('cancel shutdown')?.prompt, 'cancel_shutdown');
+  assert.equal(detectDirectDesktopPcCommand('sleep pc')?.prompt, 'sleep');
+  assert.equal(detectDirectDesktopPcCommand('list open windows')?.action, 'list_windows');
+  assert.equal(detectDirectDesktopPcCommand('switch to Chrome')?.action, 'focus_window');
+  assert.equal(detectDirectDesktopPcCommand('read pdf report.pdf from documents')?.action, 'read_pdf');
+  assert.equal(detectDirectDesktopPcCommand('create folder Invoices in desktop')?.action, 'create_folder');
+  assert.equal(detectDirectDesktopPcCommand('delete old.txt from downloads')?.action, 'delete_item');
+  assert.equal(detectDirectDesktopPcCommand('rename a.txt to b.txt in desktop')?.action, 'rename_item');
+  assert.equal(detectDirectDesktopPcCommand('move a.txt from downloads to documents')?.action, 'move_item');
+  assert.equal(detectDirectDesktopPcCommand('copy a.txt from downloads to desktop')?.action, 'copy_item');
+
+  const log: string[] = [];
+  const fakeDesktop: MikiDesktopBridge = {
+    isElectron: true,
+    platform: 'win32',
+    getTelemetry: async () => ({
+      cpuPercent: 10,
+      ramPercent: 40,
+      ramUsedGb: 6,
+      ramTotalGb: 16,
+      diskPercent: 30,
+      diskUsedGb: 150,
+      diskTotalGb: 500,
+      uptimeSeconds: 100,
+      hostname: 'MIKI-PC',
+      platform: 'win32',
+    }),
+    openAllowedApp: async () => ({ ok: true, output: 'ok' }),
+    openExternal: async () => ({ ok: true, output: 'ok' }),
+    runAllowedCommand: async () => ({ ok: true, output: 'ok' }),
+    captureScreenBase64: async () => ({ ok: true }),
+    guiAction: async () => ({ ok: true, output: 'ok' }),
+    listUserFiles: async () => ({ ok: true, output: 'ok' }),
+    readUserTextFile: async () => ({ ok: true, output: 'ok' }),
+    writeUserTextFile: async () => ({ ok: true, output: 'ok' }),
+    findDuplicateFiles: async () => ({ ok: true, output: 'ok' }),
+    pcControl: async (act) => {
+      log.push(`pc:${act}`);
+      return { ok: true, output: `done ${act}` };
+    },
+    listWindows: async () => {
+      log.push('win:list');
+      return { ok: true, output: 'Chrome, VS Code' };
+    },
+    focusWindow: async (q) => {
+      log.push(`win:focus:${q}`);
+      return { ok: true, output: `Switched to ${q}` };
+    },
+    readPdfFile: async (folder, file) => {
+      log.push(`pdf:${folder}:${file || ''}`);
+      return { ok: true, output: 'PDF text content' };
+    },
+    createFolder: async (folder, name) => {
+      log.push(`mkdir:${folder}:${name}`);
+      return { ok: true, output: 'Created' };
+    },
+    deleteItem: async (folder, name) => {
+      log.push(`del:${folder}:${name}`);
+      return { ok: true, output: 'Moved to Recycle Bin' };
+    },
+    renameItem: async (folder, from, to) => {
+      log.push(`ren:${folder}:${from}->${to}`);
+      return { ok: true, output: 'Renamed' };
+    },
+    moveItem: async (src, name, dst) => {
+      log.push(`mv:${src}:${name}->${dst}`);
+      return { ok: true, output: 'Moved' };
+    },
+    copyItem: async (src, name, dst) => {
+      log.push(`cp:${src}:${name}->${dst}`);
+      return { ok: true, output: 'Copied' };
+    },
+  };
+
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'pc_control', prompt: 'shutdown' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'pc_control', prompt: 'cancel_shutdown' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'list_windows', prompt: '' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'focus_window', prompt: 'Chrome' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'read_pdf', prompt: 'documents|report.pdf' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'create_folder', prompt: 'pictures|Vacations' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'delete_item', prompt: 'downloads|old.txt' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'rename_item', prompt: 'desktop|a.txt|b.txt' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'move_item', prompt: 'downloads|a.txt|videos' });
+  await executeDesktopPcCommand(fakeDesktop, { agent: 'system', action: 'copy_item', prompt: 'music|s.mp3|documents' });
+
+  assert.deepEqual(log, [
+    'pc:shutdown',
+    'pc:cancel_shutdown',
+    'win:list',
+    'win:focus:Chrome',
+    'pdf:documents:report.pdf',
+    'mkdir:pictures:Vacations',
+    'del:downloads:old.txt',
+    'ren:desktop:a.txt->b.txt',
+    'mv:downloads:a.txt->videos',
+    'cp:music:s.mp3->documents',
+  ]);
+});

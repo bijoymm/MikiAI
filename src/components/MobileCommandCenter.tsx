@@ -67,7 +67,9 @@ export function MobileCommandCenter({
             Online & Optimal
           </h2>
           <p className="text-xs text-slate-400">
-            {activeAgentsCount} agents active · {telemetry.gpuName} steady at {telemetry.gpuTempC}°C
+            {activeAgentsCount} agents active
+            {telemetry.gpuName ? ` · ${telemetry.gpuName}` : ''}
+            {telemetry.gpuTempC > 0 ? ` · ${telemetry.gpuTempC}°C` : ''}
           </p>
         </div>
         <RadialGauge

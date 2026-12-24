@@ -21,6 +21,7 @@ interface AiCoreVisualizerProps {
   voiceState: VoiceState;
   primaryModel?: string;
   onActivateVoice: () => void;
+  onStopSpeaking?: () => void;
   isMutedByVoice?: boolean;
   voiceGender?: 'female' | 'male';
   onSelectVoiceGender?: (gender: 'female' | 'male') => void;
@@ -340,6 +341,7 @@ export function AiCoreVisualizer({
   voiceState,
   primaryModel,
   onActivateVoice,
+  onStopSpeaking,
   isMutedByVoice = false,
   voiceGender = 'female',
   onSelectVoiceGender,
@@ -562,19 +564,44 @@ export function AiCoreVisualizer({
           isLive={isLive}
           isMutedActive={isMutedActive}
           sizeClass="h-56 w-56 lg:h-60 lg:w-60 xl:h-64 xl:w-64"
-          onClick={onActivateVoice}
+          onClick={() => {
+            if (isSpeaking && onStopSpeaking) {
+              onStopSpeaking();
+            } else {
+              onActivateVoice();
+            }
+          }}
         />
       ) : (
         <div className="relative z-10 flex h-full w-full max-w-[1280px] flex-col items-center justify-center pt-12 pb-20">
           {/* Desktop / Tablet Interactive Neural Circuit Canvas */}
           <div className="relative hidden md:flex h-full w-full max-h-[660px] items-center justify-center">
-            {/* Pure SVG PCB / Neural Circuit Traces radiating from center core to each agent */}
+            {/* Pure SVG Subtle Orbital Rings & Circuit Traces */}
             <svg
               viewBox="0 0 1000 640"
               preserveAspectRatio="xMidYMid meet"
               aria-hidden="true"
               className="pointer-events-none absolute inset-0 h-full w-full"
             >
+              <circle
+                cx="500"
+                cy="320"
+                r="175"
+                fill="none"
+                stroke={meta.ring}
+                strokeOpacity="0.14"
+                strokeWidth="1"
+              />
+              <circle
+                cx="500"
+                cy="320"
+                r="245"
+                fill="none"
+                stroke="#94A3B8"
+                strokeOpacity="0.08"
+                strokeWidth="1"
+                strokeDasharray="4 10"
+              />
               {networkNodes.map(({ agent, slot }) => {
                 const isActive = agent.status === 'active';
                 const pathD =
@@ -583,51 +610,40 @@ export function AiCoreVisualizer({
                     : `M 500 320 L 615 320 L ${slot.elbowX} ${slot.elbowY} L ${slot.x - 70} ${slot.y}`;
                 return (
                   <g key={agent.id}>
-                    {/* Base subtle trace */}
                     <path
                       d={pathD}
                       fill="none"
                       stroke={isActive ? slot.color : '#334155'}
-                      strokeOpacity={isActive ? 0.34 : 0.45}
-                      strokeWidth={isActive ? 2.6 : 1.3}
+                      strokeOpacity={isActive ? 0.35 : 0.28}
+                      strokeWidth={isActive ? 2.2 : 1.1}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
-                    {/* Calm moving data stream ONLY when agent is actively working */}
                     {isActive ? (
                       <path
                         d={pathD}
                         fill="none"
                         stroke={slot.color}
-                        strokeOpacity="0.9"
+                        strokeOpacity="0.92"
                         strokeWidth="2.2"
                         strokeLinecap="round"
                         strokeLinejoin="round"
-                        strokeDasharray="16 48"
+                        strokeDasharray="18 52"
                         className="animate-miki-circuit-flow"
                       />
                     ) : null}
                     <circle
                       cx={slot.elbowX}
                       cy={slot.elbowY}
-                      r={isActive ? 4 : 2.8}
+                      r={isActive ? 3.8 : 2.2}
                       fill={isActive ? slot.color : '#475569'}
                     />
                   </g>
                 );
               })}
-
-              {/* Central processor hex frame */}
-              <polygon
-                points="500,192 612,256 612,384 500,448 388,384 388,256"
-                fill="rgba(7,17,36,0.55)"
-                stroke={meta.ring}
-                strokeOpacity={isSpeaking ? 0.52 : 0.28}
-                strokeWidth="1.4"
-              />
             </svg>
 
-            {/* Center MIKI AI Processor Core */}
+            {/* Centered Cinema MIKI Core */}
             <div className="relative z-20 flex flex-col items-center">
               <ProceduralMikiOrb
                 uid={uid}
@@ -636,15 +652,21 @@ export function AiCoreVisualizer({
                 isSpeaking={isSpeaking}
                 isLive={isLive}
                 isMutedActive={isMutedActive}
-                sizeClass="h-56 w-56 lg:h-64 lg:w-64"
-                onClick={onActivateVoice}
+                sizeClass="h-64 w-64 lg:h-72 lg:w-72"
+                onClick={() => {
+                  if (isSpeaking && onStopSpeaking) {
+                    onStopSpeaking();
+                  } else {
+                    onActivateVoice();
+                  }
+                }}
               />
-              <span className="mt-1 font-mono text-[10px] uppercase tracking-[0.22em] text-sky-300/80">
-                MIKI Neural Hub
+              <span className="mt-3 text-[11px] font-medium tracking-[0.26em] uppercase text-slate-400">
+                {isSpeaking ? 'Speaking' : isLive ? 'Listening' : 'MIKI Assistant'}
               </span>
             </div>
 
-            {/* Surrounding Real Agent Node Cards */}
+            {/* Minimal Hairline Agent Nodes */}
             {networkNodes.map(({ agent, slot, Icon }) => {
               const isActive = agent.status === 'active';
               const leftPct = (slot.x / 1000) * 100;
@@ -656,40 +678,34 @@ export function AiCoreVisualizer({
                     left: `${leftPct}%`,
                     top: `${topPct}%`,
                     transform: 'translate(-50%, -50%)',
-                    borderColor: isActive ? `${slot.color}70` : 'rgba(56,189,248,0.18)',
-                    boxShadow: isActive ? `0 0 24px -8px ${slot.color}55` : undefined,
+                    borderColor: isActive ? `${slot.color}66` : 'rgba(148,163,184,0.12)',
+                    boxShadow: isActive ? `0 12px 32px -14px ${slot.color}66` : undefined,
                   }}
-                  className="absolute z-20 w-[210px] lg:w-[232px] rounded-xl border bg-[#0A1324]/88 p-3 backdrop-blur-md transition-all duration-300"
+                  className="absolute z-20 w-[212px] lg:w-[232px] rounded-2xl border bg-[#070E1C]/78 px-3.5 py-3 backdrop-blur-xl transition-all duration-300"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"
-                        style={{
-                          borderColor: isActive ? `${slot.color}66` : 'rgba(71,85,105,0.55)',
-                          backgroundColor: isActive ? `${slot.color}1A` : 'rgba(15,23,42,0.7)',
-                          color: isActive ? slot.color : '#94A3B8',
-                        }}
-                      >
-                        <Icon className="h-3.5 w-3.5" />
-                      </span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Icon
+                        className="h-4 w-4 shrink-0"
+                        style={{ color: isActive ? slot.color : '#64748B' }}
+                      />
                       <span className="truncate text-xs font-semibold text-slate-100">
                         {agent.name}
                       </span>
                     </div>
                     <span
-                      className={`shrink-0 font-mono text-[9.5px] font-semibold uppercase ${
-                        isActive ? 'text-emerald-300' : 'text-slate-500'
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        isActive ? 'bg-emerald-400' : 'bg-slate-600'
                       }`}
-                    >
-                      {isActive ? 'WORKING' : 'STANDBY'}
-                    </span>
+                      aria-hidden="true"
+                    />
                   </div>
-                  <p className="mt-2 truncate text-[11px] text-slate-300/90" title={agent.currentTask}>
+                  <p className="mt-1.5 truncate text-[11px] text-slate-400" title={agent.currentTask}>
                     {agent.currentTask || agent.role}
                   </p>
-                  <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                    <span>{agent.latencyMs} ms</span>
+                  <div className="mt-2 flex items-center gap-2 text-[10px] font-mono text-slate-500 tabular-nums">
+                    <span>{agent.latencyMs}ms</span>
+                    <span aria-hidden="true">·</span>
                     <span>{agent.tasksCompleted} done</span>
                   </div>
                 </div>
@@ -698,24 +714,35 @@ export function AiCoreVisualizer({
           </div>
 
           {/* Mobile Fullscreen Stack */}
-          <div className="flex md:hidden h-full w-full flex-col items-center justify-between gap-4 overflow-y-auto px-1">
-            <ProceduralMikiOrb
-              uid={`${uid}-m`}
-              meta={meta}
-              clampedLevel={clampedLevel}
-              isSpeaking={isSpeaking}
-              isLive={isLive}
-              isMutedActive={isMutedActive}
-              sizeClass="h-44 w-44 shrink-0"
-              onClick={onActivateVoice}
-            />
+          <div className="flex md:hidden h-full w-full flex-col items-center justify-between gap-4 overflow-y-auto px-2">
+            <div className="flex flex-col items-center pt-4">
+              <ProceduralMikiOrb
+                uid={`${uid}-m`}
+                meta={meta}
+                clampedLevel={clampedLevel}
+                isSpeaking={isSpeaking}
+                isLive={isLive}
+                isMutedActive={isMutedActive}
+                sizeClass="h-48 w-48 shrink-0"
+                onClick={() => {
+                  if (isSpeaking && onStopSpeaking) {
+                    onStopSpeaking();
+                  } else {
+                    onActivateVoice();
+                  }
+                }}
+              />
+              <span className="mt-2 text-[11px] font-medium tracking-[0.22em] uppercase text-slate-400">
+                {isSpeaking ? 'Speaking' : isLive ? 'Listening' : 'MIKI Assistant'}
+              </span>
+            </div>
             <div className="grid w-full grid-cols-1 sm:grid-cols-2 gap-2.5 pb-4">
               {networkNodes.map(({ agent, slot, Icon }) => {
                 const isActive = agent.status === 'active';
                 return (
                   <div
                     key={agent.id}
-                    className="rounded-xl border border-sky-400/20 bg-[#0A1324]/88 p-3"
+                    className="rounded-2xl border border-white/[0.08] bg-[#070E1C]/80 px-3.5 py-3 backdrop-blur-md"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-100">
@@ -723,80 +750,60 @@ export function AiCoreVisualizer({
                         {agent.name}
                       </span>
                       <span
-                        className={`font-mono text-[9.5px] font-semibold uppercase ${
-                          isActive ? 'text-emerald-300' : 'text-slate-500'
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          isActive ? 'bg-emerald-400' : 'bg-slate-600'
                         }`}
-                      >
-                        {isActive ? 'WORKING' : 'STANDBY'}
-                      </span>
+                      />
                     </div>
-                    <p className="mt-1 truncate text-[11px] text-slate-300">{agent.currentTask || agent.role}</p>
+                    <p className="mt-1 truncate text-[11px] text-slate-400">{agent.currentTask || agent.role}</p>
                   </div>
                 );
               })}
             </div>
           </div>
 
-          {/* Live Video Studio node card inside fullscreen (always visible) */}
-          <button
-            type="button"
-            onClick={() => {
-              setIsFullscreen(false);
-              if (enteredNativeFsRef.current && document.fullscreenElement) {
-                void document.exitFullscreen?.().catch(() => {});
-              }
-              enteredNativeFsRef.current = false;
-              onExitFullscreen?.();
-              onOpenVideoStudio?.();
-            }}
-            className="mt-2 inline-flex items-center gap-3 rounded-xl border border-sky-400/35 bg-[#0A1324]/90 px-3.5 py-2 text-xs text-sky-100 hover:bg-sky-500/15 backdrop-blur-md transition-colors"
-          >
-            <Film className="h-4 w-4 text-sky-300 shrink-0" />
-            <span className="truncate max-w-[280px]">
-              {isVideoBusy && activeVideoJob
-                ? activeVideoJob.stage
-                : 'Video Studio · Remotion + FFmpeg (720p / 1080p / 2K / 4K)'}
-            </span>
-            {isVideoBusy && activeVideoJob ? (
-              <>
-                <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
-                  <div
-                    className="h-full bg-sky-400 transition-[width] duration-300"
-                    style={{ width: `${Math.min(100, Math.max(0, activeVideoJob.progress))}%` }}
-                  />
-                </div>
-                <span className="font-mono text-[10.5px] tabular-nums">{activeVideoJob.progress}%</span>
-              </>
-            ) : (
-              <span className="font-mono text-[10px] text-emerald-300 uppercase">READY</span>
-            )}
-          </button>
+          {/* Only show quiet render progress bar when a render is actually running */}
+          {isVideoBusy && activeVideoJob ? (
+            <div className="mt-3 flex items-center gap-3 rounded-xl border border-sky-400/25 bg-[#070E1C]/85 px-4 py-2 text-xs text-slate-200 backdrop-blur-md">
+              <Film className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+              <span className="truncate max-w-[260px]">{activeVideoJob.stage}</span>
+              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-sky-400 transition-[width] duration-300"
+                  style={{ width: `${Math.min(100, Math.max(0, activeVideoJob.progress))}%` }}
+                />
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-sky-300">
+                {activeVideoJob.progress}%
+              </span>
+            </div>
+          ) : null}
         </div>
       )}
 
-      {/* Minimal Floating Bottom Controls ONLY while in Fullscreen */}
+      {/* Clean Minimal Floating Bottom Dock in Fullscreen */}
       {isFullscreen ? (
-        <div className="absolute bottom-5 z-30 flex items-center gap-2.5 rounded-full border border-sky-400/25 bg-[#0A1324]/90 px-3 py-1.5 backdrop-blur-md">
+        <div className="absolute bottom-6 z-30 flex items-center gap-3 rounded-full border border-white/[0.1] bg-[#070E1C]/82 px-3.5 py-2 shadow-[0_18px_48px_-16px_rgba(0,0,0,0.85)] backdrop-blur-xl">
           <button
             type="button"
             onClick={onActivateVoice}
             aria-label={isLive ? 'Stop voice session' : 'Start voice session'}
-            className={`flex h-9 w-9 items-center justify-center rounded-full border transition-colors ${
+            className={`flex h-10 w-10 items-center justify-center rounded-full border transition-all ${
               isLive
-                ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100'
-                : 'border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100 shadow-[0_0_20px_-6px_rgba(52,211,153,0.7)]'
+                : 'border-sky-400/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
             }`}
           >
             {isMutedActive ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
           </button>
           {onSelectVoiceGender ? (
-            <div className="inline-flex items-center rounded-full border border-sky-400/20 bg-[#060D1A]/80 p-0.5">
+            <div className="inline-flex items-center rounded-full border border-white/[0.08] bg-[#040914]/80 p-0.5">
               {(['female', 'male'] as const).map((g) => (
                 <button
                   key={g}
                   type="button"
                   onClick={() => onSelectVoiceGender(g)}
-                  className={`rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold uppercase transition-colors ${
+                  className={`rounded-full px-3 py-1 font-mono text-[10px] font-semibold uppercase transition-colors ${
                     voiceGender === g
                       ? 'bg-sky-400/25 text-sky-100'
                       : 'text-slate-400 hover:text-slate-200'
@@ -812,15 +819,17 @@ export function AiCoreVisualizer({
               type="button"
               onClick={() => {
                 setIsFullscreen(false);
-                if (document.fullscreenElement) {
+                if (enteredNativeFsRef.current && document.fullscreenElement) {
                   void document.exitFullscreen?.().catch(() => {});
                 }
+                enteredNativeFsRef.current = false;
+                onExitFullscreen?.();
                 onOpenVideoStudio();
               }}
-              className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/25 bg-sky-500/10 px-3 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/20 transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-sky-200 transition-colors"
             >
               <Film className="h-3.5 w-3.5" />
-              Video Studio
+              Studio
             </button>
           ) : null}
         </div>

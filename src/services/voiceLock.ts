@@ -18,9 +18,9 @@
 export const VOICE_LOCK_SAMPLE_RATE = 16000;
 export const VOICE_LOCK_MIN_RMS = 0.006;
 export const VOICE_LOCK_ROOM_GATE_RMS = 0.022;
-export const VOICE_LOCK_MIN_ENROLL_FRAMES = 10;
-export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.70;
-export const VOICE_LOCK_HOLD_MS = 1800;
+export const VOICE_LOCK_MIN_ENROLL_FRAMES = 8;
+export const VOICE_LOCK_DEFAULT_THRESHOLD = 0.62;
+export const VOICE_LOCK_HOLD_MS = 3500;
 
 export const STORAGE_KEY_VOICE_PROFILE = 'miki.voiceLock.profile.v1';
 export const STORAGE_KEY_VOICE_ENABLED = 'miki.voiceLock.enabled.v1';
@@ -36,7 +36,9 @@ export interface VoiceProfile {
   ownerLabel: string;
   sampleRate: number;
   frameCount: number;
-  vector: number[]; // L2-normalized 24-dim acoustic voiceprint
+  vector: number[]; // L2-normalized 24-dim acoustic mean voiceprint
+  /** Optional diverse voiced sub-centroids from enrollment for cross-vowel robustness */
+  subVectors?: number[][];
   avgPitchHz: number;
   createdAt: string;
 }
@@ -125,7 +127,7 @@ export function estimatePitchHz(
 
   const minLag = Math.max(20, Math.floor(sampleRate / 380));
   const maxLag = Math.min(n - 32, Math.floor(sampleRate / 70));
-  let bestLag = 0;
+  const corrs = new Float32Array(maxLag + 1);
   let bestCorr = 0;
 
   for (let lag = minLag; lag <= maxLag; lag++) {
@@ -142,35 +144,51 @@ export function estimatePitchHz(
     const denom = Math.sqrt(normA * normB);
     if (denom > 1e-8) {
       const corr = dot / denom;
+      corrs[lag] = corr;
       if (corr > bestCorr) {
         bestCorr = corr;
-        bestLag = lag;
       }
     }
   }
 
-  if (bestLag === 0 || bestCorr < 0.35) return 0;
-  return sampleRate / bestLag;
+  if (bestCorr < 0.32) return 0;
+  // Pick the first local peak (shortest lag = true fundamental F0) within 93% of bestCorr
+  // so periodic speech never locks onto a sub-harmonic (e.g. 72 Hz instead of 145 Hz).
+  const peakFloor = Math.max(0.32, bestCorr * 0.93);
+  for (let lag = minLag + 1; lag < maxLag; lag++) {
+    const c = corrs[lag];
+    if (c >= peakFloor && c >= corrs[lag - 1] && c >= corrs[lag + 1]) {
+      return sampleRate / lag;
+    }
+  }
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    if (corrs[lag] >= bestCorr - 1e-6) {
+      return sampleRate / lag;
+    }
+  }
+  return 0;
 }
 
 /**
  * Computes log-spaced Goertzel-style band energies + pitch + centroid + rolloff + ZCR
- * for a single active speech frame. Returns null for silent/unvoiced noise frames.
+ * for a single active speech frame (512 samples). Returns null for silent frames.
  */
 export function extractVoiceFeatures(
   samples: Float32Array,
   sampleRate = VOICE_LOCK_SAMPLE_RATE
 ): { vector: number[]; pitchHz: number; rms: number } | null {
   if (samples.length < 256) return null;
-  const rms = computeFrameRms(samples);
+  const n = Math.min(samples.length, 512);
+  const windowSlice = samples.length > n ? samples.subarray(0, n) : samples;
+  const rms = computeFrameRms(windowSlice);
   if (rms < VOICE_LOCK_MIN_RMS) return null;
 
-  const n = Math.min(samples.length, 512);
   // Precompute Hamming-windowed normalized frame so volume changes don't break matching
   const windowed = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (n - 1));
-    windowed[i] = (Number.isFinite(samples[i]) ? samples[i] : 0) / Math.max(rms, 1e-4) * w;
+    const s = Number.isFinite(windowSlice[i]) ? windowSlice[i] : 0;
+    windowed[i] = (s / Math.max(rms, 1e-4)) * w;
   }
 
   const bands: number[] = [];
@@ -194,7 +212,7 @@ export function extractVoiceFeatures(
       q1 = q0;
     }
     const power = Math.max(0, q1 * q1 + q2 * q2 - q1 * q2 * coeff);
-    const mag = Math.log1p(Math.sqrt(power) / n * 12);
+    const mag = Math.log1p((Math.sqrt(power) / n) * 12);
     bands.push(mag);
     weightedFreqSum += freq * mag;
     totalEnergy += mag;
@@ -204,7 +222,7 @@ export function extractVoiceFeatures(
   const bandMean = totalEnergy / Math.max(1, BAND_COUNT);
   const normalizedBands = bands.map((v) => v - bandMean);
 
-  const pitchHz = estimatePitchHz(samples.subarray(0, n), sampleRate);
+  const pitchHz = estimatePitchHz(windowSlice, sampleRate);
   const pitchNorm = pitchHz > 0 ? Math.min(1, (pitchHz - 70) / 310) * 1.4 : 0;
 
   const centroidHz = totalEnergy > 1e-6 ? weightedFreqSum / totalEnergy : 0;
@@ -226,7 +244,7 @@ export function extractVoiceFeatures(
   // Zero-crossing rate
   let crossings = 0;
   for (let i = 1; i < n; i++) {
-    if ((samples[i] >= 0 && samples[i - 1] < 0) || (samples[i] < 0 && samples[i - 1] >= 0)) {
+    if ((windowSlice[i] >= 0 && windowSlice[i - 1] < 0) || (windowSlice[i] < 0 && windowSlice[i - 1] >= 0)) {
       crossings += 1;
     }
   }
@@ -262,9 +280,65 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return Math.max(-1, Math.min(1, dot / denom));
 }
 
+function selectDiverseSubVectors(vectors: number[][], maxCount = 6): number[][] {
+  if (vectors.length === 0) return [];
+  if (vectors.length <= maxCount) {
+    return vectors.map((v) => l2Normalize(v));
+  }
+  // Greedy farthest-point sampling captures distinct vowels/tones across the 4s clip
+  const chosen: number[][] = [l2Normalize(vectors[0])];
+  while (chosen.length < maxCount) {
+    let bestIdx = 0;
+    let bestMaxSim = Infinity;
+    for (let i = 0; i < vectors.length; i++) {
+      let maxSim = -1;
+      for (const c of chosen) {
+        const s = cosineSimilarity(vectors[i], c);
+        if (s > maxSim) maxSim = s;
+      }
+      if (maxSim < bestMaxSim) {
+        bestMaxSim = maxSim;
+        bestIdx = i;
+      }
+    }
+    if (bestMaxSim > 0.94) break;
+    chosen.push(l2Normalize(vectors[bestIdx]));
+  }
+  return chosen;
+}
+
+/**
+ * Slides overlapping 512-sample windows across an arbitrary-length PCM chunk
+ * so leading silence or short consonants don't hide voiced speech.
+ */
+export function extractAllWindowFeatures(
+  samples: Float32Array,
+  sampleRate = VOICE_LOCK_SAMPLE_RATE,
+  hop = 256
+): Array<{ vector: number[]; pitchHz: number; rms: number }> {
+  const out: Array<{ vector: number[]; pitchHz: number; rms: number }> = [];
+  if (samples.length < 256) return out;
+  if (samples.length <= 512) {
+    const feat = extractVoiceFeatures(samples, sampleRate);
+    if (feat) out.push(feat);
+    return out;
+  }
+  const win = 512;
+  for (let offset = 0; offset + win <= samples.length; offset += hop) {
+    const feat = extractVoiceFeatures(samples.subarray(offset, offset + win), sampleRate);
+    if (feat) out.push(feat);
+  }
+  if (out.length === 0) {
+    const tail = extractVoiceFeatures(samples.subarray(samples.length - win), sampleRate);
+    if (tail) out.push(tail);
+  }
+  return out;
+}
+
 /**
  * Builds an enrolled voiceprint from multiple active Float32 audio frames.
- * Returns null if fewer than 3 voiced frames were captured.
+ * Uses an adaptive energy floor + voiced-frame prioritization so background
+ * room hum and breathing never pollute the owner's voiceprint.
  */
 export function buildVoiceProfileFromFrames(
   frames: Float32Array[],
@@ -272,30 +346,32 @@ export function buildVoiceProfileFromFrames(
   ownerLabel = 'Boss',
   minFrames = 3
 ): VoiceProfile | null {
-  const vectors: number[][] = [];
-  const pitches: number[] = [];
+  const candidates: Array<{ vector: number[]; pitchHz: number; rms: number }> = [];
 
   for (const frame of frames) {
-    // Slide 512-sample windows if frame is large
-    const step = 512;
-    if (frame.length >= step * 2) {
-      for (let offset = 0; offset + step <= frame.length; offset += step) {
-        const feat = extractVoiceFeatures(frame.subarray(offset, offset + step), sampleRate);
-        if (feat) {
-          vectors.push(feat.vector);
-          if (feat.pitchHz > 0) pitches.push(feat.pitchHz);
-        }
-      }
-    } else {
-      const feat = extractVoiceFeatures(frame, sampleRate);
-      if (feat) {
-        vectors.push(feat.vector);
-        if (feat.pitchHz > 0) pitches.push(feat.pitchHz);
-      }
+    const feats = extractAllWindowFeatures(frame, sampleRate, 256);
+    for (const feat of feats) {
+      candidates.push(feat);
     }
   }
 
-  if (vectors.length < minFrames) return null;
+  if (candidates.length < minFrames) return null;
+
+  // Adaptive energy floor drops low-level room hum/breathing during 4s enrollment
+  let peakRms = 0;
+  for (const c of candidates) {
+    if (c.rms > peakRms) peakRms = c.rms;
+  }
+  const adaptiveFloor = Math.max(VOICE_LOCK_MIN_RMS, peakRms * 0.16);
+  const energetic = candidates.filter((c) => c.rms >= adaptiveFloor);
+  const energyPool = energetic.length >= minFrames ? energetic : candidates;
+
+  // Prioritize voiced frames (vowels carry speaker identity far better than consonant hiss)
+  const voicedPool = energyPool.filter((c) => c.pitchHz > 0);
+  const selected = voicedPool.length >= minFrames ? voicedPool : energyPool;
+
+  const vectors = selected.map((c) => c.vector);
+  const pitches = selected.map((c) => c.pitchHz).filter((p) => p > 0);
 
   const dim = vectors[0].length;
   const mean = new Array<number>(dim).fill(0);
@@ -303,10 +379,15 @@ export function buildVoiceProfileFromFrames(
     for (let i = 0; i < dim; i++) mean[i] += v[i] / vectors.length;
   }
 
+  // Median pitch is robust against occasional octave-jump outliers
+  const sortedPitches = [...pitches].sort((a, b) => a - b);
   const avgPitchHz =
-    pitches.length > 0
-      ? Math.round(pitches.reduce((acc, p) => acc + p, 0) / pitches.length)
+    sortedPitches.length > 0
+      ? Math.round(sortedPitches[Math.floor(sortedPitches.length / 2)])
       : 0;
+
+  // Build up to 6 diverse sub-vectors representing the owner's natural vowels/tones
+  const subVectors = selectDiverseSubVectors(vectors, 6);
 
   return {
     version: 1,
@@ -314,43 +395,114 @@ export function buildVoiceProfileFromFrames(
     sampleRate,
     frameCount: vectors.length,
     vector: l2Normalize(mean),
+    subVectors,
     avgPitchHz,
     createdAt: new Date().toISOString(),
   };
 }
 
-/**
- * Scores a live audio frame against the enrolled voiceprint.
- * Combines cosine similarity with a gentle pitch-difference penalty when both
- * the owner profile and current frame carry clear voiced pitch.
- */
-export function scoreVoiceMatch(
+function scoreSingleFeature(
   profile: VoiceProfile,
-  samples: Float32Array,
-  sampleRate = VOICE_LOCK_SAMPLE_RATE
-): { matched: boolean; score: number; active: boolean; pitchHz: number } {
-  const feat = extractVoiceFeatures(samples, sampleRate);
-  if (!feat) {
-    return { matched: false, score: 0, active: false, pitchHz: 0 };
+  feat: { vector: number[]; pitchHz: number }
+): number {
+  const meanSim = cosineSimilarity(profile.vector, feat.vector);
+  let bestSubSim = meanSim;
+  if (Array.isArray(profile.subVectors) && profile.subVectors.length > 0) {
+    for (const sv of profile.subVectors) {
+      const s = cosineSimilarity(sv, feat.vector);
+      if (s > bestSubSim) bestSubSim = s;
+    }
   }
+  // Combine global voiceprint with closest enrolled vowel/tone sub-vector
+  let sim = Math.max(meanSim, meanSim * 0.45 + bestSubSim * 0.55);
 
-  let sim = cosineSimilarity(profile.vector, feat.vector);
   if (profile.avgPitchHz > 0 && feat.pitchHz > 0) {
     const pitchRatio =
       Math.max(profile.avgPitchHz, feat.pitchHz) /
       Math.min(profile.avgPitchHz, feat.pitchHz);
-    if (pitchRatio > 1.38) {
-      // Penalize dramatically higher/lower fundamental pitch (e.g. different speaker gender/register)
-      sim -= Math.min(0.28, (pitchRatio - 1.38) * 0.42);
+    if (pitchRatio > 1.65) {
+      // Gentle penalty only for dramatically different vocal registers
+      sim -= Math.min(0.18, (pitchRatio - 1.65) * 0.28);
+    }
+  }
+  return Math.max(0, Math.min(1, sim));
+}
+
+/**
+ * Scores a live audio chunk against the enrolled voiceprint using overlapping
+ * 512-sample windows so leading silence or consonants never hide voiced speech.
+ */
+export function scoreVoiceMatch(
+  profile: VoiceProfile,
+  samples: Float32Array,
+  sampleRate = VOICE_LOCK_SAMPLE_RATE,
+  threshold = VOICE_LOCK_DEFAULT_THRESHOLD
+): { matched: boolean; score: number; active: boolean; pitchHz: number; voicedWindows: number } {
+  const allFeats = extractAllWindowFeatures(samples, sampleRate, 256);
+  if (allFeats.length === 0) {
+    return { matched: false, score: 0, active: false, pitchHz: 0, voicedWindows: 0 };
+  }
+
+  // Prefer voiced windows (clear vowel pitch) over unvoiced hiss/breath edges
+  const voicedFeats = allFeats.filter((f) => f.pitchHz > 0);
+  const pool = voicedFeats.length > 0 ? voicedFeats : allFeats;
+
+  const scores = pool.map((f) => scoreSingleFeature(profile, f)).sort((a, b) => b - a);
+  const topCount = Math.max(1, Math.ceil(scores.length * 0.5));
+  const topAvg = scores.slice(0, topCount).reduce((a, b) => a + b, 0) / topCount;
+  const bounded = Math.max(0, Math.min(1, topAvg));
+
+  const pitchSum = voicedFeats.reduce((a, f) => a + f.pitchHz, 0);
+  const pitchHz = voicedFeats.length > 0 ? Math.round(pitchSum / voicedFeats.length) : 0;
+
+  return {
+    matched: bounded >= threshold,
+    score: Math.round(bounded * 100) / 100,
+    active: true,
+    pitchHz,
+    voicedWindows: voicedFeats.length,
+  };
+}
+
+/**
+ * Evaluates a full recorded clip (e.g. 2.4s Test Match) using the top-half of
+ * voiced windows so silence margins don't drag down a real owner match.
+ */
+export function scoreVoiceSession(
+  profile: VoiceProfile,
+  frames: Float32Array[],
+  sampleRate = VOICE_LOCK_SAMPLE_RATE,
+  threshold = VOICE_LOCK_DEFAULT_THRESHOLD
+): { matched: boolean; score: number; activeFrames: number; voicedFrames: number } {
+  const windowScores: number[] = [];
+  let activeFrames = 0;
+  let voicedFrames = 0;
+
+  for (const frame of frames) {
+    const feats = extractAllWindowFeatures(frame, sampleRate, 256);
+    if (feats.length === 0) continue;
+    activeFrames += 1;
+    const voiced = feats.filter((f) => f.pitchHz > 0);
+    const pool = voiced.length > 0 ? voiced : feats;
+    if (voiced.length > 0) voicedFrames += 1;
+    for (const f of pool) {
+      windowScores.push(scoreSingleFeature(profile, f));
     }
   }
 
-  const bounded = Math.max(0, Math.min(1, sim));
+  if (windowScores.length === 0) {
+    return { matched: false, score: 0, activeFrames, voicedFrames };
+  }
+
+  windowScores.sort((a, b) => b - a);
+  const keep = Math.max(1, Math.ceil(windowScores.length * 0.45));
+  const avg = windowScores.slice(0, keep).reduce((a, b) => a + b, 0) / keep;
+  const rounded = Math.round(Math.max(0, Math.min(1, avg)) * 100) / 100;
   return {
-    matched: bounded >= VOICE_LOCK_DEFAULT_THRESHOLD,
-    score: Math.round(bounded * 100) / 100,
-    active: true,
-    pitchHz: Math.round(feat.pitchHz),
+    matched: rounded >= threshold,
+    score: rounded,
+    activeFrames,
+    voicedFrames,
   };
 }
 
@@ -472,7 +624,7 @@ export function loadVoiceLockState(): VoiceLockState {
     const pinHash = window.localStorage.getItem(STORAGE_KEY_VOICE_PIN_HASH) || undefined;
     const thresholdRaw = Number(window.localStorage.getItem(STORAGE_KEY_VOICE_THRESHOLD));
     const threshold =
-      Number.isFinite(thresholdRaw) && thresholdRaw >= 0.5 && thresholdRaw <= 0.95
+      Number.isFinite(thresholdRaw) && thresholdRaw >= 0.4 && thresholdRaw <= 0.92
         ? thresholdRaw
         : VOICE_LOCK_DEFAULT_THRESHOLD;
 

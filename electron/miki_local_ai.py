@@ -4,14 +4,17 @@ MIKI AI Assistant — Local RTX 4060 Voice Cloning Server
 -------------------------------------------------------
 Listens strictly on 127.0.0.1:8766 (loopback only, never exposed to LAN).
 Provides:
-  - GET  /health               -> real GPU, XTTS-v2 & owner_voice.wav status
+  - GET  /health               -> real GPU, XTTS-v2, Resemblyzer & owner voice status
   - GET  /voice-sample/status  -> metadata for saved owner_voice.wav
   - POST /voice-sample         -> save 10s recorded/uploaded owner_voice.wav
   - POST /tts                  -> local cloned voiceover (Coqui XTTS-v2 on CUDA)
+  - GET  /voice-lock/status    -> Resemblyzer 256-dim speaker lock availability & enrollment status
+  - POST /voice-lock/enroll    -> enroll owner 256-dim voiceprint (saved to ~/.miki-ai/owner_voiceprint.npy)
+  - POST /voice-lock/verify    -> verify live 16kHz PCM16 audio against enrolled owner voiceprint
+  - POST /voice-lock/clear     -> remove saved owner voiceprint
 
-If XTTS-v2 is not installed, busy, missing owner_voice.wav, or returns an error,
-the server responds honestly with HTTP 503 JSON so MIKI seamlessly falls back
-to Google Cloud Gemini TTS (gemini-3.8-flash-lite-tts).
+If XTTS-v2 or Resemblyzer is not installed, busy, missing audio, or returns an error,
+the server responds honestly with JSON so MIKI seamlessly falls back (Cloud TTS / Browser Voice Lock).
 """
 
 from __future__ import annotations
@@ -33,10 +36,15 @@ MAX_BODY_BYTES = 20 * 1024 * 1024  # 20 MB cap for 10s WAV uploads
 
 MIKI_HOME = Path.home() / ".miki-ai"
 OWNER_VOICE_PATH = MIKI_HOME / "owner_voice.wav"
+OWNER_VOICEPRINT_PATH = MIKI_HOME / "owner_voiceprint.npy"
 
 _tts_lock = threading.Lock()
 _tts_model: Any = None
 _tts_load_error: str | None = None
+_speaker_lock = threading.Lock()
+_speaker_encoder: Any = None
+_speaker_load_error: str | None = None
+_speaker_embedding: Any = None
 _gpu_checked = False
 _gpu_available = False
 _gpu_name = ""
@@ -70,6 +78,91 @@ def _detect_tts_backend() -> str:
         return "xtts-v2"
     except Exception:
         return "none"
+
+
+def _detect_speaker_backend() -> bool:
+    try:
+        import numpy  # type: ignore  # noqa: F401
+        from resemblyzer import VoiceEncoder  # type: ignore  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _load_speaker_encoder() -> tuple[Any, str | None]:
+    global _speaker_encoder, _speaker_load_error
+    if _speaker_encoder is not None:
+        return _speaker_encoder, None
+    if _speaker_load_error is not None:
+        return None, _speaker_load_error
+    try:
+        from resemblyzer import VoiceEncoder  # type: ignore
+
+        _speaker_encoder = VoiceEncoder()
+        return _speaker_encoder, None
+    except Exception as exc:
+        _speaker_load_error = f"{type(exc).__name__}: {exc}"
+        return None, _speaker_load_error
+
+
+def _load_saved_voiceprint() -> Any:
+    global _speaker_embedding
+    if _speaker_embedding is not None:
+        return _speaker_embedding
+    if not OWNER_VOICEPRINT_PATH.is_file():
+        return None
+    try:
+        import numpy as np  # type: ignore
+
+        emb = np.load(str(OWNER_VOICEPRINT_PATH))
+        norm = float(np.linalg.norm(emb))
+        if norm > 1e-8:
+            _speaker_embedding = emb / norm
+            return _speaker_embedding
+    except Exception:
+        pass
+    return None
+
+
+def _pcm16_b64_to_float32(b64: str) -> Any:
+    import numpy as np  # type: ignore
+
+    clean = str(b64 or "").strip()
+    if "," in clean and clean.startswith("data:"):
+        clean = clean.split(",", 1)[1]
+    raw = base64.b64decode(clean)
+    if len(raw) < 3200:
+        raise ValueError("Audio clip too short for neural speaker verification.")
+    # If caller passed a WAV container, unwrap PCM16 samples via wave module
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+            samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if wf.getnchannels() > 1:
+                samples = samples.reshape(-1, wf.getnchannels()).mean(axis=1)
+            return samples
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _get_voice_lock_status() -> dict[str, Any]:
+    available = _detect_speaker_backend()
+    has_profile = OWNER_VOICEPRINT_PATH.is_file() and OWNER_VOICEPRINT_PATH.stat().st_size > 128
+    if not available:
+        msg = "Install: pip install resemblyzer torch numpy"
+    elif has_profile:
+        msg = "Resemblyzer 256-dim ready + owner voiceprint enrolled"
+    else:
+        msg = "Resemblyzer ready (enroll your voice to enable)"
+    return {
+        "type": "voice_result",
+        "ok": True,
+        "action": "status",
+        "neuralAvailable": available,
+        "hasProfile": has_profile,
+        "voiceprintPath": str(OWNER_VOICEPRINT_PATH),
+        "message": msg,
+    }
 
 
 def _get_sample_status() -> dict[str, Any]:
@@ -192,6 +285,7 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
         if path == "/health":
             gpu_ok, gpu_name = _detect_gpu()
             sample = _get_sample_status()
+            lock_status = _get_voice_lock_status()
             self._send_json(
                 200,
                 {
@@ -202,6 +296,8 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
                     "ttsBackend": _detect_tts_backend(),
                     "modelLoaded": _tts_model is not None,
                     "loadError": _tts_load_error,
+                    "neuralVoiceAvailable": lock_status["neuralAvailable"],
+                    "hasVoiceprint": lock_status["hasProfile"],
                     "gpuAvailable": gpu_ok,
                     "gpuName": gpu_name,
                     **sample,
@@ -211,6 +307,10 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
 
         if path == "/voice-sample/status":
             self._send_json(200, {"ok": True, **_get_sample_status()})
+            return
+
+        if path == "/voice-lock/status":
+            self._send_json(200, _get_voice_lock_status())
             return
 
         self._send_json(404, {"ok": False, "error": "Not found."})
@@ -367,6 +467,178 @@ class MikiLocalAIHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                 _tts_lock.release()
+            return
+
+        if path == "/voice-lock/clear":
+            global _speaker_embedding
+            try:
+                OWNER_VOICEPRINT_PATH.unlink(missing_ok=True)
+            except Exception:
+                pass
+            _speaker_embedding = None
+            status = _get_voice_lock_status()
+            status["action"] = "clear"
+            status["hasProfile"] = False
+            status["message"] = "Saved neural voiceprint cleared."
+            self._send_json(200, status)
+            return
+
+        if path in ("/voice-lock/enroll", "/voice-lock/verify"):
+            action = "enroll" if path.endswith("/enroll") else "verify"
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(
+                    400,
+                    {
+                        "type": "voice_result",
+                        "ok": False,
+                        "action": action,
+                        "neuralAvailable": _detect_speaker_backend(),
+                        "hasProfile": OWNER_VOICEPRINT_PATH.is_file(),
+                        "message": str(exc),
+                    },
+                )
+                return
+
+            if not _detect_speaker_backend():
+                self._send_json(
+                    200,
+                    {
+                        "type": "voice_result",
+                        "ok": False,
+                        "action": action,
+                        "neuralAvailable": False,
+                        "hasProfile": False,
+                        "message": "Resemblyzer not installed. Run: pip install resemblyzer torch numpy",
+                    },
+                )
+                return
+
+            b64 = str(body.get("audioBase64") or "").strip()
+            if not b64:
+                self._send_json(
+                    400,
+                    {
+                        "type": "voice_result",
+                        "ok": False,
+                        "action": action,
+                        "neuralAvailable": True,
+                        "hasProfile": OWNER_VOICEPRINT_PATH.is_file(),
+                        "message": "Missing audioBase64.",
+                    },
+                )
+                return
+
+            if not _speaker_lock.acquire(timeout=8.0):
+                self._send_json(
+                    503,
+                    {
+                        "type": "voice_result",
+                        "ok": False,
+                        "action": action,
+                        "neuralAvailable": True,
+                        "hasProfile": OWNER_VOICEPRINT_PATH.is_file(),
+                        "message": "Speaker verification engine is busy.",
+                    },
+                )
+                return
+
+            try:
+                import numpy as np  # type: ignore
+                from resemblyzer import preprocess_wav  # type: ignore
+
+                encoder, err = _load_speaker_encoder()
+                if encoder is None:
+                    self._send_json(
+                        503,
+                        {
+                            "type": "voice_result",
+                            "ok": False,
+                            "action": action,
+                            "neuralAvailable": False,
+                            "hasProfile": OWNER_VOICEPRINT_PATH.is_file(),
+                            "message": err or "Unable to load Resemblyzer VoiceEncoder.",
+                        },
+                    )
+                    return
+
+                raw_wav = _pcm16_b64_to_float32(b64)
+                sample_rate = int(body.get("sampleRate") or 16000)
+                wav = preprocess_wav(raw_wav, source_sr=sample_rate)
+                if len(wav) < 1600:
+                    raise ValueError("Not enough voiced audio detected.")
+                emb = encoder.embed_utterance(wav)
+                norm = float(np.linalg.norm(emb))
+                if norm <= 1e-8:
+                    raise ValueError("Invalid zero speaker embedding.")
+                emb = emb / norm
+
+                if action == "enroll":
+                    _ensure_home()
+                    np.save(str(OWNER_VOICEPRINT_PATH), emb)
+                    _speaker_embedding = emb
+                    self._send_json(
+                        200,
+                        {
+                            "type": "voice_result",
+                            "ok": True,
+                            "action": "enroll",
+                            "neuralAvailable": True,
+                            "hasProfile": True,
+                            "message": "Resemblyzer 256-dim voiceprint saved locally",
+                        },
+                    )
+                    return
+
+                # Verify against saved owner voiceprint
+                owner_emb = _load_saved_voiceprint()
+                if owner_emb is None:
+                    self._send_json(
+                        200,
+                        {
+                            "type": "voice_result",
+                            "ok": False,
+                            "action": "verify",
+                            "neuralAvailable": True,
+                            "hasProfile": False,
+                            "message": "No owner voiceprint enrolled yet.",
+                        },
+                    )
+                    return
+
+                threshold = float(body.get("threshold") or 0.72)
+                threshold = max(0.50, min(0.95, threshold))
+                score = float(np.dot(owner_emb, emb))
+                score = max(0.0, min(1.0, score))
+                matched = score >= threshold
+                self._send_json(
+                    200,
+                    {
+                        "type": "voice_result",
+                        "ok": True,
+                        "action": "verify",
+                        "neuralAvailable": True,
+                        "hasProfile": True,
+                        "matched": matched,
+                        "score": round(score, 4),
+                        "message": f"Resemblyzer cosine={score:.2f} (threshold={threshold:.2f})",
+                    },
+                )
+            except Exception as exc:
+                self._send_json(
+                    200,
+                    {
+                        "type": "voice_result",
+                        "ok": False,
+                        "action": action,
+                        "neuralAvailable": True,
+                        "hasProfile": OWNER_VOICEPRINT_PATH.is_file(),
+                        "message": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+            finally:
+                _speaker_lock.release()
             return
 
         self._send_json(404, {"ok": False, "error": "Not found."})

@@ -1,21 +1,18 @@
 import type { Session } from '@supabase/supabase-js';
 import { Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActiveAgentsGrid } from './components/ActiveAgentsGrid';
-import { AiCoreOverview } from './components/AiCoreOverview';
 import { AiCoreVisualizer } from './components/AiCoreVisualizer';
+import {
+  CommandCenterView,
+  type CommandCenterLayoutId,
+} from './components/CommandCenterView';
 import { FloatingVoiceBar } from './components/FloatingVoiceBar';
 import { FileDownloadsCard } from './components/FileDownloadsCard';
-import { LiveIntelligenceFeed } from './components/LiveIntelligenceFeed';
-import { LivePreviewPanel, type PreviewItem } from './components/LivePreviewPanel';
+import type { PreviewItem } from './components/LivePreviewPanel';
 import { LoginScreen } from './components/LoginScreen';
-import { MemoryInsights } from './components/MemoryInsights';
-import { MissionTimeline } from './components/MissionTimeline';
-import { SavedDownloadsMiniCard } from './components/SavedDownloadsMiniCard';
 import { MobileBottomNav, MobileCommandCenter } from './components/MobileCommandCenter';
 import { OperatorProfileModal } from './components/OperatorProfileModal';
 import { Sidebar } from './components/Sidebar';
-import { SystemMonitor } from './components/SystemMonitor';
 import { TopHeader } from './components/TopHeader';
 import { ApprovalGateModal } from './components/ApprovalGateModal';
 import { AuditTrailModal } from './components/AuditTrailModal';
@@ -23,6 +20,8 @@ import { CommandPinModal } from './components/CommandPinModal';
 import {
   createOrUpdateCommandPin,
   hasStoredCommandPin,
+  isCommandPinEnabled,
+  setCommandPinEnabled,
   verifyStoredCommandPin,
 } from './services/commandPin';
 import { parseUiCommand } from './services/uiCommandParser';
@@ -195,6 +194,7 @@ import {
 } from './services/multiAiConfig';
 import {
   bytesToBase64,
+  detectVoiceMuteCommand,
   float32ToInt16Pcm,
   GeminiLiveAudioClient,
   loadVoiceGender,
@@ -202,6 +202,14 @@ import {
   saveVoiceGender,
   VOICE_NAME_BY_GENDER,
 } from './services/geminiLiveAudio';
+import {
+  buildMemoryContextBlock,
+  buildStartupGreeting,
+  cancelSpokenSpeech,
+  detectMemorySaveIntent,
+  mergeMemoriesPreserveLocal,
+  speakTextSafely,
+} from './services/memoryAndGreeting';
 import {
   loadVoiceLockState,
   saveVoiceLockState,
@@ -276,6 +284,23 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured);
 
   const [activeSection, setActiveSection] = useState<NavSection>('command-center');
+  const [commandCenterLayout, setCommandCenterLayout] = useState<CommandCenterLayoutId>(() => {
+    try {
+      const saved = window.localStorage.getItem('miki.commandCenterLayout.v1');
+      if (saved === 'cinema' || saved === 'bento' || saved === 'mission') return saved;
+    } catch {
+      // Ignore storage read errors
+    }
+    return 'bento';
+  });
+  const handleSelectCommandCenterLayout = useCallback((next: CommandCenterLayoutId) => {
+    setCommandCenterLayout(next);
+    try {
+      window.localStorage.setItem('miki.commandCenterLayout.v1', next);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, []);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Voice & focus state
@@ -410,6 +435,7 @@ export default function App() {
   const neuralVoiceStatusRef = useRef<VoiceBridgeResult | null>(null);
   const voiceVerifiedHoldUntilRef = useRef(0);
   const neuralVerifyBufferRef = useRef<Float32Array[]>([]);
+  const lastVerifyChunksRef = useRef<Float32Array[]>([]);
   const neuralVerifyInFlightRef = useRef(false);
   const lastVoiceBlockLogMsRef = useRef(0);
   const prevPcOnlineRef = useRef<boolean | null>(null);
@@ -463,7 +489,13 @@ export default function App() {
   const [lastVideoCodeUpdatedAt, setLastVideoCodeUpdatedAt] = useState<number>(0);
   const [videoAvatarFullscreenOpen, setVideoAvatarFullscreenOpen] = useState(false);
 
-  // Command PIN Gate (main dashboard opens directly; PIN required ONLY to issue commands)
+  // Command PIN Gate (disabled by default — Boss can enable anytime in Profile settings)
+  const [pinLockEnabled, setPinLockEnabled] = useState<boolean>(() => isCommandPinEnabled());
+  const pinLockEnabledRef = useRef<boolean>(pinLockEnabled);
+  useEffect(() => {
+    pinLockEnabledRef.current = pinLockEnabled;
+    setCommandPinEnabled(pinLockEnabled);
+  }, [pinLockEnabled]);
   const [commandPinUnlocked, setCommandPinUnlocked] = useState(false);
   const commandPinUnlockedRef = useRef(false);
   useEffect(() => {
@@ -609,7 +641,9 @@ export default function App() {
             avatarUrl: res.profile?.avatarUrl || prev.avatarUrl,
           }));
         }
-        if (res.memories && res.memories.length > 0) setMemories(res.memories);
+        if (res.memories && res.memories.length > 0) {
+          setMemories((prev) => mergeMemoriesPreserveLocal(prev, res.memories ?? []));
+        }
         if (res.knowledgeDocs && res.knowledgeDocs.length > 0) setDocs(res.knowledgeDocs);
         if (res.tasks && res.tasks.length > 0) setTasks(res.tasks);
         if (res.generatedFiles && res.generatedFiles.length > 0) {
@@ -819,6 +853,10 @@ export default function App() {
           diskPercent: snap.diskPercent || prev.diskPercent,
           diskUsedGb: snap.diskUsedGb || prev.diskUsedGb,
           diskTotalGb: snap.diskTotalGb || prev.diskTotalGb,
+          gpuName: snap.gpuName && snap.gpuName.trim() ? snap.gpuName.trim() : prev.gpuName,
+          gpuUtilPercent:
+            typeof snap.gpuUtilPercent === 'number' ? snap.gpuUtilPercent : prev.gpuUtilPercent,
+          gpuTempC: typeof snap.gpuTempC === 'number' ? snap.gpuTempC : prev.gpuTempC,
         }));
         const uid = userIdRef.current;
         if (uid && isSupabaseConfigured) {
@@ -1283,6 +1321,8 @@ export default function App() {
     }
     clearVoiceTimers();
     activeVoiceTurnRef.current = null;
+    lastVerifyChunksRef.current = [];
+    neuralVerifyBufferRef.current = [];
     if (liveClientRef.current) {
       liveClientRef.current.stop();
       liveClientRef.current = null;
@@ -1437,7 +1477,7 @@ export default function App() {
   );
 
   const requireCommandPin = useCallback((actionLabel: string, callback: () => void) => {
-    if (commandPinUnlockedRef.current) {
+    if (!pinLockEnabledRef.current || commandPinUnlockedRef.current) {
       callback();
       return;
     }
@@ -1872,38 +1912,43 @@ export default function App() {
         voiceGender: gender,
         getInitialContext: () => {
           const todayIso = new Date().toISOString().slice(0, 10);
-          const savedMemories = memoriesRef.current
-            .slice(0, 15)
-            .map((m) => `- ${m.title}: ${m.content}`)
-            .join('\n');
-          const vaultNotes = docsRef.current
-            .filter((d) => Boolean(d.content?.trim()))
-            .slice(0, 10)
-            .map(
-              (d) =>
-                `- ${d.title}${d.projectName ? ` [${d.projectName}]` : ''}: ${(d.content ?? '').slice(0, 220)}`
-            )
-            .join('\n');
+          const memoryBlock = buildMemoryContextBlock(memoriesRef.current, docsRef.current, 40, 12);
           return [
             `[SYSTEM CONTEXT - DO NOT REPLY TO THIS NOTE]`,
             `Today's date is ${todayIso}. Operator name: ${operatorProfileRef.current.displayName}. Address the user warmly as "বস" (Boss) in Bengali.`,
             `Always call run_agent when the user asks to:`,
             `- Save or recall any personal fact/memory or agency/project vault info (agent="memory", action="save" or "recall").`,
             `- Look up any person, news, newspaper, or current fact (agent="research" or "browser"). Never guess old facts from pre-2026 memory.`,
-            `- Open/close browser or control PC apps/volume/lock (agent="browser" or "system").`,
+            `- Open/close browser or control PC apps/volume/lock/shutdown/restart/sleep/window-switch/PDF read/folder CRUD (agent="browser" or "system").`,
             `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
             `- Edit/create/render/download multi-scene topic videos as MP4 in 720p/1080p/2K/4K Landscape or Portrait (agent="app", action="video_edit", prompt="the exact user video request").`,
-            `- Control Windows PC directly inside .exe: open apps/websites, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock screen, screenshot, live web search, live webpage read, and organize Downloads/Desktop/Documents folders (agent="system" or "browser" or "research").`,
+            `- Control Windows PC directly inside .exe: open apps/websites, switch/list windows, read PDF files, create/delete/rename/move/copy folders and files, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock/sleep/shutdown/restart PC, screenshot, live web search, live webpage read, and organize folders (agent="system" or "browser" or "research").`,
             `- Check live video render progress %, update download progress %, or PC online status (agent="app", action="status", prompt="the user question"). Always call this whenever Boss asks "koto percent", "progress", "render status", "download status", or "PC online?".`,
             `- Navigate to ANY page or add/edit/delete items on the MIKI interface — Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio — AND switch agent AI models live (agent="app", action="navigate"|"agent_edit"|"agent_toggle"|"task_add"|"task_edit"|"task_toggle"|"task_delete"|"calendar_add"|"calendar_delete"|"memory_add"|"memory_delete"|"knowledge_add"|"knowledge_delete"|"tool_toggle"|"workflow_toggle"|"workflow_run"|"model_switch", prompt="exact request"). IMPORTANT: This works directly in the web/desktop UI even WITHOUT a PC connection! Never tell the user you cannot open pages or edit items in the MIKI interface.`,
             `- For long tasks, reassure Boss warmly in Bengali ("বস, কাজটা করছি, একটু সময় লাগছে—সাথেই থাকুন, আর কোনো কাজ থাকলে বলতে পারেন").`,
-            savedMemories ? `Saved Operator Memories (always remember these):\n${savedMemories}` : '',
-            vaultNotes ? `Agency & Project Knowledge Vault:\n${vaultNotes}` : '',
+            memoryBlock,
           ]
             .filter(Boolean)
             .join('\n');
+        },
+        onBeforeMute: async () => {
+          const phrase = 'ঠিক আছে বস, আমি এখন মিউট হচ্ছি।';
+          setLastTranscript(phrase);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `msg-miki-mute-${Date.now()}`,
+              sender: 'miki',
+              text: phrase,
+              timestamp: formatLogTime(new Date()),
+              mode: 'voice',
+              modelUsed: 'MIKI Voice Control',
+            },
+          ]);
+          pushLog('INFO', 'MIKI', phrase);
+          await speakTextSafely(phrase, { lang: 'bn-BD', timeoutMs: 2600 });
         },
         onStateChange: (next) => {
           if (sessionId !== voiceSessionIdRef.current) return;
@@ -2424,16 +2469,39 @@ export default function App() {
             ? VOICE_LOCK_ROOM_GATE_RMS
             : VOICE_LOCK_MIN_RMS;
           if (rms >= effectiveMinRms) {
-            const match = scoreVoiceMatch(lock.profile, samples16k);
-            if (match.active && match.score >= lock.threshold) {
+            // Keep a short rolling speech window (~300–350ms) so matching evaluates real voiced
+            // syllables instead of a single 32ms consonant edge!
+            lastVerifyChunksRef.current.push(new Float32Array(samples16k));
+            if (lastVerifyChunksRef.current.length > 3) {
+              lastVerifyChunksRef.current.shift();
+            }
+            const totalWin = lastVerifyChunksRef.current.reduce((acc, c) => acc + c.length, 0);
+            const rolling = new Float32Array(totalWin);
+            let wOff = 0;
+            for (const c of lastVerifyChunksRef.current) {
+              rolling.set(c, wOff);
+              wOff += c.length;
+            }
+            const match = scoreVoiceMatch(
+              lock.profile,
+              rolling,
+              undefined,
+              lock.threshold
+            );
+            const nearMissOk =
+              nowMs <= voiceVerifiedHoldUntilRef.current &&
+              match.score >= Math.max(0.42, lock.threshold - 0.1);
+            if (match.active && (match.matched || nearMissOk)) {
               voiceVerifiedHoldUntilRef.current = nowMs + VOICE_LOCK_HOLD_MS;
 
-              // Optional Layer 3: Async neural verification on connected PC bridge (Resemblyzer)
+              // Layer 3: Async Resemblyzer 256-dim neural verification
+              // Prefers bundled .exe local server (127.0.0.1:8766), falls back to remote PC bridge
               const neural = neuralVoiceStatusRef.current;
+              const desktopVoiceLock = window.mikiDesktop?.engines?.localVoiceLock;
               const bridge = bridgeHandleRef.current;
+              const hasNeuralTransport = Boolean(desktopVoiceLock) || (localPcOnlineRef.current && Boolean(bridge));
               if (
-                localPcOnlineRef.current &&
-                bridge &&
+                hasNeuralTransport &&
                 neural?.neuralAvailable &&
                 neural.hasProfile &&
                 !neuralVerifyInFlightRef.current
@@ -2457,8 +2525,15 @@ export default function App() {
                   const b64 = bytesToBase64(
                     new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength)
                   );
-                  void bridge
-                    .sendVoiceCommand('verify', b64, 5000)
+                  const verifyPromise = desktopVoiceLock
+                    ? desktopVoiceLock({
+                        action: 'verify',
+                        audioBase64: b64,
+                        sampleRate: 16000,
+                        threshold: Math.max(0.62, Math.min(0.88, lock.threshold + 0.08)),
+                      })
+                    : bridge!.sendVoiceCommand('verify', b64, 5000);
+                  void verifyPromise
                     .then((res) => {
                       if (res.ok && res.matched === false) {
                         voiceVerifiedHoldUntilRef.current = 0;
@@ -2470,7 +2545,7 @@ export default function App() {
                       }
                     })
                     .catch(() => {
-                      // Keep browser lock active if PC neural check times out
+                      // Keep browser lock active if neural check times out
                     })
                     .finally(() => {
                       neuralVerifyInFlightRef.current = false;
@@ -2627,12 +2702,31 @@ export default function App() {
   );
 
   const handleCheckNeuralStatus = useCallback(() => {
+    const desktopVoiceLock = window.mikiDesktop?.engines?.localVoiceLock;
+    if (desktopVoiceLock) {
+      void desktopVoiceLock({ action: 'status' })
+        .then((res) => setNeuralVoiceStatus(res))
+        .catch(() => {});
+      return;
+    }
     const bridge = bridgeHandleRef.current;
     if (!localPcOnlineRef.current || !bridge) return;
     void bridge
       .sendVoiceCommand('status', undefined, 5000)
       .then((res) => setNeuralVoiceStatus(res))
       .catch(() => {});
+  }, []);
+
+  // Auto-probe bundled .exe Resemblyzer status on startup
+  useEffect(() => {
+    const desktopVoiceLock = window.mikiDesktop?.engines?.localVoiceLock;
+    if (!desktopVoiceLock) return;
+    const timer = window.setTimeout(() => {
+      void desktopVoiceLock({ action: 'status' })
+        .then((res) => setNeuralVoiceStatus(res))
+        .catch(() => {});
+    }, 1800);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const autoNewsBootedRef = useRef(false);
@@ -2643,13 +2737,50 @@ export default function App() {
     void handleQuickLiveFeed('news', 'all', false);
   }, [handleQuickLiveFeed, session]);
 
+  const greetedOnLaunchRef = useRef(false);
+  useEffect(() => {
+    if (greetedOnLaunchRef.current) return;
+    if (authLoading) return;
+    if (isSupabaseConfigured && !session) return;
+    greetedOnLaunchRef.current = true;
+    const greeting = buildStartupGreeting(operatorProfileRef.current.displayName);
+    const stamp = formatLogTime(new Date());
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `msg-miki-greet-${Date.now()}`,
+        sender: 'miki',
+        text: greeting,
+        timestamp: stamp,
+        mode: 'text',
+        modelUsed: 'MIKI Greeting',
+      },
+    ]);
+    pushLog('OK', 'MIKI', greeting);
+    const timer = window.setTimeout(() => {
+      void speakTextSafely(greeting, { lang: 'bn-BD', timeoutMs: 6500 });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [authLoading, pushLog, session]);
+
+  const handleStopSpeaking = useCallback(() => {
+    cancelSpokenSpeech();
+    if (liveClientRef.current) {
+      liveClientRef.current.stopSpeaking();
+      setVoiceOutputLevel(0);
+    }
+    pushLog('INFO', 'MIKI', 'বস, আমি থেমেছি — আপনার পরবর্তী নির্দেশের অপেক্ষায়।');
+  }, [pushLog]);
+
   const handleToggleVoice = useCallback(() => {
     if (liveClientRef.current || voiceState !== 'idle') {
+      cancelSpokenSpeech();
       stopVoiceSession();
       pushLog('INFO', 'MIKI', 'Voice session stopped.');
       return;
     }
     requireCommandPin('Voice Command', () => {
+      cancelSpokenSpeech();
       startLiveAudioSession(voiceGender);
     });
   }, [pushLog, requireCommandPin, startLiveAudioSession, stopVoiceSession, voiceGender, voiceState]);
@@ -3174,6 +3305,114 @@ export default function App() {
     }
 
     const wantsFileSave = detectSaveFileIntent(text);
+    const muteCmd = detectVoiceMuteCommand(text);
+    if (muteCmd === 'mute') {
+      const phrase = 'ঠিক আছে বস, আমি এখন মিউট হচ্ছি।';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: phrase,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Voice Control',
+        },
+      ]);
+      pushLog('INFO', 'MIKI', phrase);
+      if (liveClientRef.current) {
+        void liveClientRef.current.requestMute(true);
+      } else {
+        setIsMutedByVoice(true);
+        void speakTextSafely(phrase, { lang: 'bn-BD', timeoutMs: 2600 });
+      }
+      return;
+    }
+    if (muteCmd === 'unmute') {
+      const phrase = 'জি বস, আমি আবার শুনছি ও কথা বলতে প্রস্তুত।';
+      if (liveClientRef.current) {
+        void liveClientRef.current.requestMute(false);
+      } else {
+        setIsMutedByVoice(false);
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: phrase,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Voice Control',
+        },
+      ]);
+      pushLog('OK', 'MIKI', phrase);
+      void speakTextSafely(phrase, { lang: 'bn-BD', timeoutMs: 3200 });
+      return;
+    }
+
+    if (/^(?:থামো|থাম|চুপ|stop|stop\s+speaking|stop\s+talking|be\s+quiet|quiet|shhh?)$/i.test(text.trim())) {
+      handleStopSpeaking();
+      const phrase = 'ঠিক আছে বস, থেমেছি।';
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: phrase,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Voice Control',
+        },
+      ]);
+      return;
+    }
+
+    const memorySave = detectMemorySaveIntent(text);
+    if (memorySave) {
+      const localMem = {
+        id: `mem-${Date.now()}`,
+        title: memorySave.title,
+        content: memorySave.content,
+        category: memorySave.category,
+        updatedAt: new Date().toISOString().slice(0, 10),
+        relevance: 99,
+      };
+      setMemories((prev) => [localMem, ...prev]);
+      if (uid && syncStateRef.current === 'synced') {
+        void insertMemoryDb(uid, {
+          title: localMem.title,
+          content: localMem.content,
+          category: localMem.category,
+        }).then((saved) => {
+          if (saved) {
+            setMemories((prev) => prev.map((m) => (m.id === localMem.id ? saved : m)));
+          }
+        });
+      }
+      const replyText = `জি বস! স্থায়ী মেমোরিতে সেভ করেছি — "${memorySave.title}": ${memorySave.content}। আপনি ডিলিট না করা পর্যন্ত এটা আমার মনে থাকবে।`;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-miki-${Date.now() + 1}`,
+          sender: 'miki',
+          text: replyText,
+          timestamp: stamp,
+          mode: 'text',
+          modelUsed: 'MIKI Permanent Memory',
+        },
+      ]);
+      pushLog('OK', 'Memory', `Saved permanently: ${memorySave.title}`);
+      if (liveClientRef.current && !liveClientRef.current.getMutedByVoice()) {
+        liveClientRef.current.sendTextTurn(
+          `[MEMORY SAVED — acknowledge warmly in 1 short Bengali sentence]: ${memorySave.title}: ${memorySave.content}`
+        );
+      } else if (!isMutedByVoice) {
+        void speakTextSafely('জি বস, আমি এটা স্থায়ী মেমোরিতে সেভ করে রেখেছি।', { lang: 'bn-BD', timeoutMs: 3600 });
+      }
+      return;
+    }
+
     const directVoice = detectDirectAppControlIntent(text);
     if (directVoice?.type === 'voice_gender') {
       handleSelectVoiceGender(directVoice.gender);
@@ -3297,8 +3536,14 @@ export default function App() {
         localPcOnline,
         adapters: {
           callGemma26b: async (prompt) => {
-            const contextualPrompt =
-              `[MIKI CAPABILITY NOTE: You are MIKI inside the MIKI AI Command Center app. Even on the web without a connected PC, MIKI's built-in UI Controller CAN open all 11 pages (Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio), add/edit/delete items on those pages, hot-swap agent AI models, switch Male/Female voice, save files to the Download Card, and edit/preview/export videos in Video Studio. Never say you cannot access or control MIKI's own pages.]\n\n${prompt}`;
+            const memoryBlock = buildMemoryContextBlock(memoriesRef.current, docsRef.current, 40, 12);
+            const contextualPrompt = [
+              `[MIKI CAPABILITY NOTE: You are MIKI, a warm Bengali/English AI assistant inside MIKI AI Command Center. Address the user warmly as "বস" (Boss). Even without a connected PC, MIKI's built-in UI Controller CAN open all 11 pages, add/edit/delete items, hot-swap AI models, switch Male/Female voice, save files, and edit/preview/export videos. Always answer accurately using PERMANENT USER MEMORIES below whenever Boss asks about themselves, their website, projects, or saved facts.]`,
+              memoryBlock,
+              `USER MESSAGE:\n${prompt}`,
+            ]
+              .filter(Boolean)
+              .join('\n\n');
             const res = await callCloudFallback(
               contextualPrompt,
               undefined,
@@ -3380,6 +3625,25 @@ export default function App() {
         'MIKI',
         routed.reply.length > 140 ? `${routed.reply.slice(0, 140)}...` : routed.reply
       );
+      // Make MIKI read & respond to typed Conversation chat aloud
+      if (!isMutedByVoice) {
+        if (liveClientRef.current && !liveClientRef.current.getMutedByVoice()) {
+          const cleanSpoken = routed.reply.replace(/```[\s\S]*?```/g, 'কোডটি চ্যাটে লিখে দিয়েছি।').slice(0, 420);
+          liveClientRef.current.sendTextTurn(
+            `[CONVERSATION CHAT REPLY — speak this warmly in Bengali to Boss without calling any tool]: ${cleanSpoken}`
+          );
+        } else {
+          const shortSpoken = routed.reply
+            .replace(/```[\s\S]*?```/g, 'কোডটি চ্যাটে দেওয়া হয়েছে।')
+            .replace(/[*_`#>-]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 260);
+          if (shortSpoken) {
+            void speakTextSafely(shortSpoken, { timeoutMs: 12000 });
+          }
+        }
+      }
     }).finally(() => {
       narratorRef.current?.finish(chatTaskId);
     });
@@ -3821,108 +4085,70 @@ export default function App() {
                 onNavigate={setActiveSection}
               />
 
-              {/* Desktop / 2K Widescreen Command Center Layout — Frozen 100vh Cockpit with Internal Scroll */}
-              <div className="hidden lg:flex flex-col gap-3 flex-1 min-h-0 overflow-hidden">
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch flex-1 min-h-0 overflow-hidden">
-                  {/* Left Compact Rail: Overview | System Monitor | Compact Memory Insights */}
-                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0 min-h-0 overflow-y-auto pr-0.5">
-                    <AiCoreOverview
-                      memoryCount={totalMemories}
-                      activeAgentsCount={activeAgentsCount}
-                      totalAgentsCount={agents.length}
-                      connectedLlmsCount={connectedLlmsCount}
-                      voiceState={voiceState}
-                      systemHealth={systemHealth}
-                      localPcOnline={localPcOnline}
-                      onNavigate={setActiveSection}
-                    />
-                    <SystemMonitor
-                      telemetry={telemetry}
-                      localPcOnline={localPcOnline}
-                      onToggleLocalPc={handleRetryBridge}
-                      activePc={activePc}
-                      pcMode={pcMode}
-                      onSelectPc={handleSelectPc}
-                      onSelectPcMode={handleSelectPcMode}
-                      bridgeUrls={bridgeUrls}
-                      onSaveBridgeUrls={handleSaveBridgeUrls}
-                      onResetBridgeUrls={handleResetBridgeUrls}
-                      onSyncRemoteUrls={() => {
-                        void refreshRemotePcUrls(true);
-                      }}
-                      bridgeVersion={bridgeVersion}
-                    />
-                    <MemoryInsights
-                      growth={memoryGrowth}
-                      totalMemories={totalMemories}
-                      sessionTurns={sessionTurns}
-                      openTasks={openTaskCount}
-                      onOpenMemory={() => setActiveSection('memory')}
-                      compact
-                    />
-                    <SavedDownloadsMiniCard
-                      files={generatedFiles}
-                      onDownloadFile={(file) => triggerArtifactDownload(file)}
-                      onOpenAll={() => setDownloadsModalOpen(true)}
-                    />
-                  </div>
-
-                  {/* Center Hero Column: BIG Clean AI Avatar Card (Fullscreen capable) + Frozen Scrollable Live Preview */}
-                  <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 min-h-0 overflow-hidden">
-                    <AiCoreVisualizer
-                      voiceState={voiceState}
-                      primaryModel={primaryProvider?.name}
-                      onActivateVoice={handleToggleVoice}
-                      isMutedByVoice={isMutedByVoice}
-                      voiceGender={voiceGender}
-                      onSelectVoiceGender={handleSelectVoiceGender}
-                      outputLevel={voiceOutputLevel}
-                      agents={agents}
-                      activeVideoJob={activeVideoJob}
-                      activeTaskLabels={activeTaskLabels}
-                      onOpenVideoStudio={() => setActiveSection('video-studio')}
-                    />
-                    <LivePreviewPanel
-                      item={latestPreviewItem}
-                      history={previewHistory}
-                      onSelectHistoryItem={setLatestPreviewItem}
-                      onQuickFetchNews={() => {
-                        void handleQuickLiveFeed('news', 'all');
-                      }}
-                      onQuickFetchSocial={() => {
-                        void handleQuickLiveFeed('social', 'social');
-                      }}
-                      onQuickFetchCategory={(cat) => {
-                        void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat);
-                      }}
-                      onRefreshCurrent={() => {
-                        const cat = latestPreviewItem?.category ?? 'all';
-                        void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat, true);
-                      }}
-                      onClearPreview={handleClearPreview}
-                      onOpenConversations={() => setActiveSection('conversations')}
-                      onSaveToFiles={handleSavePreviewToFiles}
-                      onOpenDownloads={() => setDownloadsModalOpen(true)}
-                      downloadCount={generatedFiles.length}
-                    />
-                  </div>
-
-                  {/* Right Compact Rail: Intelligence Feed | Compact Active Agents | Mission Timeline */}
-                  <div className="xl:col-span-3 flex flex-col gap-3 min-w-0 min-h-0 overflow-y-auto pr-0.5">
-                    <LiveIntelligenceFeed logs={logs} />
-                    <ActiveAgentsGrid
-                      agents={agents}
-                      onToggleAgent={handleToggleAgent}
-                      onViewAll={() => setActiveSection('agents')}
-                      compact
-                    />
-                    <MissionTimeline
-                      missions={missions}
-                      onToggleMission={handleToggleMission}
-                    />
-                  </div>
-                </div>
-              </div>
+              {/* Desktop Command Center — Switchable Cinema | Bento | Mission Layouts */}
+              <CommandCenterView
+                layout={commandCenterLayout}
+                onSelectLayout={handleSelectCommandCenterLayout}
+                totalMemories={totalMemories}
+                memoryGrowth={memoryGrowth}
+                sessionTurns={sessionTurns}
+                openTaskCount={openTaskCount}
+                agents={agents}
+                activeAgentsCount={activeAgentsCount}
+                connectedLlmsCount={connectedLlmsCount}
+                voiceState={voiceState}
+                systemHealth={systemHealth}
+                localPcOnline={localPcOnline}
+                telemetry={telemetry}
+                primaryModel={primaryProvider?.name}
+                isMutedByVoice={isMutedByVoice}
+                voiceGender={voiceGender}
+                voiceOutputLevel={voiceOutputLevel}
+                activeVideoJob={activeVideoJob}
+                activeTaskLabels={activeTaskLabels}
+                latestPreviewItem={latestPreviewItem}
+                previewHistory={previewHistory}
+                generatedFiles={generatedFiles}
+                logs={logs}
+                missions={missions}
+                activePc={activePc}
+                pcMode={pcMode}
+                bridgeUrls={bridgeUrls}
+                bridgeVersion={bridgeVersion}
+                onNavigate={setActiveSection}
+                onToggleVoice={handleToggleVoice}
+                onStopSpeaking={handleStopSpeaking}
+                onSelectVoiceGender={handleSelectVoiceGender}
+                onSendMessage={handleSendMessage}
+                onSelectHistoryItem={setLatestPreviewItem}
+                onQuickFetchNews={() => {
+                  void handleQuickLiveFeed('news', 'all');
+                }}
+                onQuickFetchSocial={() => {
+                  void handleQuickLiveFeed('social', 'social');
+                }}
+                onQuickFetchCategory={(cat) => {
+                  void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat);
+                }}
+                onRefreshCurrent={() => {
+                  const cat = latestPreviewItem?.category ?? 'all';
+                  void handleQuickLiveFeed(cat === 'social' ? 'social' : 'news', cat, true);
+                }}
+                onClearPreview={handleClearPreview}
+                onSavePreviewToFiles={handleSavePreviewToFiles}
+                onOpenDownloads={() => setDownloadsModalOpen(true)}
+                onDownloadFile={(file) => triggerArtifactDownload(file)}
+                onToggleAgent={handleToggleAgent}
+                onToggleMission={handleToggleMission}
+                onRetryBridge={handleRetryBridge}
+                onSelectPc={handleSelectPc}
+                onSelectPcMode={handleSelectPcMode}
+                onSaveBridgeUrls={handleSaveBridgeUrls}
+                onResetBridgeUrls={handleResetBridgeUrls}
+                onSyncRemoteUrls={() => {
+                  void refreshRemotePcUrls(true);
+                }}
+              />
             </>
           ) : null}
 
@@ -4481,6 +4707,7 @@ export default function App() {
             voiceState={voiceState}
             primaryModel={primaryProvider?.name}
             onActivateVoice={handleToggleVoice}
+            onStopSpeaking={handleStopSpeaking}
             isMutedByVoice={isMutedByVoice}
             voiceGender={voiceGender}
             onSelectVoiceGender={handleSelectVoiceGender}
@@ -4508,9 +4735,10 @@ export default function App() {
           onSubmitSetup={async (pin) => {
             const res = await createOrUpdateCommandPin(pin);
             if (!res.ok) return { ok: false, error: res.error };
+            setPinLockEnabled(true);
             setCommandPinUnlocked(true);
             setCommandPinModalOpen(false);
-            pushLog('OK', 'Security', 'Command PIN set & unlocked.');
+            pushLog('OK', 'Security', 'Command PIN set & enabled.');
             const cb = pendingPinCallbackRef.current;
             pendingPinCallbackRef.current = null;
             cb?.();
@@ -4543,6 +4771,7 @@ export default function App() {
           voiceState={voiceState}
           lastTranscript={lastTranscript}
           onToggleVoice={handleToggleVoice}
+          onStopSpeaking={handleStopSpeaking}
           voiceGender={voiceGender}
           onSelectVoiceGender={handleSelectVoiceGender}
           isMutedByVoice={isMutedByVoice}
@@ -4566,6 +4795,16 @@ export default function App() {
         neuralStatus={neuralVoiceStatus}
         onCheckNeuralStatus={handleCheckNeuralStatus}
         onEnrollNeuralPc={async (audioPcm16Base64) => {
+          const desktopVoiceLock = window.mikiDesktop?.engines?.localVoiceLock;
+          if (desktopVoiceLock) {
+            const res = await desktopVoiceLock({
+              action: 'enroll',
+              audioBase64: audioPcm16Base64,
+              sampleRate: 16000,
+            });
+            setNeuralVoiceStatus(res);
+            return res;
+          }
           const bridge = bridgeHandleRef.current;
           if (!bridge) {
             throw new Error('PC bridge offline');
@@ -4575,6 +4814,16 @@ export default function App() {
           return res;
         }}
         onClearNeuralPc={async () => {
+          const desktopVoiceLock = window.mikiDesktop?.engines?.localVoiceLock;
+          if (desktopVoiceLock) {
+            try {
+              const res = await desktopVoiceLock({ action: 'clear' });
+              setNeuralVoiceStatus(res);
+            } catch {
+              // Ignore clear errors if local server offline
+            }
+            return;
+          }
           const bridge = bridgeHandleRef.current;
           if (!bridge || !localPcOnlineRef.current) return;
           try {
@@ -4600,6 +4849,15 @@ export default function App() {
         defaultAvatarUrl="/src/assets/images/operator_avatar_1797756335976.jpg"
         userEmail={session?.user?.email ?? 'Local Mode'}
         syncState={syncState}
+        pinLockEnabled={pinLockEnabled}
+        onTogglePinLock={(enabled) => {
+          setPinLockEnabled(enabled);
+          if (!enabled) {
+            setCommandPinModalOpen(false);
+            pendingPinCallbackRef.current = null;
+          }
+          pushLog('INFO', 'Security', enabled ? 'Command PIN Lock enabled.' : 'Command PIN Lock disabled.');
+        }}
         onClose={() => setProfileModalOpen(false)}
         onSave={handleSaveOperatorProfile}
       />

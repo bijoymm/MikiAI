@@ -40,9 +40,12 @@ const APP_ALIASES: Array<{ key: 'chrome' | 'edge' | 'vscode' | 'notepad' | 'expl
 const SAFE_DEV_CMD_RE =
   /\b((?:git\s+(?:status|log|diff|branch|rev-parse|remote\s+-v)|docker\s+(?:ps|images|info|version)|(?:node|python|python3|npm|npx)\s+(?:--version|-v))(?:\s+[\w./:@\-=]+)*)\b/i;
 
-function pickFolder(text: string): 'downloads' | 'documents' | 'desktop' {
+function pickFolder(text: string): 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music' {
   if (/\bdocuments?\b|ডকুমেন্ট/i.test(text)) return 'documents';
   if (/\bdesktop\b|ডেস্কটপ/i.test(text)) return 'desktop';
+  if (/\bpictures?\b|\bphotos?\b|\bimages?\b|ছবি|পিকচার/i.test(text)) return 'pictures';
+  if (/\bvideos?\b|ভিডিও/i.test(text)) return 'videos';
+  if (/\bmusic\b|\bsongs?\b|\baudio\b|গান|মিউজিক/i.test(text)) return 'music';
   return 'downloads';
 }
 
@@ -207,6 +210,86 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
   }
   if (/\b(play\s*\/?\s*pause|pause\s*music|play\s*music)\b/i.test(text)) {
     return { agent: 'system', action: 'pc_control', prompt: 'media_play_pause' };
+  }
+  if (/\b(cancel\s+shutdown|abort\s+shutdown|stop\s+shutdown|shutdown\s+cancel|restart\s+cancel)\b|শাটডাউন\s*বাতিল/i.test(text)) {
+    return { agent: 'system', action: 'pc_control', prompt: 'cancel_shutdown' };
+  }
+  if (/\b(shut\s*down|power\s*off|turn\s*off\s*(?:the\s*)?(?:pc|computer|laptop|system))\b|শাটডাউন|পিসি\s*বন্ধ/i.test(text)) {
+    return { agent: 'system', action: 'pc_control', prompt: 'shutdown' };
+  }
+  if (/\b(restart\s*(?:the\s*)?(?:pc|computer|laptop|system)|reboot\s*(?:the\s*)?(?:pc|computer|laptop|system)|^restart$|^reboot$)\b|রিস্টার্ট/i.test(text)) {
+    return { agent: 'system', action: 'pc_control', prompt: 'restart' };
+  }
+  if (/\b(sleep\s*(?:the\s*)?(?:pc|computer|laptop|system)|put\s+(?:pc|computer|laptop)\s+to\s+sleep)\b|স্লিপ\s*মোড/i.test(text)) {
+    return { agent: 'system', action: 'pc_control', prompt: 'sleep' };
+  }
+
+  // 5b. Switch / focus open app window by name
+  if (/\b(list\s+windows|open\s+windows|running\s+apps)\b/i.test(text)) {
+    return { agent: 'system', action: 'list_windows', prompt: text };
+  }
+  const focusMatch =
+    text.match(/\b(?:switch\s+to|focus|go\s+to\s+app|bring\s+up)\s+([a-z0-9 ._-]{2,40})$/i) ||
+    text.match(/^([a-z0-9 ._-]{2,30})\s+(?:e\s*jao|te\s*jao|switch\s*koro|focus\s*koro)$/i);
+  if (focusMatch && focusMatch[1]?.trim()) {
+    return { agent: 'system', action: 'focus_window', prompt: focusMatch[1].trim() };
+  }
+
+  // 5c. Read PDF file
+  if (/\b(read\s+pdf|open\s+pdf|pdf\s+read|pdf\s+poro)\b|পিডিএফ\s*পড়ো/i.test(text)) {
+    const fileMatch = text.match(/([a-zA-Z0-9._\- ]+\.pdf)\b/i);
+    return {
+      agent: 'system',
+      action: 'read_pdf',
+      prompt: fileMatch ? `${pickFolder(text)}|${fileMatch[1].trim()}` : `${pickFolder(text)}|`,
+    };
+  }
+
+  // 5d. Folder / File CRUD (create folder, delete, rename, move, copy)
+  const createFolderMatch =
+    text.match(/\b(?:create|make|new)\s+folder\s+["']?([^"'<>|]+?)["']?(?:\s+in\s+(downloads?|documents?|desktop|pictures?|videos?|music))?$/i) ||
+    text.match(/ফোল্ডার\s*(?:বানাও|তৈরি\s*করো)\s+["']?([^"'<>|]+?)["']?$/i);
+  if (createFolderMatch && createFolderMatch[1]?.trim()) {
+    const targetFolder = pickFolder(createFolderMatch[2] || text);
+    return { agent: 'system', action: 'create_folder', prompt: `${targetFolder}|${createFolderMatch[1].trim()}` };
+  }
+
+  const deleteMatch = text.match(/\b(?:delete|remove|trash)\s+(?:file|folder)?\s*["']?([^"'<>|]+?)["']?(?:\s+(?:from|in)\s+(downloads?|documents?|desktop|pictures?|videos?|music))?$/i);
+  if (deleteMatch && deleteMatch[1]?.trim()) {
+    const targetFolder = pickFolder(deleteMatch[2] || text);
+    return { agent: 'system', action: 'delete_item', prompt: `${targetFolder}|${deleteMatch[1].trim()}` };
+  }
+
+  const renameMatch = text.match(/\brename\s+(?:file|folder)?\s*["']?([^"'<>|]+?)["']?\s+to\s+["']?([^"'<>|]+?)["']?(?:\s+in\s+(downloads?|documents?|desktop|pictures?|videos?|music))?$/i);
+  if (renameMatch && renameMatch[1]?.trim() && renameMatch[2]?.trim()) {
+    const targetFolder = pickFolder(renameMatch[3] || text);
+    return {
+      agent: 'system',
+      action: 'rename_item',
+      prompt: `${targetFolder}|${renameMatch[1].trim()}|${renameMatch[2].trim()}`,
+    };
+  }
+
+  const moveMatch = text.match(/\bmove\s+["']?([^"'<>|]+?)["']?\s+(?:from\s+(downloads?|documents?|desktop|pictures?|videos?|music)\s+)?to\s+(downloads?|documents?|desktop|pictures?|videos?|music)$/i);
+  if (moveMatch && moveMatch[1]?.trim()) {
+    const srcFolder = pickFolder(moveMatch[2] || text);
+    const destFolder = pickFolder(moveMatch[3]);
+    return {
+      agent: 'system',
+      action: 'move_item',
+      prompt: `${srcFolder}|${moveMatch[1].trim()}|${destFolder}`,
+    };
+  }
+
+  const copyMatch = text.match(/\bcopy\s+["']?([^"'<>|]+?)["']?\s+(?:from\s+(downloads?|documents?|desktop|pictures?|videos?|music)\s+)?to\s+(downloads?|documents?|desktop|pictures?|videos?|music)$/i);
+  if (copyMatch && copyMatch[1]?.trim()) {
+    const srcFolder = pickFolder(copyMatch[2] || text);
+    const destFolder = pickFolder(copyMatch[3]);
+    return {
+      agent: 'system',
+      action: 'copy_item',
+      prompt: `${srcFolder}|${copyMatch[1].trim()}|${destFolder}`,
+    };
   }
 
   // 6. Safe developer commands
@@ -408,12 +491,73 @@ export async function executeDesktopPcCommand(
       'media_prev',
       'lock_screen',
       'minimize_all',
+      'shutdown',
+      'restart',
+      'cancel_shutdown',
+      'sleep',
     ] as const;
     const ctrl = allowed.find((k) => k === prompt);
     if (ctrl) {
       const res = await desktop.pcControl(ctrl);
       return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows PC Control', output: res.output };
     }
+  }
+
+  // 6b. Window listing & switching by app/title
+  if (action === 'list_windows' && typeof desktop.listWindows === 'function') {
+    const res = await desktop.listWindows();
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows Switcher', output: res.output };
+  }
+  if (action === 'focus_window' && typeof desktop.focusWindow === 'function') {
+    const res = await desktop.focusWindow(prompt);
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows Switcher', output: res.output };
+  }
+
+  // 6c. PDF Read
+  if (action === 'read_pdf' && typeof desktop.readPdfFile === 'function') {
+    const [folderRaw, filename] = prompt.split('|');
+    const folder = pickFolder(folderRaw || 'downloads');
+    const res = await desktop.readPdfFile(folder, filename?.trim() || undefined);
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows PDF Reader', output: res.output };
+  }
+
+  // 6d. Folder / File CRUD
+  if (action === 'create_folder' && typeof desktop.createFolder === 'function') {
+    const [folderRaw, rel] = prompt.split('|');
+    const res = await desktop.createFolder(pickFolder(folderRaw || 'desktop'), (rel || '').trim());
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows File Manager', output: res.output };
+  }
+  if (action === 'delete_item' && typeof desktop.deleteItem === 'function') {
+    const [folderRaw, rel] = prompt.split('|');
+    const res = await desktop.deleteItem(pickFolder(folderRaw || 'downloads'), (rel || '').trim());
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows File Manager', output: res.output };
+  }
+  if (action === 'rename_item' && typeof desktop.renameItem === 'function') {
+    const [folderRaw, oldName, newName] = prompt.split('|');
+    const res = await desktop.renameItem(
+      pickFolder(folderRaw || 'downloads'),
+      (oldName || '').trim(),
+      (newName || '').trim()
+    );
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows File Manager', output: res.output };
+  }
+  if (action === 'move_item' && typeof desktop.moveItem === 'function') {
+    const [srcFolderRaw, srcName, destFolderRaw] = prompt.split('|');
+    const res = await desktop.moveItem(
+      pickFolder(srcFolderRaw || 'downloads'),
+      (srcName || '').trim(),
+      pickFolder(destFolderRaw || 'documents')
+    );
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows File Manager', output: res.output };
+  }
+  if (action === 'copy_item' && typeof desktop.copyItem === 'function') {
+    const [srcFolderRaw, srcName, destFolderRaw] = prompt.split('|');
+    const res = await desktop.copyItem(
+      pickFolder(srcFolderRaw || 'downloads'),
+      (srcName || '').trim(),
+      pickFolder(destFolderRaw || 'documents')
+    );
+    return { id, ok: res.ok, agent: 'system', modelUsed: 'Windows File Manager', output: res.output };
   }
 
   // 7. Screenshot
