@@ -2,13 +2,18 @@ import { Player } from '@remotion/player';
 import {
   CheckCircle2,
   Code2,
+  Cpu,
   Download,
   FileJson2,
   Film,
   FolderOpen,
+  Image as ImageIcon,
   Maximize2,
+  Mic,
   MonitorPlay,
+  Music,
   Play,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -16,8 +21,23 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MikiVideoComposition } from '../../remotion/MikiVideoComposition';
+import {
+  blobToBase64,
+  computeSceneDurationsFromAudio,
+  DEFAULT_MUSIC_VOLUME,
+  generateBackgroundMusicHybrid,
+  generateSceneVisualHybrid,
+  generateStoryboardHybrid,
+  MAX_VIDEO_DURATION_SEC,
+  measureAudioDurationSec,
+  synthesizeVoiceoverHybrid,
+  type VideoLanguageKey,
+  type VisualStyleKey,
+  type VoiceEnginePreference,
+} from '../../services/hybridMediaEngine';
+import type { LocalEnginesStatus } from '../../types/mikiDesktop';
 import {
   ASPECT_LABELS,
   buildSafeOutputFilename,
@@ -55,6 +75,7 @@ interface VideoStudioViewProps {
   onRevealOutput: (outputPath: string) => void;
   onApplyCommand: (commandText: string) => void;
   onOpenAvatarFullscreen?: () => void;
+  onLogActivity?: (kind: VideoStudioActivityItem['kind'], text: string) => void;
 }
 
 const RESOLUTIONS: VideoResolutionKey[] = ['720p', '1080p', '2k', '4k'];
@@ -153,8 +174,43 @@ export async function exportBrowserWebmVideo(
           ...DEFAULT_VIDEO_SCENES.slice(1),
         ];
   const sceneCount = activeScenes.length;
-  const durationMs = Math.max(4000, Math.min(45000, Math.round(spec.durationSec * 1000)));
-  const sceneDurMs = durationMs / sceneCount;
+  const durationMs = Math.max(4000, Math.min(MAX_VIDEO_DURATION_SEC * 1000, Math.round(spec.durationSec * 1000)));
+  const rawWeights = activeScenes.map((s) =>
+    typeof s.durationInFrames === 'number' && s.durationInFrames > 0
+      ? s.durationInFrames
+      : durationMs / sceneCount
+  );
+  const weightSum = rawWeights.reduce((a, b) => a + b, 0) || 1;
+  const sceneStartsMs: number[] = [];
+  const sceneLengthsMs: number[] = [];
+  let cursorMs = 0;
+  for (let i = 0; i < sceneCount; i++) {
+    const len = (rawWeights[i] / weightSum) * durationMs;
+    sceneStartsMs.push(cursorMs);
+    sceneLengthsMs.push(len);
+    cursorMs += len;
+  }
+
+  // Preload AI-generated scene images so Ken Burns animations draw cleanly with zero flicker
+  const loadedImages = new Map<string, HTMLImageElement>();
+  await Promise.all(
+    activeScenes
+      .filter((s) => Boolean(s.imageUrl))
+      .map(
+        (s) =>
+          new Promise<void>((resolve) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+              loadedImages.set(s.id, img);
+              resolve();
+            };
+            img.onerror = () => resolve();
+            img.src = s.imageUrl!;
+          })
+      )
+  );
+
   const minDim = Math.min(cw, ch);
   const isPortrait = ch > cw;
 
@@ -199,8 +255,15 @@ export async function exportBrowserWebmVideo(
 
   const drawFrame = (t: number) => {
     const progress = Math.min(1, t / durationMs);
-    const sceneIdx = Math.min(sceneCount - 1, Math.floor(t / sceneDurMs));
-    const localMs = t - sceneIdx * sceneDurMs;
+    let sceneIdx = sceneCount - 1;
+    for (let i = 0; i < sceneCount; i++) {
+      if (t < sceneStartsMs[i] + sceneLengthsMs[i]) {
+        sceneIdx = i;
+        break;
+      }
+    }
+    const localMs = Math.max(0, t - sceneStartsMs[sceneIdx]);
+    const sceneDurMs = Math.max(1, sceneLengthsMs[sceneIdx]);
     const localRatio = Math.min(1, Math.max(0, localMs / sceneDurMs));
     const scene = activeScenes[sceneIdx];
 
@@ -209,12 +272,32 @@ export async function exportBrowserWebmVideo(
     const sceneAlpha = Math.max(0, Math.min(1, fadeIn, fadeOut));
     const slideOffset = (1 - Math.min(1, localRatio / 0.22)) * (minDim * 0.045);
 
-    // 1. Background gradient
+    // 1. Background gradient or Ken Burns AI-generated visual image
     const grad = ctx.createLinearGradient(0, 0, cw, ch);
     grad.addColorStop(0, palette.bgStart);
     grad.addColorStop(1, palette.bgEnd);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, cw, ch);
+
+    const bgImg = loadedImages.get(scene.id);
+    if (bgImg && bgImg.naturalWidth > 0) {
+      const kbScale = 1.02 + localRatio * 0.1;
+      const panX = (sceneIdx % 2 === 0 ? -1 : 1) * (localRatio - 0.5) * cw * 0.025;
+      const imgAspect = bgImg.naturalWidth / bgImg.naturalHeight;
+      const canvasAspect = cw / ch;
+      const drawW = imgAspect > canvasAspect ? ch * imgAspect * kbScale : cw * kbScale;
+      const drawH = imgAspect > canvasAspect ? ch * kbScale : (cw / imgAspect) * kbScale;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0.18, sceneAlpha * 0.92);
+      ctx.drawImage(bgImg, (cw - drawW) / 2 + panX, (ch - drawH) / 2, drawW, drawH);
+      ctx.restore();
+      const overlay = ctx.createLinearGradient(0, 0, 0, ch);
+      overlay.addColorStop(0, 'rgba(4,9,20,0.52)');
+      overlay.addColorStop(0.5, 'rgba(4,9,20,0.34)');
+      overlay.addColorStop(1, 'rgba(4,9,20,0.86)');
+      ctx.fillStyle = overlay;
+      ctx.fillRect(0, 0, cw, ch);
+    }
 
     // 2. Subtle animated grid
     const step = Math.round(minDim * 0.068);
@@ -466,6 +549,30 @@ export async function exportBrowserWebmVideo(
 
     ctx.restore();
 
+    // 6b. Synchronized bottom caption subtitle overlay
+    if (spec.enableCaptions !== false && (scene.caption || scene.body)) {
+      const captionText = String(scene.caption || scene.body).slice(0, 140);
+      const capFont = Math.max(16, Math.round(minDim * (isPortrait ? 0.032 : 0.025)));
+      ctx.save();
+      ctx.globalAlpha = sceneAlpha;
+      ctx.font = `600 ${capFont}px "Plus Jakarta Sans", sans-serif`;
+      const capBoxW = Math.min(cw - padX * 2, ctx.measureText(captionText).width + capFont * 2.4);
+      const capBoxH = capFont * 2.15;
+      const capX = (cw - capBoxW) / 2;
+      const capY = ch * 0.825;
+      ctx.fillStyle = 'rgba(4, 9, 20, 0.82)';
+      ctx.strokeStyle = `${palette.primary}45`;
+      ctx.lineWidth = 1.2;
+      drawRoundedRect(capX, capY, capBoxW, capBoxH, capFont * 0.65);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#F8FAFC';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(captionText, cw / 2, capY + capBoxH / 2, capBoxW - capFont * 1.4);
+      ctx.restore();
+    }
+
     // 7. Bottom segmented scene timeline rail
     const railY = ch * 0.92;
     const railLeft = padX;
@@ -476,10 +583,13 @@ export async function exportBrowserWebmVideo(
     const railH = Math.max(4, minDim * 0.006);
     for (let i = 0; i < sceneCount; i++) {
       const sx = railLeft + i * (segW + segGap);
+      const sStart = sceneStartsMs[i];
+      const sLen = Math.max(1, sceneLengthsMs[i]);
+      const localProgress = Math.min(1, Math.max(0, (t - sStart) / sLen));
       ctx.fillStyle = 'rgba(148,163,184,0.22)';
       drawRoundedRect(sx, railY, segW, railH, 99);
       ctx.fill();
-      const fill = i < sceneIdx ? 1 : i > sceneIdx ? 0 : localRatio;
+      const fill = i < sceneIdx ? 1 : i > sceneIdx ? 0 : localProgress;
       if (fill > 0) {
         ctx.fillStyle = palette.primary;
         drawRoundedRect(sx, railY, segW * fill, railH, 99);
@@ -558,6 +668,7 @@ export function VideoStudioView({
   onRevealOutput,
   onApplyCommand,
   onOpenAvatarFullscreen,
+  onLogActivity,
 }: VideoStudioViewProps) {
   const [commandInput, setCommandInput] = useState('');
   const [lastPreviewHint, setLastPreviewHint] = useState<string | null>(null);
@@ -567,15 +678,219 @@ export function VideoStudioView({
   const [showInspector, setShowInspector] = useState(true);
   const [justUpdatedCode, setJustUpdatedCode] = useState(false);
 
+  // Local RTX 4060 engine health + Owner Voice Cloning state
+  const [localEngines, setLocalEngines] = useState<LocalEnginesStatus | null>(null);
+  const [restartingEngines, setRestartingEngines] = useState(false);
+  const [recordingSample, setRecordingSample] = useState(false);
+  const [sampleStatusNote, setSampleStatusNote] = useState<string | null>(null);
+  const [generatingFullVideo, setGeneratingFullVideo] = useState(false);
+  const [genStatusText, setGenStatusText] = useState<string | null>(null);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordTimerRef = useRef<number | null>(null);
+  const fileUploadRef = useRef<HTMLInputElement | null>(null);
+
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
   const isElectron = engineStatus?.platform === 'electron';
   const ffmpegReady = Boolean(engineStatus?.ffmpegAvailable);
   const remotionNativeReady = Boolean(engineStatus?.remotionAvailable);
   const isBusy =
-    activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
+    generatingFullVideo || activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
 
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
   const liveCode = useMemo(() => generateLiveCompositionCode(spec), [spec]);
+
+  const refreshLocalEngines = useCallback(async () => {
+    const api = window.mikiDesktop?.engines;
+    if (!api) return;
+    const status = await api.getStatus().catch(() => null);
+    if (status) setLocalEngines(status);
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalEngines();
+    const timer = window.setInterval(() => {
+      void refreshLocalEngines();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [refreshLocalEngines]);
+
+  const handleRestartOfflineEngines = async () => {
+    const api = window.mikiDesktop?.engines;
+    if (!api) return;
+    setRestartingEngines(true);
+    try {
+      const next = await api.restartOffline();
+      if (next) setLocalEngines(next);
+      onLogActivity?.('preview', 'Local AI engine auto-start retry completed.');
+    } finally {
+      setRestartingEngines(false);
+    }
+  };
+
+  const handleToggleRecordVoiceSample = async () => {
+    if (recordingSample && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setSampleStatusNote('Mic recording unavailable in this browser.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks: Blob[] = [];
+      const mr = new MediaRecorder(stream);
+      mediaRecorderRef.current = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      mr.onstop = async () => {
+        if (recordTimerRef.current) window.clearTimeout(recordTimerRef.current);
+        stream.getTracks().forEach((t) => t.stop());
+        setRecordingSample(false);
+        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+        const b64 = await blobToBase64(blob);
+        if (window.mikiDesktop?.engines?.saveVoiceSample) {
+          const res = await window.mikiDesktop.engines.saveVoiceSample({
+            audioBase64: b64,
+            mimeType: blob.type,
+          });
+          setSampleStatusNote(res.ok ? 'owner_voice.wav saved!' : res.output);
+          onLogActivity?.(res.ok ? 'done' : 'render', res.output);
+          await refreshLocalEngines();
+        } else {
+          setSampleStatusNote('Sample captured (save works in Windows .exe).');
+        }
+      };
+      setRecordingSample(true);
+      setSampleStatusNote('Recording 10s sample... speak naturally.');
+      mr.start();
+      recordTimerRef.current = window.setTimeout(() => {
+        if (mr.state !== 'inactive') mr.stop();
+      }, 10_000);
+    } catch (err) {
+      setRecordingSample(false);
+      setSampleStatusNote(err instanceof Error ? err.message : 'Mic access denied.');
+    }
+  };
+
+  const handleUploadVoiceSample = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (!file) return;
+    try {
+      const b64 = await blobToBase64(file);
+      if (window.mikiDesktop?.engines?.saveVoiceSample) {
+        const res = await window.mikiDesktop.engines.saveVoiceSample({
+          audioBase64: b64,
+          mimeType: file.type || 'audio/wav',
+        });
+        setSampleStatusNote(res.ok ? `Saved ${file.name} as owner_voice.wav` : res.output);
+        onLogActivity?.(res.ok ? 'done' : 'render', res.output);
+        await refreshLocalEngines();
+      } else {
+        setSampleStatusNote('Voice upload saves inside Windows .exe.');
+      }
+    } catch (err) {
+      setSampleStatusNote(err instanceof Error ? err.message : 'Upload failed.');
+    }
+  };
+
+  const handleGenerateFullTopicVideo = async () => {
+    if (generatingFullVideo) return;
+    const topic = (spec.topic || spec.title || 'Future of Technology').trim();
+    const language: VideoLanguageKey = spec.language ?? 'bn';
+    const visualStyle: VisualStyleKey = spec.visualStyle ?? 'pixar-3d';
+    const voicePref: VoiceEnginePreference = spec.voiceEngine ?? 'local-cloned';
+    const musicVol = spec.musicVolume ?? DEFAULT_MUSIC_VOLUME;
+
+    setGeneratingFullVideo(true);
+    setGenStatusText('1/4 Generating storyboard & script (Cloud Gemini -> Ollama qwen2.5:14b)...');
+    onLogActivity?.('code', `AI Script started for "${topic}" (${language.toUpperCase()})`);
+
+    try {
+      const story = await generateStoryboardHybrid(topic, {
+        language,
+        durationSec: spec.durationSec,
+        preferredTheme: spec.theme,
+      });
+      onLogActivity?.('code', story.note);
+
+      let scenes = story.scenes;
+
+      // 2/4 Generate scene visuals (Cloud Nano Banana 2 Lite -> Local ComfyUI Flux.1 Schnell FP8)
+      if (visualStyle !== 'motion-graphics') {
+        const updatedScenes: VideoScene[] = [];
+        for (let i = 0; i < scenes.length; i++) {
+          setGenStatusText(`2/4 Generating visual ${i + 1}/${scenes.length} (${visualStyle})...`);
+          const imgRes = await generateSceneVisualHybrid(scenes[i], {
+            style: visualStyle,
+            width: Math.min(1280, dims.width),
+            height: Math.min(1280, dims.height),
+          });
+          updatedScenes.push(imgRes.ok && imgRes.imageUrl ? { ...scenes[i], imageUrl: imgRes.imageUrl } : scenes[i]);
+          if (i === 0) onLogActivity?.('preview', imgRes.note);
+        }
+        scenes = updatedScenes;
+      }
+
+      // 3/4 Generate Voiceover (DEFAULT Local Cloned -> Cloud Gemini TTS fallback)
+      setGenStatusText('3/4 Generating voiceover (Local Cloned -> Cloud Gemini TTS)...');
+      const voiceRes = await synthesizeVoiceoverHybrid(story.narrationScript, {
+        language,
+        preference: voicePref,
+        speed: spec.speed,
+      });
+      onLogActivity?.(voiceRes.ok ? 'done' : 'render', voiceRes.note);
+
+      let measuredVoiceDur = voiceRes.durationSec || 0;
+      if (voiceRes.ok && voiceRes.audioUrl && measuredVoiceDur < 0.5) {
+        measuredVoiceDur = await measureAudioDurationSec(voiceRes.audioUrl);
+      }
+
+      // Calculate dynamic Remotion frames from audio duration (no 30s/60s/120s cap!)
+      const finalTargetSec =
+        measuredVoiceDur > 2
+          ? Math.min(MAX_VIDEO_DURATION_SEC, Math.ceil(measuredVoiceDur + 1))
+          : spec.durationSec;
+      const calc = computeSceneDurationsFromAudio(scenes, finalTargetSec, spec.fps);
+      scenes = calc.scenes;
+
+      // 4/4 Generate Background Music (Cloud Lyria 3 Clip -> Built-in royalty-free ambient WAV @ 15%)
+      setGenStatusText('4/4 Preparing background music (15% stereo mix)...');
+      const musicRes = await generateBackgroundMusicHybrid(topic, {
+        durationSec: Math.min(45, Math.max(12, Math.round(calc.totalDurationSec))),
+        theme: story.theme,
+      });
+      onLogActivity?.('done', musicRes.note);
+
+      onChangeSpec({
+        title: story.title,
+        subtitle: story.subtitle,
+        badgeText: story.badgeText,
+        topic,
+        theme: story.theme,
+        scenes,
+        durationSec: Math.max(4, Math.round(calc.totalDurationSec)),
+        voiceoverUrl: voiceRes.ok ? voiceRes.audioUrl ?? null : null,
+        voiceoverBase64: voiceRes.ok ? voiceRes.audioBase64 ?? null : null,
+        voiceoverMimeType: voiceRes.mimeType,
+        musicUrl: musicRes.audioUrl,
+        musicBase64: musicRes.audioBase64,
+        musicMimeType: musicRes.mimeType,
+        musicVolume: musicVol,
+        outputFormat: 'mp4',
+      });
+      setGenStatusText('Ready! Preview live or click Render & Download MP4.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Generation error';
+      setGenStatusText(`Error: ${msg}`);
+      onLogActivity?.('render', msg);
+    } finally {
+      setGeneratingFullVideo(false);
+    }
+  };
 
   // Sync JSON editor draft whenever spec changes externally (voice command or controls)
   useEffect(() => {
@@ -637,7 +952,7 @@ export function VideoStudioView({
       if (parsed.aspect && ASPECTS.includes(parsed.aspect)) patch.aspect = parsed.aspect;
       if (parsed.theme && THEMES.includes(parsed.theme)) patch.theme = parsed.theme;
       if (typeof parsed.durationSec === 'number' && Number.isFinite(parsed.durationSec)) {
-        patch.durationSec = Math.min(60, Math.max(2, Math.round(parsed.durationSec)));
+        patch.durationSec = Math.min(MAX_VIDEO_DURATION_SEC, Math.max(2, Math.round(parsed.durationSec)));
       }
       if (typeof parsed.speed === 'number' && Number.isFinite(parsed.speed)) {
         patch.speed = Math.min(4, Math.max(0.25, parsed.speed));
@@ -695,8 +1010,55 @@ export function VideoStudioView({
               ? `FFmpeg (${engineStatus?.ffmpegSource})`
               : isElectron
                 ? 'FFmpeg not found'
-                : 'Browser WebM Export'}
+                : 'Browser WebM'}
           </span>
+          {isElectron ? (
+            <>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
+                  localEngines?.voice.online
+                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
+                }`}
+                title={localEngines?.voice.note || 'Local Voice AI (127.0.0.1:8766)'}
+              >
+                <Mic className="h-3 w-3" />
+                Voice:8766
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
+                  localEngines?.ollama.online
+                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
+                }`}
+                title={localEngines?.ollama.note || 'Ollama qwen2.5:14b (127.0.0.1:11434)'}
+              >
+                <Cpu className="h-3 w-3" />
+                Ollama
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 ${
+                  localEngines?.comfyui.online
+                    ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                    : 'border-slate-600/50 bg-slate-800/50 text-slate-400'
+                }`}
+                title={localEngines?.comfyui.note || 'ComfyUI Flux.1 Schnell (127.0.0.1:8188)'}
+              >
+                <ImageIcon className="h-3 w-3" />
+                ComfyUI
+              </span>
+              <button
+                type="button"
+                disabled={restartingEngines}
+                onClick={() => void handleRestartOfflineEngines()}
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2 py-1 text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+                title="Retry starting offline local engines"
+              >
+                <RefreshCw className={`h-3 w-3 ${restartingEngines ? 'animate-spin' : ''}`} />
+                Auto-Start
+              </button>
+            </>
+          ) : null}
           {onOpenAvatarFullscreen ? (
             <button
               type="button"
@@ -745,31 +1107,44 @@ export function VideoStudioView({
         ))}
       </div>
 
-      {/* Quick Voice/Text Command Bar */}
+      {/* Quick Voice/Text Command Bar + One-Click Hybrid AI Video Generator */}
       <form
         onSubmit={handleSubmitCommand}
-        className="miki-panel rounded-2xl p-3 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center"
+        className="miki-panel rounded-2xl p-3 flex flex-col gap-2.5"
       >
-        <input
-          ref={cmdInputRef}
-          type="text"
-          value={commandInput}
-          onChange={(e) => setCommandInput(e.target.value)}
-          placeholder='Say or type: "4k portrait reel 10s title \"MIKI Launch\" and save to downloads"'
-          className="flex-1 rounded-xl border border-sky-400/20 bg-[#060D1A]/80 px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
-        />
-        {lastPreviewHint ? (
-          <span className="text-[11px] font-mono text-emerald-300 px-1 truncate max-w-[260px]">
-            {lastPreviewHint}
-          </span>
+        <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+          <input
+            ref={cmdInputRef}
+            type="text"
+            value={commandInput}
+            onChange={(e) => setCommandInput(e.target.value)}
+            placeholder='Say or type topic: "Future of AI 2 min 4k portrait" or "Coxs Bazar travel video"'
+            className="flex-1 rounded-xl border border-sky-400/20 bg-[#060D1A]/80 px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+          />
+          {lastPreviewHint ? (
+            <span className="text-[11px] font-mono text-emerald-300 px-1 truncate max-w-[240px]">
+              {lastPreviewHint}
+            </span>
+          ) : null}
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/12 px-3.5 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/22 transition-colors"
+          >
+            Apply Live
+          </button>
+          <button
+            type="button"
+            disabled={generatingFullVideo}
+            onClick={() => void handleGenerateFullTopicVideo()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/45 bg-violet-500/20 px-4 py-2 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors"
+          >
+            <Sparkles className={`h-3.5 w-3.5 ${generatingFullVideo ? 'animate-pulse' : ''}`} />
+            {generatingFullVideo ? 'Generating AI Assets...' : 'Generate AI Voice + Visuals + Music'}
+          </button>
+        </div>
+        {genStatusText ? (
+          <div className="text-[11px] font-mono text-sky-200 px-1">{genStatusText}</div>
         ) : null}
-        <button
-          type="submit"
-          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/25 transition-colors"
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          Apply Live
-        </button>
       </form>
 
       {/* Main Split Workspace: [Live Code + Agent Activity] | [Live Remotion Preview] */}
@@ -891,7 +1266,7 @@ export function VideoStudioView({
                 style={{ aspectRatio: `${dims.width} / ${dims.height}` }}
               >
                 <Player
-                  key={`${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}`}
+                  key={`${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}-${Boolean(spec.voiceoverUrl)}-${Boolean(spec.musicUrl)}`}
                   component={MikiVideoComposition}
                   inputProps={{
                     title: spec.title,
@@ -899,6 +1274,11 @@ export function VideoStudioView({
                     badgeText: spec.badgeText,
                     theme: spec.theme,
                     scenes: spec.scenes,
+                    voiceoverUrl: spec.voiceoverUrl ?? null,
+                    musicUrl: spec.musicUrl ?? null,
+                    musicVolume: spec.musicVolume ?? DEFAULT_MUSIC_VOLUME,
+                    enableCaptions: spec.enableCaptions !== false,
+                    muteAudio: spec.muteAudio,
                   }}
                   durationInFrames={durationInFrames}
                   fps={spec.fps}
@@ -1078,15 +1458,16 @@ export function VideoStudioView({
           </div>
 
           <div className="space-y-2">
-            <label className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-              Title, Subtitle & Duration ({spec.durationSec}s)
+            <label className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              <span>Title, Subtitle & Duration</span>
+              <span className="text-sky-300">Max 900s</span>
             </label>
             <input
               type="text"
               maxLength={80}
               value={spec.title}
-              onChange={(e) => onChangeSpec({ title: e.target.value })}
-              placeholder="Video title"
+              onChange={(e) => onChangeSpec({ title: e.target.value, topic: e.target.value })}
+              placeholder="Video title / topic"
               className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
             />
             <input
@@ -1097,15 +1478,30 @@ export function VideoStudioView({
               placeholder="Subtitle"
               className="w-full rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
             />
-            <input
-              type="range"
-              min={3}
-              max={30}
-              step={1}
-              value={spec.durationSec}
-              onChange={(e) => onChangeSpec({ durationSec: Number(e.target.value) })}
-              className="w-full accent-sky-400"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="range"
+                min={4}
+                max={MAX_VIDEO_DURATION_SEC}
+                step={1}
+                value={Math.min(MAX_VIDEO_DURATION_SEC, spec.durationSec)}
+                onChange={(e) => onChangeSpec({ durationSec: Number(e.target.value) })}
+                className="flex-1 accent-sky-400"
+              />
+              <input
+                type="number"
+                min={4}
+                max={MAX_VIDEO_DURATION_SEC}
+                value={spec.durationSec}
+                onChange={(e) =>
+                  onChangeSpec({
+                    durationSec: Math.min(MAX_VIDEO_DURATION_SEC, Math.max(4, Math.round(Number(e.target.value) || 12))),
+                  })
+                }
+                className="w-16 rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-xs font-mono text-sky-200 text-center"
+              />
+              <span className="text-[10.5px] font-mono text-slate-400">s</span>
+            </div>
           </div>
 
           <div className="space-y-2">
@@ -1175,6 +1571,139 @@ export function VideoStudioView({
             </div>
             <div className="text-[10.5px] text-slate-500 truncate">
               {spec.sourceName ? `Source: ${spec.sourceName}` : ASPECT_LABELS[spec.aspect]}
+            </div>
+          </div>
+          {/* Hybrid Voice Cloning + Visual Style + Music Mix Row */}
+          <div className="md:col-span-2 lg:col-span-4 border-t border-sky-400/12 pt-3 grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Owner Voice Cloning Sample (DEFAULT) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Mic className="h-3.5 w-3.5 text-sky-300" />
+                  Owner Voice (Default Local → Cloud)
+                </span>
+                <span className={localEngines?.voice.hasOwnerVoice ? 'text-emerald-300' : 'text-amber-300'}>
+                  {localEngines?.voice.hasOwnerVoice ? 'Sample Ready' : 'No Sample'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={spec.voiceEngine ?? 'local-cloned'}
+                  onChange={(e) =>
+                    onChangeSpec({ voiceEngine: e.target.value as VoiceEnginePreference })
+                  }
+                  className="flex-1 min-w-[150px] rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1.5 text-[11px] text-slate-100"
+                >
+                  <option value="local-cloned">Local Cloned → Cloud TTS</option>
+                  <option value="cloud-tts">Cloud Gemini TTS Only</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleRecordVoiceSample()}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                    recordingSample
+                      ? 'border-rose-400/60 bg-rose-500/20 text-rose-100'
+                      : 'border-sky-400/35 bg-sky-500/12 text-sky-100 hover:bg-sky-500/22'
+                  }`}
+                >
+                  <Mic className={`h-3 w-3 ${recordingSample ? 'animate-pulse' : ''}`} />
+                  {recordingSample ? 'Stop (10s)' : 'Record 10s'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileUploadRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/25 bg-[#060D1A]/80 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-sky-400/45"
+                >
+                  <Upload className="h-3 w-3" />
+                  WAV
+                </button>
+                <input
+                  ref={fileUploadRef}
+                  type="file"
+                  accept="audio/*,.wav,.mp3,.webm"
+                  className="hidden"
+                  onChange={(e) => void handleUploadVoiceSample(e)}
+                />
+              </div>
+              {sampleStatusNote ? (
+                <div className="text-[10.5px] font-mono text-sky-300">{sampleStatusNote}</div>
+              ) : null}
+            </div>
+
+            {/* Visual Style & Language */}
+            <div className="space-y-2">
+              <label className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                <ImageIcon className="h-3.5 w-3.5 text-violet-300" />
+                Visual Style & Language
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    ['pixar-3d', '3D Pixar'],
+                    ['realistic', 'Realistic'],
+                    ['motion-graphics', 'Motion'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => onChangeSpec({ visualStyle: val })}
+                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                      (spec.visualStyle ?? 'pixar-3d') === val
+                        ? 'border-violet-300 bg-violet-400/20 text-violet-100'
+                        : 'border-sky-400/15 bg-[#060D1A]/70 text-slate-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={spec.language ?? 'bn'}
+                  onChange={(e) => onChangeSpec({ language: e.target.value as VideoLanguageKey })}
+                  className="flex-1 rounded-lg border border-sky-400/20 bg-[#060D1A]/80 px-2 py-1 text-[11px] text-slate-100"
+                >
+                  <option value="bn">Bangla (বাংলা)</option>
+                  <option value="en">English</option>
+                </select>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={spec.enableCaptions !== false}
+                    onChange={(e) => onChangeSpec({ enableCaptions: e.target.checked })}
+                    className="accent-sky-400"
+                  />
+                  Captions
+                </label>
+              </div>
+            </div>
+
+            {/* Background Music Volume (default 15%) */}
+            <div className="space-y-2">
+              <label className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Music className="h-3.5 w-3.5 text-emerald-300" />
+                  Background Music
+                </span>
+                <span className="text-emerald-300">
+                  {Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%
+                </span>
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={0.6}
+                step={0.01}
+                value={spec.musicVolume ?? DEFAULT_MUSIC_VOLUME}
+                onChange={(e) => onChangeSpec({ musicVolume: Number(e.target.value) })}
+                className="w-full accent-emerald-400"
+              />
+              <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-slate-400">
+                <span>{spec.voiceoverUrl ? 'Voice track loaded' : 'Voice: ready to generate'}</span>
+                <span>·</span>
+                <span>{spec.musicUrl ? 'Music track loaded' : 'Music: Lyria → Ambient'}</span>
+              </div>
             </div>
           </div>
         </section>

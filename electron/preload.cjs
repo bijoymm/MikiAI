@@ -53,4 +53,13 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
       return () => ipcRenderer.removeListener('miki:video-progress', listener);
     },
   },
+  engines: {
+    getStatus: () => ipcRenderer.invoke('miki:engines-status'),
+    restartOffline: () => ipcRenderer.invoke('miki:engines-restart'),
+    getVoiceSampleStatus: () => ipcRenderer.invoke('miki:voice-sample-status'),
+    saveVoiceSample: (payload) => ipcRenderer.invoke('miki:voice-save-sample', payload),
+    localVoiceTts: (payload) => ipcRenderer.invoke('miki:local-voice-tts', payload),
+    localOllamaGenerate: (payload) => ipcRenderer.invoke('miki:local-ollama-generate', payload),
+    localComfyImage: (payload) => ipcRenderer.invoke('miki:local-comfy-image', payload),
+  },
 });

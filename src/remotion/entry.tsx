@@ -17,6 +17,11 @@ function MikiRemotionRoot() {
         badgeText: 'TOPIC · STORY',
         theme: 'cyber',
         scenes: DEFAULT_VIDEO_SCENES,
+        voiceoverUrl: null,
+        musicUrl: null,
+        musicVolume: 0.15,
+        enableCaptions: true,
+        muteAudio: false,
       }}
     />
   );

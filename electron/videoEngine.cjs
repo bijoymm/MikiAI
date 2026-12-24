@@ -506,7 +506,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       spec.aspect === 'portrait' || spec.aspect === 'square' ? spec.aspect : 'landscape';
     const dims = resolveDimensions(resolution, aspect);
     const fps = Math.round(clampNum(spec.fps, 15, 60, 30));
-    const durationSec = clampNum(spec.durationSec, 2, 120, 8);
+    const durationSec = clampNum(spec.durationSec, 2, 900, 8);
     const filename = buildSafeFilename(spec.outputFilename || spec.title, resolution, aspect, 'mp4');
     const outputPath = resolveOutputInDownloads(filename);
     if (!outputPath) {
@@ -548,7 +548,12 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
         subtitle: String(spec.subtitle || '').slice(0, 180),
         badgeText: String(spec.badgeText || 'VIDEO').slice(0, 40),
         theme: String(spec.theme || 'cyber'),
-        scenes: Array.isArray(spec.scenes) ? spec.scenes.slice(0, 8) : undefined,
+        scenes: Array.isArray(spec.scenes) ? spec.scenes.slice(0, 16) : undefined,
+        voiceoverUrl: typeof spec.voiceoverUrl === 'string' ? spec.voiceoverUrl : null,
+        musicUrl: typeof spec.musicUrl === 'string' ? spec.musicUrl : null,
+        musicVolume: clampNum(spec.musicVolume, 0, 1, 0.15),
+        enableCaptions: spec.enableCaptions !== false,
+        muteAudio: Boolean(spec.muteAudio),
       };
       const composition = await selectComposition({
         serveUrl,
@@ -646,7 +651,9 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       payload.aspect === 'portrait' || payload.aspect === 'square' ? payload.aspect : 'landscape';
     const dims = resolveDimensions(resolution, aspect);
     const fps = Math.round(clampNum(payload.fps, 15, 60, 30));
-    const expectedSec = clampNum(payload.durationSec, 1, 180, 8);
+    const expectedSec = clampNum(payload.durationSec, 1, 900, 8);
+    const musicVolume = clampNum(payload.musicVolume, 0, 1, 0.15);
+    const muteAudio = Boolean(payload.muteAudio);
     const filename = buildSafeFilename(payload.outputFilename || payload.title || 'topic-video', resolution, aspect, 'mp4');
     const outputPath = resolveOutputInDownloads(filename);
     if (!outputPath) {
@@ -655,14 +662,45 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
 
     const jobId = `mp4-${crypto.randomUUID().slice(0, 8)}`;
     const tmpWebm = path.join(os.tmpdir(), `miki-src-${jobId}.webm`);
+    let tmpVoice = null;
+    let tmpMusic = null;
+    const tempFiles = [tmpWebm];
+
+    const cleanupTmp = () => {
+      for (const file of tempFiles) {
+        try {
+          if (file && fs.existsSync(file)) fs.unlinkSync(file);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      }
+    };
+
     try {
       const buf = Buffer.from(webmBase64, 'base64');
       if (buf.length < 100) {
         return { ok: false, output: 'Recorded WebM buffer is too small.' };
       }
       fs.writeFileSync(tmpWebm, buf);
+
+      if (!muteAudio && typeof payload.voiceBase64 === 'string' && payload.voiceBase64.length > 200) {
+        const ext = String(payload.voiceMimeType || '').includes('mpeg') ? 'mp3' : 'wav';
+        tmpVoice = path.join(os.tmpdir(), `miki-voice-${jobId}.${ext}`);
+        const cleanVoice = payload.voiceBase64.includes(',') ? payload.voiceBase64.split(',', 2)[1] : payload.voiceBase64;
+        fs.writeFileSync(tmpVoice, Buffer.from(cleanVoice, 'base64'));
+        tempFiles.push(tmpVoice);
+      }
+
+      if (!muteAudio && typeof payload.musicBase64 === 'string' && payload.musicBase64.length > 200) {
+        const ext = String(payload.musicMimeType || '').includes('mpeg') ? 'mp3' : 'wav';
+        tmpMusic = path.join(os.tmpdir(), `miki-music-${jobId}.${ext}`);
+        const cleanMusic = payload.musicBase64.includes(',') ? payload.musicBase64.split(',', 2)[1] : payload.musicBase64;
+        fs.writeFileSync(tmpMusic, Buffer.from(cleanMusic, 'base64'));
+        tempFiles.push(tmpMusic);
+      }
     } catch (err) {
-      return { ok: false, output: err instanceof Error ? err.message : 'Failed to write temp WebM.' };
+      cleanupTmp();
+      return { ok: false, output: err instanceof Error ? err.message : 'Failed to write temp media files.' };
     }
 
     activeJobId = jobId;
@@ -671,21 +709,77 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       engine: 'ffmpeg',
       status: 'rendering',
       progress: 66,
-      stage: `Converting to H.264 MP4 (${dims.width}×${dims.height})...`,
+      stage: `Encoding stereo H.264 MP4 (${dims.width}×${dims.height})...`,
       resolution,
       aspect,
       filename,
     });
 
-    const args = [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'info',
-      '-i',
-      tmpWebm,
-      '-vf',
-      `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=#040914,setsar=1,fps=${fps}`,
+    const args = ['-y', '-hide_banner', '-loglevel', 'info', '-i', tmpWebm];
+    if (tmpVoice) {
+      args.push('-i', tmpVoice);
+    }
+    if (tmpMusic) {
+      args.push('-stream_loop', '-1', '-i', tmpMusic);
+    }
+
+    const vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=#040914,setsar=1,fps=${fps}`;
+
+    if (tmpVoice && tmpMusic) {
+      args.push(
+        '-filter_complex',
+        `[0:v]${vf}[v];[1:a]volume=1.0,aformat=channel_layouts=stereo[va];[2:a]volume=${musicVolume.toFixed(2)},aformat=channel_layouts=stereo[ma];[va][ma]amix=inputs=2:duration=first:dropout_transition=2[aout]`,
+        '-map',
+        '[v]',
+        '-map',
+        '[aout]',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ac',
+        '2',
+        '-shortest'
+      );
+    } else if (tmpVoice) {
+      args.push(
+        '-vf',
+        vf,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ac',
+        '2'
+      );
+    } else if (tmpMusic) {
+      args.push(
+        '-filter_complex',
+        `[0:v]${vf}[v];[1:a]volume=${musicVolume.toFixed(2)},aformat=channel_layouts=stereo[aout]`,
+        '-map',
+        '[v]',
+        '-map',
+        '[aout]',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ac',
+        '2',
+        '-shortest'
+      );
+    } else if (muteAudio) {
+      args.push('-vf', vf, '-an');
+    } else {
+      // Preserve any audio embedded in the WebM source (no forced -an!)
+      args.push('-vf', vf, '-c:a', 'aac', '-b:a', '192k', '-ac', '2');
+    }
+
+    args.push(
       '-c:v',
       'libx264',
       '-preset',
@@ -696,17 +790,8 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       'yuv420p',
       '-movflags',
       '+faststart',
-      '-an',
-      outputPath,
-    ];
-
-    const cleanupTmp = () => {
-      try {
-        if (fs.existsSync(tmpWebm)) fs.unlinkSync(tmpWebm);
-      } catch {
-        // Ignore temp cleanup failure
-      }
-    };
+      outputPath
+    );
 
     return new Promise((resolve) => {
       let stderrTail = '';

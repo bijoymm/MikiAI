@@ -54,6 +54,7 @@ export interface MikiDesktopBridge {
   findDuplicateFiles: (folder: 'downloads' | 'documents' | 'desktop') => Promise<DesktopActionResult>;
   update?: MikiDesktopUpdateBridge;
   video?: MikiDesktopVideoBridge;
+  engines?: MikiDesktopEnginesBridge;
 }
 
 export interface DesktopUpdateProgress {
@@ -140,10 +141,88 @@ export interface MikiDesktopVideoBridge {
     aspect: string;
     fps?: number;
     durationSec?: number;
+    voiceBase64?: string;
+    voiceMimeType?: string;
+    musicBase64?: string;
+    musicMimeType?: string;
+    musicVolume?: number;
+    muteAudio?: boolean;
   }) => Promise<DesktopActionResult>;
   cancel: () => Promise<DesktopActionResult>;
   reveal: (outputPath: string) => Promise<DesktopActionResult>;
   onProgress: (callback: (payload: Record<string, unknown>) => void) => () => void;
+}
+
+export interface LocalEnginesStatus {
+  ollama: {
+    online: boolean;
+    url: string;
+    models: string[];
+    hasQwen14b: boolean;
+    note?: string | null;
+  };
+  comfyui: {
+    online: boolean;
+    url: string;
+    note?: string | null;
+  };
+  voice: {
+    online: boolean;
+    url: string;
+    ttsBackend: string;
+    hasOwnerVoice: boolean;
+    samplePath: string;
+    gpuAvailable: boolean;
+    gpuName?: string;
+    note?: string | null;
+  };
+  checkedAt: string;
+}
+
+export interface MikiDesktopEnginesBridge {
+  getStatus: () => Promise<LocalEnginesStatus | null>;
+  restartOffline: () => Promise<LocalEnginesStatus | null>;
+  getVoiceSampleStatus: () => Promise<{
+    ok: boolean;
+    hasOwnerVoice: boolean;
+    samplePath: string;
+    sizeBytes: number;
+  }>;
+  saveVoiceSample: (payload: {
+    audioBase64: string;
+    mimeType?: string;
+  }) => Promise<DesktopActionResult>;
+  localVoiceTts: (payload: {
+    text: string;
+    language?: 'bn' | 'en';
+    speed?: number;
+  }) => Promise<{
+    ok: boolean;
+    audioBase64?: string;
+    mimeType?: string;
+    durationSec?: number;
+    engine?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  localOllamaGenerate: (payload: {
+    prompt: string;
+    system?: string;
+    model?: string;
+    json?: boolean;
+  }) => Promise<{ ok: boolean; text?: string; model?: string; error?: string }>;
+  localComfyImage: (payload: {
+    prompt: string;
+    width?: number;
+    height?: number;
+    steps?: number;
+  }) => Promise<{
+    ok: boolean;
+    imageBase64?: string;
+    mimeType?: string;
+    engine?: string;
+    error?: string;
+  }>;
 }
 
 declare global {

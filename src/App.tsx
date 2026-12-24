@@ -1638,6 +1638,12 @@ export default function App() {
             aspect: spec.aspect,
             fps: spec.fps,
             durationSec: spec.durationSec,
+            voiceBase64: spec.voiceoverBase64 ?? undefined,
+            voiceMimeType: spec.voiceoverMimeType ?? 'audio/wav',
+            musicBase64: spec.musicBase64 ?? undefined,
+            musicMimeType: spec.musicMimeType ?? 'audio/wav',
+            musicVolume: spec.musicVolume ?? 0.15,
+            muteAudio: spec.muteAudio,
           });
           if (mp4Res.ok) {
             const savedName = String(mp4Res.data?.filename || `${spec.title}.mp4`);
@@ -4302,6 +4308,7 @@ export default function App() {
                 });
               }}
               onOpenAvatarFullscreen={() => setVideoAvatarFullscreenOpen(true)}
+              onLogActivity={(kind, text) => pushVideoActivity(kind, text)}
             />
           ) : null}
         </main>

@@ -15,7 +15,8 @@
     "**/node_modules/ffmpeg-static/**",
     "**/node_modules/@remotion/**",
     "**/node_modules/esbuild/**",
-    "src/remotion/**"
+    "src/remotion/**",
+    "electron/miki_local_ai.py"
   ],
   "win": {
     "icon": "electron/assets/icon.ico",

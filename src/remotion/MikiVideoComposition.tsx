@@ -1,4 +1,4 @@
-import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, Audio, Img, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 import {
   DEFAULT_VIDEO_SCENES,
   THEME_PALETTES,
@@ -12,6 +12,11 @@ export interface MikiVideoCompositionProps {
   badgeText?: string;
   theme?: VideoThemeKey;
   scenes?: VideoScene[];
+  voiceoverUrl?: string | null;
+  musicUrl?: string | null;
+  musicVolume?: number;
+  enableCaptions?: boolean;
+  muteAudio?: boolean;
   [key: string]: unknown;
 }
 
@@ -21,6 +26,11 @@ export function MikiVideoComposition({
   badgeText = 'TOPIC · STORY',
   theme = 'cyber',
   scenes,
+  voiceoverUrl,
+  musicUrl,
+  musicVolume = 0.15,
+  enableCaptions = true,
+  muteAudio = false,
 }: MikiVideoCompositionProps) {
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
@@ -35,9 +45,31 @@ export function MikiVideoComposition({
         ];
 
   const sceneCount = activeScenes.length;
-  const framesPerScene = Math.max(1, durationInFrames / sceneCount);
-  const sceneIdx = Math.min(sceneCount - 1, Math.floor(frame / framesPerScene));
-  const localFrame = frame - sceneIdx * framesPerScene;
+  // Dynamically slice total frames based on per-scene audio-driven durationInFrames when available
+  const rawWeights = activeScenes.map((s) =>
+    typeof s.durationInFrames === 'number' && s.durationInFrames > 0
+      ? s.durationInFrames
+      : Math.max(1, durationInFrames / sceneCount)
+  );
+  const weightSum = rawWeights.reduce((a, b) => a + b, 0) || 1;
+  const sceneStarts: number[] = [];
+  const sceneLengths: number[] = [];
+  let cursor = 0;
+  for (let i = 0; i < sceneCount; i++) {
+    const len = Math.max(1, (rawWeights[i] / weightSum) * durationInFrames);
+    sceneStarts.push(cursor);
+    sceneLengths.push(len);
+    cursor += len;
+  }
+  let sceneIdx = sceneCount - 1;
+  for (let i = 0; i < sceneCount; i++) {
+    if (frame < sceneStarts[i] + sceneLengths[i]) {
+      sceneIdx = i;
+      break;
+    }
+  }
+  const framesPerScene = sceneLengths[sceneIdx];
+  const localFrame = Math.max(0, frame - sceneStarts[sceneIdx]);
   const scene = activeScenes[sceneIdx];
 
   const isPortrait = height > width;
@@ -60,10 +92,16 @@ export function MikiVideoComposition({
     { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
   );
   const sceneOpacity = Math.min(fadeIn, fadeOut);
-  const kenBurns = interpolate(localFrame, [0, framesPerScene], [1, 1.045], {
+  const kenBurns = interpolate(localFrame, [0, framesPerScene], [1.02, 1.12], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
+  const kenPanX = interpolate(
+    localFrame,
+    [0, framesPerScene],
+    sceneIdx % 2 === 0 ? [-14, 14] : [14, -14],
+    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' }
+  );
 
   const driftX = Math.sin((frame / Math.max(1, fps)) * 0.45) * 40;
   const driftY = Math.cos((frame / Math.max(1, fps)) * 0.35) * 26;
@@ -82,16 +120,38 @@ export function MikiVideoComposition({
         overflow: 'hidden',
       }}
     >
-      {/* Animated geometric depth grid (changes perspective per scene) */}
-      <div
-        style={{
-          position: 'absolute',
-          inset: '-8%',
-          backgroundImage: `linear-gradient(to right, ${palette.primary}14 1px, transparent 1px), linear-gradient(to bottom, ${palette.primary}14 1px, transparent 1px)`,
-          backgroundSize: `${Math.round(minDim * 0.068)}px ${Math.round(minDim * 0.068)}px`,
-          transform: `translate(${driftX * 0.25}px, ${driftY * 0.25}px) scale(${kenBurns})`,
-        }}
-      />
+      {/* AI-generated visual frame (3D Pixar / Realistic) with smooth Ken Burns zoom & pan */}
+      {scene.imageUrl ? (
+        <AbsoluteFill style={{ opacity: sceneOpacity }}>
+          <Img
+            src={scene.imageUrl}
+            style={{
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              transform: `scale(${kenBurns}) translateX(${kenPanX}px)`,
+            }}
+          />
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background:
+                'linear-gradient(180deg, rgba(4,9,20,0.42) 0%, rgba(4,9,20,0.28) 45%, rgba(4,9,20,0.82) 100%)',
+            }}
+          />
+        </AbsoluteFill>
+      ) : (
+        <div
+          style={{
+            position: 'absolute',
+            inset: '-8%',
+            backgroundImage: `linear-gradient(to right, ${palette.primary}14 1px, transparent 1px), linear-gradient(to bottom, ${palette.primary}14 1px, transparent 1px)`,
+            backgroundSize: `${Math.round(minDim * 0.068)}px ${Math.round(minDim * 0.068)}px`,
+            transform: `translate(${driftX * 0.25}px, ${driftY * 0.25}px) scale(${kenBurns})`,
+          }}
+        />
+      )}
 
       {/* Dynamic dual ambient glows */}
       <div
@@ -456,6 +516,44 @@ export function MikiVideoComposition({
           </>
         )}
       </div>
+
+      {/* Synchronized bottom caption subtitle overlay */}
+      {enableCaptions && (scene.caption || scene.body) ? (
+        <div
+          style={{
+            position: 'absolute',
+            left: Math.round(width * 0.09),
+            right: Math.round(width * 0.09),
+            bottom: Math.round(height * 0.1),
+            display: 'flex',
+            justifyContent: 'center',
+            opacity: sceneOpacity,
+          }}
+        >
+          <div
+            style={{
+              maxWidth: '92%',
+              padding: `${Math.round(minDim * 0.012)}px ${Math.round(minDim * 0.026)}px`,
+              borderRadius: Math.round(minDim * 0.016),
+              backgroundColor: 'rgba(4, 9, 20, 0.78)',
+              border: `1px solid ${palette.primary}38`,
+              color: '#F8FAFC',
+              fontSize: Math.max(16, Math.round(minDim * (isPortrait ? 0.032 : 0.026))),
+              fontWeight: 600,
+              lineHeight: 1.38,
+              textAlign: 'center',
+            }}
+          >
+            {scene.caption || scene.body}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Stereo Audio Tracks: Voiceover (100%) + Background Music (15% default) */}
+      {!muteAudio && voiceoverUrl ? <Audio src={voiceoverUrl} volume={1} /> : null}
+      {!muteAudio && musicUrl ? (
+        <Audio src={musicUrl} volume={Math.min(1, Math.max(0, musicVolume))} loop />
+      ) : null}
 
       {/* Bottom slim scene-segmented timeline rail */}
       <div

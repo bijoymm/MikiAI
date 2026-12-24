@@ -23,6 +23,11 @@ export interface VideoScene {
   accentMetric?: string;
   accentLabel?: string;
   visualKind: VideoSceneVisualKind;
+  caption?: string;
+  imageUrl?: string;
+  audioUrl?: string;
+  audioDurationSec?: number;
+  durationInFrames?: number;
 }
 
 export interface VideoProjectSpec {
@@ -37,6 +42,18 @@ export interface VideoProjectSpec {
   durationSec: number;
   fps: number;
   theme: VideoThemeKey;
+  /** Hybrid AI media controls (Voice defaults to Local Cloned -> Cloud Gemini TTS) */
+  voiceEngine?: 'local-cloned' | 'cloud-tts';
+  visualStyle?: 'pixar-3d' | 'realistic' | 'motion-graphics';
+  language?: 'bn' | 'en';
+  musicVolume?: number;
+  musicUrl?: string | null;
+  musicBase64?: string | null;
+  musicMimeType?: string | null;
+  voiceoverUrl?: string | null;
+  voiceoverBase64?: string | null;
+  voiceoverMimeType?: string | null;
+  enableCaptions?: boolean;
   /** Optional local video path chosen on Windows Desktop (.exe) for FFmpeg editing. */
   sourcePath?: string | null;
   sourceName?: string | null;
@@ -193,6 +210,17 @@ export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
   durationSec: 12,
   fps: 30,
   theme: 'cyber',
+  voiceEngine: 'local-cloned',
+  visualStyle: 'pixar-3d',
+  language: 'bn',
+  musicVolume: 0.15,
+  musicUrl: null,
+  musicBase64: null,
+  musicMimeType: 'audio/wav',
+  voiceoverUrl: null,
+  voiceoverBase64: null,
+  voiceoverMimeType: 'audio/wav',
+  enableCaptions: true,
   sourcePath: null,
   sourceName: null,
   trimStartSec: 0,
@@ -727,7 +755,7 @@ export function parseAiStoryboardJson(
     if (!Array.isArray(rawScenes) || rawScenes.length < 2) return null;
     const allowedKinds: VideoSceneVisualKind[] = ['hero', 'stats', 'features', 'timeline', 'cta'];
     const allowedThemes: VideoThemeKey[] = ['cyber', 'emerald', 'violet', 'amber'];
-    const scenes: VideoScene[] = rawScenes.slice(0, 6).map((item, idx) => {
+    const scenes: VideoScene[] = rawScenes.slice(0, 12).map((item, idx) => {
       const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
       const rawKind = String(s.visualKind || 'hero') as VideoSceneVisualKind;
       const visualKind: VideoSceneVisualKind = allowedKinds.includes(rawKind)
@@ -737,11 +765,14 @@ export function parseAiStoryboardJson(
           : idx === rawScenes.length - 1
             ? 'cta'
             : 'features';
+      const narration = typeof s.narration === 'string' ? s.narration.trim() : '';
+      const caption = typeof s.caption === 'string' ? s.caption.trim() : narration;
       return {
         id: `ai-sc-${idx + 1}`,
         label: String(s.label || `SCENE ${idx + 1}`).slice(0, 24).toUpperCase(),
         headline: String(s.headline || 'Highlight').slice(0, 80),
         body: String(s.body || '').slice(0, 140),
+        caption: caption ? caption.slice(0, 220) : undefined,
         bullets: Array.isArray(s.bullets)
           ? s.bullets.slice(0, 4).map((b) => String(b).slice(0, 64))
           : undefined,
@@ -804,9 +835,12 @@ export function parseVideoCommandIntent(rawInput: string): VideoCommandIntent {
   }
 
   let durationSec: number | undefined;
+  const minMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes|মিনিট)\b/i);
   const durMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:sec|secs|second|seconds|s|সেকেন্ড)\b/i);
-  if (durMatch) {
-    durationSec = Math.round(clampNumber(Number(durMatch[1]), 4, 120, 12));
+  if (minMatch) {
+    durationSec = Math.round(clampNumber(Number(minMatch[1]) * 60, 4, 900, 60));
+  } else if (durMatch) {
+    durationSec = Math.round(clampNumber(Number(durMatch[1]), 4, 900, 12));
   }
 
   let speed: number | undefined;

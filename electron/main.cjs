@@ -16,12 +16,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { createDesktopUpdater } = require('./updater.cjs');
 const { createVideoEngine } = require('./videoEngine.cjs');
+const { createLocalEngineSupervisor } = require('./localEngines.cjs');
 
 const IS_DEV = !app.isPackaged;
 const DEV_URL = process.env.MIKI_DEV_URL || 'http://localhost:3000';
 let mainWindowRef = null;
 let desktopUpdater = null;
 let desktopVideoEngine = null;
+let localEngineSupervisor = null;
 
 function isTrustedSender(event) {
   if (!event || !event.senderFrame) return false;
@@ -639,6 +641,39 @@ function registerIpcHandlers() {
       ? desktopVideoEngine.revealOutput(outputPath)
       : { ok: false, output: 'Video engine unavailable.' }
   );
+
+  // Local RTX 4060 AI Engine Supervisor IPC Handlers (loopback 127.0.0.1 only)
+  guardedHandle('miki:engines-status', async () =>
+    localEngineSupervisor ? localEngineSupervisor.getEnginesStatus() : null
+  );
+  guardedHandle('miki:engines-restart', async () =>
+    localEngineSupervisor ? localEngineSupervisor.ensureEnginesStarted() : null
+  );
+  guardedHandle('miki:voice-sample-status', async () =>
+    localEngineSupervisor
+      ? localEngineSupervisor.getVoiceSampleStatus()
+      : { ok: false, hasOwnerVoice: false, samplePath: '', sizeBytes: 0 }
+  );
+  guardedHandle('miki:voice-save-sample', async (_event, payload) =>
+    localEngineSupervisor
+      ? localEngineSupervisor.saveVoiceSample(payload)
+      : { ok: false, output: 'Local engine supervisor unavailable.' }
+  );
+  guardedHandle('miki:local-voice-tts', async (_event, payload) =>
+    localEngineSupervisor
+      ? localEngineSupervisor.localVoiceTts(payload)
+      : { ok: false, reason: 'unavailable', error: 'Local engine supervisor unavailable.' }
+  );
+  guardedHandle('miki:local-ollama-generate', async (_event, payload) =>
+    localEngineSupervisor
+      ? localEngineSupervisor.localOllamaGenerate(payload)
+      : { ok: false, error: 'Local engine supervisor unavailable.' }
+  );
+  guardedHandle('miki:local-comfy-image', async (_event, payload) =>
+    localEngineSupervisor
+      ? localEngineSupervisor.localComfyGenerateImage(payload)
+      : { ok: false, error: 'Local engine supervisor unavailable.' }
+  );
 }
 
 function createMainWindow() {
@@ -712,12 +747,21 @@ app.whenReady().then(() => {
     getMainWindow: () => mainWindowRef,
     shell,
   });
+  localEngineSupervisor = createLocalEngineSupervisor();
   registerIpcHandlers();
   createMainWindow();
   desktopUpdater.startAutoChecks();
+  // Silently probe & auto-start Ollama (11434), ComfyUI (8188), and miki_local_ai.py (8766)
+  void localEngineSupervisor.ensureEnginesStarted();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
   });
+});
+
+app.on('before-quit', () => {
+  if (localEngineSupervisor) {
+    localEngineSupervisor.shutdownAll();
+  }
 });
 
 app.on('window-all-closed', () => {
