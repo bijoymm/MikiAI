@@ -85,13 +85,20 @@ export function selectMusic(spec: VideoProjectSpec) {
 }
 
 export async function produceVideo(
-  spec: VideoProjectSpec, signal: AbortSignal, progress: (stage: string, percent: number) => void,
+  spec: VideoProjectSpec, signal: AbortSignal, report: (stage: string, percent: number) => void,
   adapters: HybridAdapters = {},
 ): Promise<VideoProjectSpec> {
   const topic = (spec.topic || spec.title).trim();
   const language = spec.language || 'bn';
   const visualStyle = spec.visualStyle || 'pixar-3d';
   const musicUrl = selectMusic(spec);
+  let currentProgress = 0;
+  const progress = (stage:string, percent:number) => { currentProgress = percent; report(stage,percent); };
+  const previousFallback = adapters.onFallback;
+  adapters = {...adapters,signal,localStages:new Set(),onFallback:(engine,reason)=>{
+    previousFallback?.(engine,reason);
+    progress(engine+' · লোকাল AI কাজ করছে ('+reason+')',currentProgress);
+  }};
   const check = () => signal.throwIfAborted();
   check();
   if (!topic) throw Error('ভিডিওর বিষয় দিন।');
@@ -120,6 +127,7 @@ export async function produceVideo(
     const result = await generateStoryboardHybrid(topic, {language,durationSec:Math.round(spec.durationSec/count),direction},adapters);
     check();
     if (result.engine === 'offline-template') throw Error('AI স্ক্রিপ্ট তৈরি হয়নি। '+result.note);
+    progress((result.fallbackUsed ? 'Ollama' : 'Gemini')+' · স্ক্রিপ্ট তৈরি হয়েছে '+(chapter+1)+'/'+count,2+Math.round(8*(chapter+1)/count));
     stories.push(result);
   }
   const story = stories[0];

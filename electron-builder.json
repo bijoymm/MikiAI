@@ -21,7 +21,8 @@
     "**/node_modules/esbuild/**",
     "src/remotion/**",
     "src/services/videoStudio.ts",
-    "electron/miki_local_ai.py"
+    "electron/miki_local_ai.py",
+    "electron/offline_narration.py"
   ],
   "afterPack": "./scripts/check-windows-package.cjs",
   "win": {

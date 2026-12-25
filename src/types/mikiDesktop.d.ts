@@ -253,11 +253,13 @@ export interface MikiDesktopEnginesBridge {
     score?: number;
     message: string;
   }>;
+  offlineNarration?: import('../services/hybridMediaEngine').HybridAdapters['offlineNarration'];
   localOllamaGenerate: (payload: {
     prompt: string;
     system?: string;
     model?: string;
     json?: boolean;
+    storyboardScenes?: number;
   }) => Promise<{ ok: boolean; text?: string; model?: string; error?: string }>;
   localComfyVideo: NonNullable<import('../services/hybridMediaEngine').HybridAdapters['localComfyVideo']>;
   localComfyImage: (payload: {

@@ -1,4 +1,7 @@
 import { DesignBar, savedDesign, WorkspaceHome } from './components/WorkspaceDesign';
+import { pcVideoPayload, readPcVideo } from './services/pcVideo';
+import { isPcActivityQuery, wantsPcStatus, pcActivity, pcActivityReply } from './services/pcActivity';
+import { generateStoryboardHybrid } from './services/hybridMediaEngine';
 import { saveAndroidVideo } from './services/androidVideo';
 import { readVideoBrief, produceVideo, type VideoBrief } from './services/videoProduction';
 import { CLOUD_FALLBACK_ENDPOINT as operatorWorker } from './services/workerClient';
@@ -82,7 +85,6 @@ import {
 import { ProgressNarrator } from './services/progressNarrator';
 import {
   DEFAULT_VIDEO_SPEC,
-  parseAiStoryboardJson,
   parseVideoCommandIntent,
   type VideoEngineStatus,
   type VideoProjectSpec,
@@ -462,6 +464,10 @@ export default function App() {
   const prevPcOnlineRef = useRef<boolean | null>(null);
   const bridgeHandleRef = useRef<BridgeAgentHandle | null>(null);
   const heartbeatRef = useRef<Partial<Record<PcDeviceId, string>>>({});
+  const [usePcForVideo,setUsePcForVideo] = useState(false);
+  const sendingVideoRef = useRef(false);
+  const startDesktopVideoRef = useRef<((payload:Record<string,unknown>)=>{ok:boolean;output:string})|null>(null);
+  const pcSnapshotRef = useRef<Partial<Record<PcDeviceId,import('./services/deviceBridge').DeviceHeartbeatRow>>>({});
   const localPcOnlineRef = useRef(localPcOnline);
   const activePcRef = useRef(activePc);
   const telemetryRef = useRef(telemetry);
@@ -634,7 +640,8 @@ export default function App() {
       setOperatorError(!allowed && candidate ? "Operator verification failed. Check the account and connection." : "");
       if (allowed) setShowLogin(false);
       else {
-        clearBridgeAuthTokens();
+        setUsePcForVideo(false);
+    clearBridgeAuthTokens();
         setCommandPinUnlocked(false);
         if (candidate) setLastTranscript('Operator verification failed. Check your account and connection.');
       }
@@ -898,6 +905,35 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [scheduledJobs, pushLog, appendAuditLog]);
 
+  const captureActivity = useCallback(async () => {
+    const locked = () => pinLockEnabledRef.current && !commandPinUnlockedRef.current;
+    const result = !locked() ? await window.mikiDesktop?.listWindows?.().catch(()=>null) : null;
+    return pcActivity({
+      locked:locked(),windows:result?.ok ? result.data?.windows : undefined,
+      video:activeVideoJobRef.current, tasks:narratorRef.current?.getActiveTasks() || [],
+      update:updateStatusRef.current,percent:updateProgressRef.current?.percent,
+    });
+  }, []);
+
+  const readPcActivity = useCallback(async () => {
+    const device = activePcRef.current;
+    const uid = userIdRef.current;
+    if (!uid) return 'PC-র কাজ জানতে অপারেটর অ্যাকাউন্টে লগইন করুন।';
+    let hb = pcSnapshotRef.current[device];
+    if (window.mikiDesktop) {
+      const activity = await captureActivity();
+      hb = {deviceId:device,platform:'desktop-electron',lastSeenAt:new Date().toISOString(),
+        telemetry:{...telemetryRef.current,activity}};
+    } else if (!hb || !isDeviceHeartbeatFresh(hb.lastSeenAt,Date.now(),5000)) {
+      const result = await fetchDeviceHeartbeats(uid).catch(()=>null);
+      const latest = result?.heartbeats.find(item=>item.deviceId===device);
+      if (latest && (!hb || Date.parse(latest.lastSeenAt)>Date.parse(hb.lastSeenAt))) hb=latest;
+    }
+    if (userIdRef.current!==uid || activePcRef.current!==device ||
+        (pinLockEnabledRef.current && !commandPinUnlockedRef.current)) return 'PC সংযোগ বা PIN যাচাই করুন।';
+    return pcActivityReply(device,hb);
+  }, [captureActivity]);
+
   // Hybrid Desktop (.exe) live Node OS telemetry + Supabase Realtime device_commands bridge
   useEffect(() => {
     if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) return;
@@ -934,6 +970,8 @@ export default function App() {
         }));
         if (uid && uid === userIdRef.current && isSupabaseConfigured && !publishing) {
           publishing = true;
+          const activity = await captureActivity().catch(()=>undefined);
+          if (disposed || userIdRef.current!==uid) { publishing=false; return; }
           void publishDeviceHeartbeat({
             userId: uid,
             deviceId: activePc,
@@ -944,7 +982,7 @@ export default function App() {
               ramPercent: snap.ramPercent,
               diskPercent: snap.diskPercent,
               uptimeSeconds: snap.uptimeSeconds,
-              gpuUtilPercent: snap.gpuUtilPercent,
+              gpuUtilPercent: snap.gpuUtilPercent, activity,
             },
           }).then(result=>{
             if (disposed) return;
@@ -967,7 +1005,7 @@ export default function App() {
       window.clearInterval(timer);
       window.removeEventListener('online',pollDesktop);
     };
-  }, [runtimePlatform, activePc, session?.user.id]);
+  }, [runtimePlatform, activePc, session?.user.id, captureActivity, pinLockEnabled, commandPinUnlocked]);
 
   useEffect(() => {
     const uid = session?.user?.id;
@@ -981,9 +1019,13 @@ export default function App() {
 
     let disposed = false;
     const heartbeat = (hb: import('./services/deviceBridge').DeviceHeartbeatRow) => {
-      if (disposed || runtimePlatform === 'desktop-electron' || bridgeHandleRef.current) return;
+      if (disposed || runtimePlatform === 'desktop-electron') return;
       if (hb.deviceId !== 'home' && hb.deviceId !== 'office') return;
       if (!isDeviceHeartbeatFresh(hb.lastSeenAt)) return;
+      const prev = pcSnapshotRef.current[hb.deviceId];
+      if (prev && Date.parse(prev.lastSeenAt)>Date.parse(hb.lastSeenAt)) return;
+      pcSnapshotRef.current[hb.deviceId] = hb;
+      if (bridgeHandleRef.current) return;
       heartbeatRef.current[hb.deviceId] = hb.lastSeenAt;
       if (hb.deviceId !== activePcRef.current) {
         if (pcMode !== 'auto' || isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current])) return;
@@ -1004,8 +1046,9 @@ export default function App() {
     const poll = async () => {
       if (runtimePlatform === 'desktop-electron') return;
       const res = await fetchDeviceHeartbeats(uid);
-      if (disposed || bridgeHandleRef.current) return;
+      if (disposed) return;
       if (res.ok) res.heartbeats.forEach(heartbeat);
+      if (bridgeHandleRef.current) return;
       const connected = isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current]);
       setLocalPcOnline(connected);
       if (!connected) {
@@ -1018,6 +1061,14 @@ export default function App() {
     const onCommand = (cmd: import('./services/deviceBridge').DeviceCommandRow, eventType: 'INSERT' | 'UPDATE') => {
         if (disposed) return;
         if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) {
+          if (eventType==='UPDATE' && cmd.resultOutput && cmd.toolName==='start_pc_video' && cmd.userId===uid &&
+              cmd.targetDevice===activePcRef.current && cmd.sourcePlatform===runtimePlatform &&
+              ['completed','denied','failed'].includes(cmd.status)) {
+            const output = cmd.resultOutput.slice(0,320);
+            setVideoQuestion(output);
+            setMessages(prev=>[...prev,{id:'pc-video-'+cmd.id,sender:'miki',text:output,
+              timestamp:formatLogTime(new Date()),mode:'text',modelUsed:'MIKI PC Video'}]);
+          }
           if (eventType === 'UPDATE' && cmd.resultOutput) {
             pushLog(
               cmd.status === 'completed' ? 'OK' : cmd.status === 'failed' || cmd.status === 'denied' ? 'WARN' : 'INFO',
@@ -1047,7 +1098,9 @@ export default function App() {
               riskLevel: effectiveRisk,
               actionType: cmd.toolName,
               target: JSON.stringify(cmd.payload).slice(0, 180),
-              summary: `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName} (${effectiveRisk} risk).`,
+              summary: cmd.toolName==='start_pc_video'
+                ? 'Create and save a video on this PC? '+String(cmd.payload.durationSec)+' seconds · '+String(cmd.payload.motionMode)+'. Google may charge for text, speech, images and video. Local AI takes over on technical errors.'
+                : `Remote command from ${cmd.sourcePlatform} wants to run ${cmd.toolName} (${effectiveRisk} risk).`,
             });
             if (!approved) {
               await updateDeviceCommandStatus(uid, cmd.id, 'denied', 'Declined by desktop Operator.');
@@ -1066,7 +1119,9 @@ export default function App() {
           }
           try {
             let res: { ok: boolean; output: string } = { ok: false, output: 'Unsupported desktop tool.' };
-            if (cmd.toolName === 'control_pc_app_and_terminal') {
+            if (cmd.toolName==='start_pc_video') {
+              res = startDesktopVideoRef.current?.(cmd.payload) || {ok:false,output:'Video Studio is not ready.'};
+            } else if (cmd.toolName === 'control_pc_app_and_terminal') {
               const action = String(cmd.payload.action || '');
               const target = String(cmd.payload.target || '');
               if (action === 'run_command') res = await window.mikiDesktop!.runAllowedCommand(target);
@@ -1156,6 +1211,7 @@ export default function App() {
       window.removeEventListener('online', tick);
       document.removeEventListener('visibilitychange', wake);
       heartbeatRef.current = {};
+      pcSnapshotRef.current = {};
       unsubscribe();
     };
   }, [session?.user?.id, runtimePlatform, activePc, pcMode, pushLog, requestOperatorApproval, appendAuditLog]);
@@ -1899,6 +1955,7 @@ export default function App() {
         });
         pushLog(abortCtrl.signal.aborted ? 'INFO' : 'WARN', 'Video Studio', msg);
         pushVideoActivity('render', msg);
+        if (productionRef.current && !abortCtrl.signal.aborted) throw err;
       } finally {
         browserExportAbortRef.current = null;
         narratorRef.current?.finish('video-render');
@@ -1907,9 +1964,9 @@ export default function App() {
     [runtimePlatform, videoEngineStatus, pushLog, pushVideoActivity, announceCompletion]
   );
 
-  const generateAndSave = useCallback(async (spec: VideoProjectSpec) => {
+  const generateAndSave = useCallback(async (spec: VideoProjectSpec, approvedOnDesktop=false) => {
     if (productionRef.current || browserExportAbortRef.current) return;
-    if (spec.motionMode && spec.motionMode!=='slides') {
+    if (!approvedOnDesktop && spec.motionMode && spec.motionMode!=='slides') {
       const owner = spec.motionMode==='dialogue' && (spec.voiceEngine==='local-cloned' || !!spec.recordedSpeech);
       const notice = owner ? 'Local Wan S2V • Owner audio stays on this PC. Gemini script and image charges may apply.' :
         'Gemini Omni 720p • '+spec.durationSec+' seconds. Google may charge for video, images, text and speech. Cancelling may not stop charges for submitted shots.';
@@ -1942,10 +1999,54 @@ export default function App() {
       pushVideoActivity('render', stage);
       pushLog('WARN', 'Video Studio', stage);
       setLastTranscript(stage);
+      setMessages(prev=>[...prev,{id:base.id+'-error',sender:'miki',text:stage,
+        timestamp:formatLogTime(new Date()),mode:'text',modelUsed:'Video Studio'}]);
+      const client=liveClientRef.current;
+      if (client && !client.getMutedByVoice()) {
+        client.sendTextTurn('[STATUS UPDATE. Do not call tools. Say in Bengali that the video failed and details are shown in Video Studio.]');
+      }
     } finally {
       productionRef.current = null;
     }
   }, [handleStartVideoRender, pushLog, pushVideoActivity]);
+
+  const startDesktopVideo = useCallback((payload:Record<string,unknown>) => {
+    if (productionRef.current || browserExportAbortRef.current) return {ok:false,output:'PC-তে আগের ভিডিওর কাজ চলছে।'};
+    const spec = readPcVideo(payload);
+    setVideoSpec(spec);
+    void generateAndSave(spec,true);
+    return {ok:true,output:'PC-তে ভিডিও তৈরির কাজ শুরু হয়েছে। অগ্রগতি জানতে বলুন “পিসিতে ভিডিও কতদূর?”'};
+  }, [generateAndSave]);
+  useEffect(()=>{ startDesktopVideoRef.current=startDesktopVideo; },[startDesktopVideo]);
+
+  const startVideo = useCallback((spec:VideoProjectSpec) => {
+    if (!usePcForVideo || window.mikiDesktop) {
+      void generateAndSave(spec);
+      return productionRef.current ? {ok:true,summary:'ভিডিওর কাজ শুরু হয়েছে। সেভ হলে জানাব।'} :
+        {ok:false,summary:'ভিডিও শুরু হয়নি।'};
+    }
+    const userId=userIdRef.current, targetDevice=activePcRef.current;
+    if (!userId || !isDeviceHeartbeatFresh(pcSnapshotRef.current[targetDevice]?.lastSeenAt)) {
+      return {ok:false,summary:'Windows অ্যাপ খুলে একই অ্যাকাউন্ট দিয়ে লগইন করুন।'};
+    }
+    if (sendingVideoRef.current) return {ok:false,summary:'PC-তে অনুরোধ পাঠানো হচ্ছে।'};
+    try {
+      const payload=pcVideoPayload(spec);
+      readPcVideo(payload);
+      sendingVideoRef.current=true;
+      void enqueueRemoteDeviceCommand({userId,targetDevice,sourcePlatform:runtimePlatform,toolName:'start_pc_video',payload})
+        .then(result=>{
+          if (userIdRef.current!==userId) return;
+          if (!result.ok) throw Error('Could not queue video');
+          pushVideoActivity('preview','PC-তে অনুমতির অপেক্ষায়।');
+        })
+        .catch(()=>{ if(userIdRef.current===userId) setVideoQuestion('PC-তে অনুরোধ পাঠানো যায়নি। সংযোগ পরীক্ষা করুন।'); })
+        .finally(()=>{sendingVideoRef.current=false;});
+      return {ok:true,summary:'PC-তে অনুরোধ পাঠাচ্ছি। Windows অ্যাপে অনুমতি দিলে ভিডিও শুরু হবে।'};
+    } catch (err) {
+      return {ok:false,summary:err instanceof Error ? err.message : 'ভিডিওর তথ্য যাচাই করুন।'};
+    }
+  }, [generateAndSave, usePcForVideo, runtimePlatform, pushVideoActivity]);
 
   const handleApplyVideoCommand = useCallback(
     (commandText: string, create = false): { ok: boolean; summary: string } => {
@@ -1971,8 +2072,9 @@ export default function App() {
         }
         const spec = { ...videoSpecRef.current, ...brief, sourcePath: null, sourceName: null, outputFilename: undefined };
         setVideoSpec(spec);
-        void generateAndSave(spec);
-        return {ok:true, summary: 'গল্প, ছবি ও ভিডিও তৈরি শুরু হয়েছে। সেভ হলে জানাব।'};
+        const outcome=startVideo(spec);
+        if (usePcForVideo || !outcome.ok) setVideoQuestion(outcome.summary);
+        return outcome;
       }
       if (!intent.matched) {
         setActiveSection('video-studio');
@@ -2014,40 +2116,22 @@ export default function App() {
         return { ok: true, summary: `Opening Video Studio and rendering MP4 (${intent.summary})...` };
       }
 
-      // Optional AI storyboard enrichment when online for preview-only requests
       if (intent.topic) {
         const topicForAi = intent.topic;
-        void callCloudFallback(
-          `Write a crisp 4-scene video storyboard ONLY as JSON inside \`\`\`json ... \`\`\` for the topic: "${topicForAi}". Schema: {"title":"...","badgeText":"...","theme":"cyber|emerald|violet|amber","scenes":[{"label":"INTRO","headline":"...","body":"...","visualKind":"hero"},{"label":"DATA","headline":"...","body":"...","accentMetric":"...","accentLabel":"...","visualKind":"stats"},{"label":"POINTS","headline":"...","body":"...","bullets":["...","...","..."],"visualKind":"features"},{"label":"OUTRO","headline":"...","body":"...","visualKind":"cta"}]}. Do NOT include any MIKI avatar or brand unless requested.`,
-          undefined,
-          multiAiRoutingRef.current.general.proxyEndpoint || undefined,
-          { taskRole: 'general' }
-        )
-          .then((res) => {
-            const aiBoard = parseAiStoryboardJson(res.reply);
-            if (!aiBoard) return;
-            setVideoSpec((cur) =>
-              cur.topic === topicForAi
-                ? {
-                    ...cur,
-                    title: aiBoard.title || cur.title,
-                    badgeText: aiBoard.badgeText || cur.badgeText,
-                    theme: aiBoard.theme || cur.theme,
-                    scenes: aiBoard.scenes,
-                  }
-                : cur
-            );
+        void generateStoryboardHybrid(topicForAi,{language:nextSpec.language || 'bn',durationSec:nextSpec.durationSec})
+          .then(board=>{
+            if (board.engine==='offline-template') return pushVideoActivity('code',board.note);
+            if (productionRef.current || videoSpecRef.current.topic!==topicForAi) return;
+            setVideoSpec(cur=>cur.topic===topicForAi ? {...cur,title:board.title,badgeText:board.badgeText,
+              theme:board.theme,scenes:board.scenes} : cur);
             setLastVideoCodeUpdatedAt(Date.now());
-            pushVideoActivity('code', `AI দিয়ে "${topicForAi}" এর কাস্টম সিন স্ক্রিপ্ট আপডেট হয়েছে।`);
-          })
-          .catch(() => {
-            // Keep instant offline topic storyboard
-          });
+            pushVideoActivity('code',board.note);
+          }).catch(()=>pushVideoActivity('code','স্ক্রিপ্ট প্রিভিউ তৈরি হয়নি।'));
       }
 
       return { ok: true, summary: `Updated Video Studio storyboard (${intent.summary}).` };
     },
-    [generateAndSave, handleStartVideoRender, handleCancelVideoRender, pushLog, pushVideoActivity, runtimePlatform]
+    [startVideo, usePcForVideo, handleStartVideoRender, handleCancelVideoRender, pushLog, pushVideoActivity, runtimePlatform]
   );
 
   useEffect(() => {
@@ -2136,6 +2220,7 @@ export default function App() {
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
             `- Create topic videos and relay follow-up answers (agent="app", action="create_video", prompt="exact spoken words only"). Ask the returned questions without guessing. For existing video edits use video_edit.`,
             `- Control Windows PC directly inside .exe: open apps/websites, switch/list windows, read PDF files, create/delete/rename/move/copy folders and files, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock/sleep/shutdown/restart PC, screenshot, live web search, live webpage read, and organize folders (agent="system" or "browser" or "research").`,
+            `- When asked what is running on the PC, what work is in progress, or which apps are open ("পিসিতে কী কী কাজ চলছে", "PC te ki ki kaj cholche"), use run_agent agent="system", action="telemetry", prompt=the exact question. Report only the tool result. Never guess.`,
             `- Check live video render progress %, update download progress %, or PC online status (agent="app", action="status", prompt="the user question"). Always call this whenever Boss asks "koto percent", "progress", "render status", "download status", or "PC online?".`,
             `- Navigate to ANY page or add/edit/delete items on the MIKI interface — Command Center, AI Core, Agents, Tasks, Calendar, Memory, Conversations, Knowledge Base, Tools & Skills, Workflows, Video Studio — AND switch agent AI models live (agent="app", action="navigate"|"agent_edit"|"agent_toggle"|"task_add"|"task_edit"|"task_toggle"|"task_delete"|"calendar_add"|"calendar_delete"|"memory_add"|"memory_delete"|"knowledge_add"|"knowledge_delete"|"tool_toggle"|"workflow_toggle"|"workflow_run"|"model_switch", prompt="exact request"). IMPORTANT: This works directly in the web/desktop UI even WITHOUT a PC connection! Never tell the user you cannot open pages or edit items in the MIKI interface.`,
             `- For long tasks, reassure Boss warmly in Bengali ("বস, কাজটা করছি, একটু সময় লাগছে—সাথেই থাকুন, আর কোনো কাজ থাকলে বলতে পারেন").`,
@@ -2273,6 +2358,13 @@ export default function App() {
           const parsedArgs = parseAgentToolCallArgs(call.args);
           if (!parsedArgs) {
             return { ok: false, error: 'Invalid run_agent arguments.' };
+          }
+          const statusAction = ['status','progress','telemetry','get_telemetry','list_windows','list_processes','pc_activity'].includes(parsedArgs.action);
+          if (isPcActivityQuery(parsedArgs.prompt) ||
+              (statusAction && (parsedArgs.agent==='system' || wantsPcStatus(parsedArgs.prompt,!!window.mikiDesktop,!!activeVideoJobRef.current)))) {
+            const summary = await readPcActivity();
+            if (sessionId !== voiceSessionIdRef.current) return {ok:false,summary:'Session ended.'};
+            return {ok:true,summary};
           }
           if (parsedArgs.agent === 'app' && ['create_video', 'video_edit', 'render_video', 'video'].includes(parsedArgs.action)) {
             return applyVideoCommandRef.current?.(parsedArgs.prompt, parsedArgs.action === 'create_video') ||
@@ -2839,7 +2931,7 @@ export default function App() {
         if (sessionId === voiceSessionIdRef.current) pushLog('WARN', 'Voice Core', 'Live connection failed.');
       });
     },
-    [handleClearPreview, pushLog, stopVoiceSession, upsertPreviewItem]
+    [handleClearPreview, pushLog, stopVoiceSession, upsertPreviewItem, readPcActivity]
   );
 
   const handleQuickLiveFeed = useCallback(
@@ -3647,6 +3739,16 @@ export default function App() {
         },
       ]);
       pushLog('OK', 'MIKI', replyText);
+      return;
+    }
+
+    if (isPcActivityQuery(text) || (detectLiveStatusQuery(text) &&
+        wantsPcStatus(text,!!window.mikiDesktop,!!activeVideoJobRef.current))) {
+      void readPcActivity().then(reply=>{
+        if (userIdRef.current!==uid) return;
+        setMessages(prev=>[...prev,{id:'pc-status-'+Date.now(),sender:'miki',text:reply,
+          timestamp:formatLogTime(new Date()),mode:'text',modelUsed:'MIKI PC Monitor'}]);
+      });
       return;
     }
 
@@ -4701,6 +4803,9 @@ export default function App() {
               spec={videoSpec}
               onChangeSpec={handleChangeVideoSpec}
               engineStatus={videoEngineStatus}
+              pcDestination={runtimePlatform==='desktop-electron' ? undefined : {
+                enabled:usePcForVideo,label:PC_DEVICE_LABELS[activePc],onChange:setUsePcForVideo,
+              }}
               question={videoQuestion}
               onGenerate={(topic) => requireCommandPin('Generate Video', () => {
                 if (videoBriefRef.current) handleApplyVideoCommand(topic,true);
@@ -4708,7 +4813,8 @@ export default function App() {
                   const current = videoSpecRef.current;
                   const changes = topic ? readVideoBrief(topic).brief : {};
                   if (topic && !changes.topic) changes.topic = topic;
-                  void generateAndSave({...current,...changes});
+                  const result=startVideo({...current,...changes});
+                  setVideoQuestion(usePcForVideo || !result.ok ? result.summary : '');
                 }
               })}
               onChooseFolder={() => requireCommandPin('Choose output folder', () => {

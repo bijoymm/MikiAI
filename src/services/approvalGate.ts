@@ -97,6 +97,7 @@ export function classifyDeviceCommandRisk(
     return 'high';
   }
 
+  if (tool === 'start_pc_video') return 'medium';
   if (tool === 'control_pc_app_and_terminal') {
     if (action === 'run_command') return 'medium';
     if (action === 'close_app' || action === 'kill_process') return 'high';

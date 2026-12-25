@@ -71,6 +71,7 @@ contextBridge.exposeInMainWorld('mikiDesktop', {
     getVoiceSampleStatus: () => ipcRenderer.invoke('miki:voice-sample-status'),
     saveVoiceSample: (payload) => ipcRenderer.invoke('miki:voice-save-sample', payload),
     localVoiceTts: (payload) => ipcRenderer.invoke('miki:local-voice-tts', payload),
+    offlineNarration: (payload) => ipcRenderer.invoke('miki:offline-narration', payload),
     localVoiceLock: (payload) => ipcRenderer.invoke('miki:local-voice-lock', payload),
     localOllamaGenerate: (payload) => ipcRenderer.invoke('miki:local-ollama-generate', payload),
     localComfyVideo: (payload) => ipcRenderer.invoke('miki:local-comfy-video', payload),

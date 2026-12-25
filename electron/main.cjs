@@ -969,6 +969,9 @@ function registerIpcHandlers() {
       ? localEngineSupervisor.localVoiceTts(payload)
       : { ok: false, reason: 'unavailable', error: 'Local engine supervisor unavailable.' }
   );
+  guardedHandle('miki:offline-narration', async (_event, payload) =>
+    localEngineSupervisor?.offlineNarration(payload) ?? {ok:false,error:'Offline narration unavailable.'}
+  );
   guardedHandle('miki:local-voice-lock', async (_event, payload) =>
     localEngineSupervisor
       ? localEngineSupervisor.localVoiceLock(payload)

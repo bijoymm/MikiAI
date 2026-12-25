@@ -90,6 +90,7 @@ interface VideoStudioViewProps {
   activityLog?: VideoStudioActivityItem[];
   lastCodeUpdatedAt?: number;
   onGenerate: (topic: string) => void;
+  pcDestination?: {enabled:boolean; label:string; onChange:(enabled:boolean)=>void};
   onChooseFolder: () => void;
   question: string;
   onStartRender: (mode: 'auto' | 'ffmpeg' | 'remotion' | 'browser-webm') => void;
@@ -727,7 +728,7 @@ export function VideoStudioView({
   activeJob,
   activityLog = [],
   lastCodeUpdatedAt = 0,
-  onStartRender, onGenerate, onChooseFolder, question,
+  onStartRender, onGenerate, pcDestination, onChooseFolder, question,
   onCancelRender,
   onPickSourceVideo,
   onRevealOutput,
@@ -1325,6 +1326,12 @@ export function VideoStudioView({
                 <span>{!localEngines?.comfyui.online?'ComfyUI offline':
                   localEngines.comfyui.wan?.[spec.motionMode]?'Local models detected':'Waiting for Wan models'}</span>}
             </div>
+            {pcDestination && <label className="flex items-center gap-2 text-xs text-slate-200">
+              <input type="checkbox" checked={pcDestination.enabled} disabled={isBusy}
+                onChange={event=>pcDestination.onChange(event.currentTarget.checked)}/>
+              <span>Create &amp; save on {pcDestination.label} · Approve on PC before starting. Local AI takes over if Gemini fails.</span>
+            </label>}
+            {isElectron && <p className="text-xs text-slate-400">Gemini first · Automatic local fallback with Ollama, offline speech, ComfyUI and Wan</p>}
             <form onSubmit={handleSubmitCommand} className="flex flex-col sm:flex-row gap-2">
               <input
                 ref={cmdInputRef}
@@ -1347,7 +1354,7 @@ export function VideoStudioView({
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/20 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
               >
                 <Sparkles className={`h-3.5 w-3.5 ${isBusy ? 'animate-pulse' : ''}`} />
-                {isBusy ? 'Generating...' : 'Generate & Save'}
+                {isBusy ? 'Generating...' : pcDestination?.enabled ? 'Send to PC' : 'Generate & Save'}
               </button>
             </form>
 

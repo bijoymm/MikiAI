@@ -1,4 +1,4 @@
-import { getDefaultAdapters, synthesizeVoiceoverHybrid, type HybridAdapters } from './hybridMediaEngine';
+import { localFallback, requestMedia, getDefaultAdapters, synthesizeVoiceoverHybrid, type HybridAdapters } from './hybridMediaEngine';
 import type { VideoScene, VideoProjectSpec } from './videoStudio';
 
 export function divideText(text: string, count: number) {
@@ -53,9 +53,41 @@ function toClip(base64: string) {
   return URL.createObjectURL(new Blob([bytes],{type:'video/mp4'}));
 }
 
+async function playableClip(base64:string, signal:AbortSignal) {
+  const url = toClip(base64);
+  if (typeof document === 'undefined') return url;
+  const video = document.createElement('video');
+  try {
+    await new Promise<void>((resolve,reject) => {
+      const timer = setTimeout(()=>finish(Error('Video decode timed out')),15000);
+      const abort = () => finish(signal.reason);
+      function finish(error?:unknown) {
+        clearTimeout(timer);
+        signal.removeEventListener('abort',abort);
+        video.onloadeddata = video.onerror = null;
+        if (error) reject(error);
+        else resolve();
+      }
+      signal.addEventListener('abort',abort,{once:true});
+      video.onloadeddata = () => finish(video.videoWidth && video.videoHeight ? undefined : Error('No video track'));
+      video.onerror = () => finish(Error('Cannot decode video'));
+      video.muted = true;
+      video.preload = 'auto';
+      video.src = url;
+    });
+    return url;
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+  }
+}
+
 export async function animateShot(scene: VideoScene, spec: VideoProjectSpec,
   imageBase64: string, mimeType: string, signal: AbortSignal, custom: HybridAdapters, recordedPart?:string) {
-  const api = {...getDefaultAdapters(), ...custom};
+  const api = {...getDefaultAdapters(), ...custom, signal};
   const speaking = spec.motionMode==='dialogue';
   const dialogue = speaking ? scene.narration : undefined;
   const localOnly = speaking && (spec.voiceEngine === 'local-cloned' || !!spec.recordedSpeech);
@@ -70,28 +102,18 @@ export async function animateShot(scene: VideoScene, spec: VideoProjectSpec,
   signal.throwIfAborted();
   let reason = localOnly ? 'Owner voice requires local Wan S2V.' : 'Cloud unavailable.';
   if (!localOnly) {
-    let response: Response | undefined;
     try {
-      response = await api.fetchImpl(api.workerBaseUrl.replace(/\/$/,'')+'/video', {
-        method:'POST', signal, headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({...payload,dialogue,language:spec.language || 'bn',approved:true}),
-      });
-    } catch { signal.throwIfAborted(); }
-    if (response) {
-      const data = await response.json().catch(()=>({}));
-      signal.throwIfAborted();
-      if (response.ok && data.videoBase64) {
-        return {videoUrl:toClip(data.videoBase64),clipAudio:speaking,clipProvider:'gemini' as const};
-      }
-      reason = 'Gemini ' + response.status + ' • ' + (data.error || 'Clip unavailable.');
-      if (![404,408,429,500,502,503,504].includes(response.status) ||
-          /safety|blocked|policy|prohibited/i.test(reason)) throw Error(reason);
+      const videoUrl = await requestMedia(api,'video',{...payload,dialogue,language:spec.language || 'bn',approved:true},
+        data=>playableClip(String(data.videoBase64 || ''),signal));
+      return {videoUrl,clipAudio:speaking,clipProvider:'gemini' as const};
+    } catch (err) {
+      reason = localFallback(api,'video',err,api.localComfyVideo && (speaking ? 'Wan Lip Sync' : 'Wan video'));
     }
   }
   if (!api.localComfyVideo) throw Error(reason+' Local Wan is available in the Windows app.');
   let audioBase64 = recordedPart;
   if (dialogue && !recordedPart) {
-    const audio = await synthesizeVoiceoverHybrid(dialogue, {language:spec.language || 'bn',preference:spec.voiceEngine}, custom);
+    const audio = await synthesizeVoiceoverHybrid(dialogue, {language:spec.language || 'bn',preference:spec.voiceEngine}, api);
     if (!audio.ok || !audio.audioBase64) throw Error(reason+' '+audio.note);
     audioBase64=audio.audioBase64;
   }

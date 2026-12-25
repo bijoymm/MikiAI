@@ -20,7 +20,7 @@ export interface VoiceSynthesisResult {
   audioUrl?: string;
   mimeType: string;
   durationSec: number;
-  engine: 'local-xtts-v2' | 'cloud-gemini-tts' | 'none';
+  engine: 'local-xtts-v2' | 'cloud-gemini-tts' | 'local-espeak' | 'none';
   fallbackUsed: boolean;
   note: string;
 }
@@ -48,6 +48,12 @@ export interface ScriptGenerationResult {
 }
 
 export interface HybridAdapters {
+  signal?: AbortSignal;
+  localStages?: Set<MediaStage>;
+  onFallback?: (engine:string, reason:string) => void;
+  offlineNarration?: (payload:{text:string;language:VideoLanguageKey}) => Promise<{
+    ok:boolean;audioBase64?:string;durationSec?:number;error?:string;
+  }>;
   workerBaseUrl?: string;
   fetchImpl?: typeof fetch;
   localVoiceTts?: (payload: {
@@ -68,6 +74,7 @@ export interface HybridAdapters {
     system?: string;
     model?: string;
     json?: boolean;
+    storyboardScenes?: number;
   }) => Promise<{ ok: boolean; text?: string; model?: string; error?: string }>;
   localComfyVideo?: (payload: {
     imageBase64: string; mimeType: string; prompt: string; seconds: number; portrait: boolean; audioBase64?: string;
@@ -93,10 +100,80 @@ export function getDefaultAdapters(): Required<Pick<HybridAdapters, 'workerBaseU
     workerBaseUrl: CLOUD_FALLBACK_ENDPOINT,
     fetchImpl: fetchWithWorkerAuth,
     localVoiceTts: bridge?.localVoiceTts,
+    offlineNarration: bridge?.offlineNarration,
     localOllamaGenerate: bridge?.localOllamaGenerate,
     localComfyImage: bridge?.localComfyImage,
     localComfyVideo: bridge?.localComfyVideo,
   };
+}
+
+type MediaStage = 'script' | 'media' | 'tts' | 'video';
+export class MediaPolicyError extends Error {}
+
+export async function requestMedia<T>(
+  api: ReturnType<typeof getDefaultAdapters>, stage: MediaStage, payload: object,
+  read: (body: Record<string, unknown>) => T | Promise<T>
+): Promise<T> {
+  api.signal?.throwIfAborted();
+  if (api.localStages?.has(stage)) throw Error('Cloud unavailable earlier in this video');
+  const timeout = AbortSignal.timeout(({script:45000,tts:60000,media:100000,video:420000})[stage]);
+  const signal = api.signal ? AbortSignal.any([api.signal, timeout]) : timeout;
+  // The auth client may be refreshing its session before fetch sees the signal.
+  // Bound the entire network operation, including that wait and the response body.
+  let abort!: () => void;
+  const stopped = new Promise<never>((_,reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort',abort,{once:true});
+  });
+  const load = async () => {
+    const response = await api.fetchImpl(api.workerBaseUrl.replace(/\/$/, '')+'/'+stage, {
+      method:'POST', headers:{'Content-Type':'application/json'}, signal, body:JSON.stringify(payload),
+    });
+    return {response,data:await response.json().catch(()=>null)};
+  };
+  const {response,data} = await Promise.race([load(),stopped])
+    .finally(()=>signal.removeEventListener('abort',abort));
+  signal.throwIfAborted();
+  const reason = [typeof data?.error === 'string' ? data.error : data?.error?.message,
+    data?.promptFeedback?.blockReason, data?.candidates?.[0]?.finishReason, data?.reason,
+    data?.message].filter(value=>typeof value==='string').join(' ');
+  if (/safety|policy|prohibited|content filter|blocked content|responsible ai/i.test(reason)) {
+    throw new MediaPolicyError('Gemini safety policy blocked this request.');
+  }
+  if (!response.ok || !data || data.ok === false || data.error || data.promptFeedback?.blockReason) {
+    throw Error('Gemini HTTP '+response.status+(response.ok ? ' (empty or invalid response)' : ''));
+  }
+  return read(data);
+}
+
+export function localFallback(api:HybridAdapters, stage:MediaStage, err:unknown, engine?:string) {
+  api.signal?.throwIfAborted();
+  if (err instanceof MediaPolicyError) throw err;
+  const reason = err instanceof Error ? err.message.slice(0,180) : 'Cloud unavailable';
+  if (engine) {
+    api.localStages?.add(stage);
+    api.onFallback?.(engine, reason);
+  }
+  return reason;
+}
+
+async function validateMedia(base64:unknown, mime:string, kind:'audio'|'image') {
+  if (typeof base64 !== 'string' || !base64.trim()) throw Error('No '+kind+' data received');
+  // Decode before committing to an asset, while its local fallback is still available.
+  if (typeof window !== 'undefined') {
+    const url = 'data:'+mime+';base64,'+base64;
+    if (kind === 'image') {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+    } else {
+      const decoder = new OfflineAudioContext(1,1,24000);
+      const bytes = Uint8Array.from(atob(base64), c=>c.charCodeAt(0));
+      const decoded = await decoder.decodeAudioData(bytes.buffer);
+      if (!decoded.length) throw Error('No playable audio');
+    }
+  }
+  return base64;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -236,52 +313,29 @@ export async function synthesizeVoiceoverHybrid(
   }
 
   try {
-    const resp = await adapters.fetchImpl(`${adapters.workerBaseUrl.replace(/\/$/, '')}/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: cleanText,
-        language: options.language,
-        model: 'gemini-3.8-flash-lite-tts',
-      }),
-    });
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      const audioBase64 = typeof data.audioBase64 === 'string' ? data.audioBase64 : '';
+    const {audioBase64,mimeType,durationSec} = await requestMedia(adapters,'tts',{
+      text:cleanText,language:options.language,model:'gemini-3.8-flash-lite-tts',
+    },async data=>{
       const mimeType = typeof data.mimeType === 'string' ? data.mimeType : 'audio/wav';
-      if (audioBase64) {
-        return {
-          ok: true,
-          audioBase64,
-          audioUrl: `data:${mimeType};base64,${audioBase64}`,
-          mimeType,
-          durationSec: Number(data.durationSec || 0),
-          engine: 'cloud-gemini-tts',
-          fallbackUsed: false,
-          note: 'Cloud Gemini TTS generated.',
-        };
-      }
-    }
+      const audioBase64 = await validateMedia(data.audioBase64,mimeType,'audio');
+      return {audioBase64,mimeType,durationSec:Number(data.durationSec || 0)};
+    });
+    return {ok:true,audioBase64,mimeType,durationSec,audioUrl:'data:'+mimeType+';base64,'+audioBase64,
+      engine:'cloud-gemini-tts',fallbackUsed:false,note:'Cloud Gemini TTS generated.'};
   } catch (err) {
-    const cloudErr = err instanceof Error ? err.message : 'Cloud TTS unreachable';
-    return {
-      ok: false,
-      mimeType: 'audio/wav',
-      durationSec: 0,
-      engine: 'none',
-      fallbackUsed: true,
-      note: `Voice unavailable (local: ${localFailureNote || 'skipped'}; cloud: ${cloudErr}).`,
-    };
+    const reason = localFallback(adapters,'tts',err,adapters.offlineNarration && 'Offline voice');
+    try {
+      const voice = await adapters.offlineNarration?.({text:cleanText,language:options.language});
+      adapters.signal?.throwIfAborted();
+      if (!voice?.ok || !voice.audioBase64) throw Error(voice?.error || 'Open MIKI on Windows for offline narration.');
+      return {ok:true,audioBase64:voice.audioBase64,mimeType:'audio/wav',durationSec:voice.durationSec || 0,
+        audioUrl:'data:audio/wav;base64,'+voice.audioBase64,engine:'local-espeak',fallbackUsed:true,note:reason};
+    } catch (error) {
+      adapters.signal?.throwIfAborted();
+      return {ok:false,mimeType:'audio/wav',durationSec:0,engine:'none',fallbackUsed:true,
+        note:reason+' · '+(error instanceof Error ? error.message : 'Offline voice unavailable')};
+    }
   }
-
-  return {
-    ok: false,
-    mimeType: 'audio/wav',
-    durationSec: 0,
-    engine: 'none',
-    fallbackUsed: true,
-    note: `Voice unavailable (local: ${localFailureNote || 'skipped'}; cloud Worker /tts returned no audio).`,
-  };
 }
 
 /**
@@ -308,40 +362,18 @@ export async function generateSceneVisualHybrid(
   const prompt = selectVisualStylePrompt(scene, options.style);
   let cloudErr = '';
 
-  // 1. Cloud-First: Worker /media -> gemini-3.1-flash-lite-image
   try {
-    const resp = await adapters.fetchImpl(`${adapters.workerBaseUrl.replace(/\/$/, '')}/media`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        kind: 'image',
-        model: 'gemini-3.1-flash-lite-image',
-        prompt,
-        width: options.width ?? 1280,
-        height: options.height ?? 720,
-      }),
-    });
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      const imageBase64 = typeof data.imageBase64 === 'string' ? data.imageBase64 : '';
+    const {imageBase64,mimeType} = await requestMedia(adapters,'media',{
+      kind:'image', model:'gemini-3.1-flash-lite-image',prompt,width:options.width ?? 1280,height:options.height ?? 720,
+    },async data=>{
       const mimeType = typeof data.mimeType === 'string' ? data.mimeType : 'image/png';
-      if (imageBase64) {
-        return {
-          ok: true,
-          imageBase64,
-          imageUrl: `data:${mimeType};base64,${imageBase64}`,
-          mimeType,
-          engine: 'cloud-gemini-image',
-          fallbackUsed: false,
-          note: 'Generated with Gemini Nano Banana 2 Lite.',
-        };
-      }
-      cloudErr = String(data.error || 'Worker /media returned empty image.');
-    } else {
-      cloudErr = `HTTP ${resp.status}`;
-    }
+      const imageBase64 = await validateMedia(data.imageBase64,mimeType,'image');
+      return {imageBase64,mimeType};
+    });
+    return {ok:true,imageBase64,mimeType,imageUrl:'data:'+mimeType+';base64,'+imageBase64,
+      engine:'cloud-gemini-image',fallbackUsed:false,note:'Gemini image generated.'};
   } catch (err) {
-    cloudErr = err instanceof Error ? err.message : 'Cloud /media unreachable';
+    cloudErr = localFallback(adapters,'media',err,adapters.localComfyImage && 'ComfyUI');
   }
 
   // 2. Local ComfyUI with the installed checkpoint
@@ -365,8 +397,10 @@ export async function generateSceneVisualHybrid(
           note: `ComfyUI fallback used (${cloudErr || 'cloud limit'}).`,
         };
       }
-    } catch {
-      // Fall through cleanly
+      cloudErr += ' · ' + (localImg.error || 'No ComfyUI image returned.');
+    } catch (err) {
+      adapters.signal?.throwIfAborted();
+      cloudErr += ' · ' + (err instanceof Error ? err.message : 'ComfyUI unavailable');
     }
   }
 
@@ -404,77 +438,60 @@ export async function generateStoryboardHybrid(
     'You are a video storyboard director. Return ONLY valid JSON with keys: title, badgeText, theme (cyber|emerald|violet|amber), scenes (array of objects with label, headline, body, narration, caption, visualPrompt (detailed original composition, consistent character descriptions and setting across frames), visualKind [hero|stats|features|timeline|cta], optional bullets[], optional accentMetric, optional accentLabel).';
   const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Tell a coherent original story with a beginning, a change and a resolution. Total narration at most ${Math.floor(options.durationSec * 1.8)} words. Write narration and a short caption naturally in ${langLabel}. ${options.direction || ""}`;
 
-  let cloudError = '';
-
-  // 1. Cloud-First: Worker Gemini
+  const parse = (text:string) => {
+    const parsed = parseAiStoryboardJson(text);
+    if (!parsed || parsed.scenes.some(scene=>!(scene.narration || scene.caption || scene.body.trim()))) {
+      throw Error('Invalid or incomplete storyboard');
+    }
+    const scenes = attachNarrationAndCaptions(parsed.scenes, options.language);
+    return {
+      title:parsed.title || topic,subtitle:scenes[0].body,
+      badgeText:parsed.badgeText || topic.toUpperCase().slice(0,20),
+      theme:options.preferredTheme ?? parsed.theme ?? 'cyber',scenes,
+      narrationScript:scenes.map(s=>s.narration || s.caption || s.body).join(' '),
+    };
+  };
+  let cloudError:string;
   try {
-    const resp = await adapters.fetchImpl(`${adapters.workerBaseUrl.replace(/\/$/, '')}/script`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        system: systemPrompt,
-        prompt: userPrompt,
-        json: true,
-      }),
+    const board = await requestMedia(adapters,'script',{model,system:systemPrompt,prompt:userPrompt,json:true}, data=>{
+      const body = data.text || data.reply || data.output_text || data;
+      return parse(typeof body === 'string' ? body : JSON.stringify(body));
     });
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      const text = String(data.text || data.reply || data.output_text || '');
-      const parsed = parseAiStoryboardJson(text);
-      if (parsed && parsed.scenes.length >= 2) {
-        const scenes = attachNarrationAndCaptions(parsed.scenes, options.language);
-        return {
-          title: parsed.title || topic,
-          subtitle: scenes[0].body,
-          badgeText: parsed.badgeText || topic.toUpperCase().slice(0, 20),
-          theme: options.preferredTheme ?? parsed.theme ?? 'cyber',
-          scenes,
-          narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
-          engine: 'cloud-gemini',
-          fallbackUsed: false,
-          note: `Storyboard generated via Cloud ${model}.`,
-        };
-      }
-      cloudError = 'Cloud JSON storyboard malformed';
-    } else {
-      cloudError = `HTTP ${resp.status}`;
-    }
+    return {...board,engine:'cloud-gemini',fallbackUsed:false,note:'Storyboard generated via '+model};
   } catch (err) {
-    cloudError = err instanceof Error ? err.message : 'offline';
+    cloudError = localFallback(adapters,'script',err,adapters.localOllamaGenerate && 'Ollama');
   }
 
-  // 2. Automatic Fallback -> Local Ollama qwen2.5:14b
+  let localError = 'Local Ollama requires the Windows app.';
   if (adapters.localOllamaGenerate) {
-    try {
-      const ollama = await adapters.localOllamaGenerate({
-        model: 'qwen2.5:14b',
-        system: systemPrompt,
-        prompt: userPrompt,
-        json: true,
-      });
-      if (ollama.ok && ollama.text) {
-        const parsed = parseAiStoryboardJson(ollama.text);
-        if (parsed && parsed.scenes.length >= 2) {
-          const scenes = attachNarrationAndCaptions(parsed.scenes, options.language);
-          return {
-            title: parsed.title || topic,
-            subtitle: scenes[0].body,
-            badgeText: parsed.badgeText || topic.toUpperCase().slice(0, 20),
-            theme: options.preferredTheme ?? parsed.theme ?? 'cyber',
-            scenes,
-            narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
-            engine: 'local-ollama-qwen14b',
-            fallbackUsed: true,
-            note: `Local Ollama ${ollama.model || "Qwen 14B"} fallback used (${cloudError}).`,
-          };
+    // Short, constrained JSON avoids the long repeated caption/metadata fields on 14B.
+    const count = Math.min(4,sceneCount);
+    for (const constrained of [true,false]) {
+      adapters.signal?.throwIfAborted();
+      try {
+        const result = await adapters.localOllamaGenerate({
+          model:'qwen2.5:14b',json:true,storyboardScenes:constrained ? count : undefined,
+          system:'Write a clear short story. Output JSON only with title and scenes. Each scene needs one natural '+langLabel+
+            ' narration sentence and a short visualPrompt in English. Keep the same characters. No markup.',
+          prompt:userPrompt.replace(sceneCount+'-scene',count+'-scene')+
+            ' Use at most '+Math.max(3,Math.floor(options.durationSec*1.7/count))+' words per line. '+
+            'Return {"title":"...","scenes":[{"narration":"...","visualPrompt":"..."}]} with '+count+' scenes.',
+        });
+        adapters.signal?.throwIfAborted();
+        if (!result.ok || !result.text) {
+          localError = result.error || 'No Ollama response';
+          if (constrained && /format|schema|token limit|HTTP 400/i.test(localError)) continue;
+          break;
         }
+        return {...parse(result.text),engine:'local-ollama-qwen14b',fallbackUsed:true,
+          note:'Local Ollama '+(result.model || 'Qwen 14B')+' · '+cloudError};
+      } catch (err) {
+        adapters.signal?.throwIfAborted();
+        localError = err instanceof Error ? err.message : 'Ollama unavailable';
+        if (!localError.includes('storyboard')) break;
       }
-    } catch {
-      // Fall through cleanly to offline template
     }
   }
-
   // 3. Always-working structured topic template
   const fallback = buildTopicStoryboard(topic, options.preferredTheme);
   const scenes = attachNarrationAndCaptions(fallback.scenes, options.language);
@@ -484,7 +501,7 @@ export async function generateStoryboardHybrid(
     narrationScript: scenes.map((s) => s.narration || s.caption || s.body).join(' '),
     engine: 'offline-template',
     fallbackUsed: true,
-    note: `Built-in topic storyboard used (cloud: ${cloudError || 'unavailable'}).`,
+    note: 'Cloud · '+cloudError+' | Local · '+localError.slice(0,220),
   };
 }
 
@@ -493,6 +510,8 @@ function attachNarrationAndCaptions(scenes: VideoScene[], language: VideoLanguag
     const caption = s.caption || (language === 'bn' ? s.body || s.headline : `${s.headline}. ${s.body}`.trim());
     return {
       ...s,
+      headline:s.headline === 'Highlight' && s.narration ? s.narration.slice(0,80) : s.headline,
+      body:s.body || (s.narration || '').slice(0,140),
       caption: caption.slice(0, 220),
     };
   });

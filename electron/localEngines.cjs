@@ -36,8 +36,8 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
-function resolveUnpackedScriptPath() {
-  const raw = path.join(__dirname, 'miki_local_ai.py');
+function resolveUnpackedScriptPath(name = 'miki_local_ai.py') {
+  const raw = path.join(__dirname, name);
   const unpacked = raw.includes('app.asar') ? raw.replace('app.asar', 'app.asar.unpacked') : raw;
   if (fs.existsSync(unpacked)) return unpacked;
   if (fs.existsSync(raw)) return raw;
@@ -445,6 +445,30 @@ function createLocalEngineSupervisor() {
     }
   }
 
+  // A separate, stock synthesizer. No sample, voice identity or network access.
+  function offlineNarration(payload) {
+    const python = findPythonExecutable();
+    const file = resolveUnpackedScriptPath('offline_narration.py');
+    const text = String(payload?.text || '').trim();
+    const language = payload?.language === 'en' ? 'en' : 'bn';
+    if (!python || !file || !text || text.length > 4000) {
+      return Promise.resolve({ok:false,error:'Offline speech needs Python and 1–4000 characters.'});
+    }
+    return new Promise(resolve => {
+      const child = require('node:child_process').execFile(python, ['-I','-B',file],
+        {windowsHide:true, shell:false, encoding:'buffer', maxBuffer:32*1024*1024, timeout:60000},
+        (error, wav) => {
+          if (error || wav.length <= 44 || wav.toString('ascii',0,4)!=='RIFF') {
+            resolve({ok:false,error:'Offline speech unavailable. Install espeakng-loader in the MIKI Python environment.'});
+          } else {
+            resolve({ok:true,audioBase64:wav.toString('base64'),mimeType:'audio/wav',durationSec:(wav.length-44)/(2*wav.readUInt32LE(24))});
+          }
+        });
+      child.stdin.on('error', () => resolve({ok:false,error:'Offline speech input failed.'}));
+      child.stdin.end(JSON.stringify({text, language}));
+    });
+  }
+
   async function localOllamaGenerate(payload) {
     try {
       let model = String(payload?.model || 'qwen2.5:14b').trim();
@@ -458,7 +482,22 @@ function createLocalEngineSupervisor() {
         system: payload?.system ? String(payload.system) : undefined,
         stream: false,
       };
-      if (payload?.json) {body.format = 'json';body.keep_alive=0;}
+      if (payload?.json) {
+        body.format = 'json';
+        body.keep_alive = 0; // release VRAM for ComfyUI
+        const count = payload.storyboardScenes;
+        if (Number.isInteger(count) && count >= 2 && count <= 8) {
+          const line = {type:'string',minLength:1};
+          body.format = {
+            type:'object', additionalProperties:false, required:['title','scenes'],
+            properties:{title:line,scenes:{type:'array',minItems:count,maxItems:count,items:{
+              type:'object',additionalProperties:false,required:['narration','visualPrompt'],
+              properties:{narration:line,visualPrompt:line},
+            }}},
+          };
+          body.options = {temperature:0.45,num_ctx:4096,num_predict:160+count*180};
+        }
+      }
       const res = await fetchWithTimeout(
         `${OLLAMA_URL}/api/generate`,
         {
@@ -472,6 +511,7 @@ function createLocalEngineSupervisor() {
       if (!res.ok || !data.response) {
         return { ok: false, error: data.error || `Ollama returned HTTP ${res.status}` };
       }
+      if (data.done_reason === 'length') return { ok:false, error:'Ollama response reached its token limit.' };
       return { ok: true, text: String(data.response), model };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Local Ollama unavailable.' };
@@ -513,6 +553,7 @@ function createLocalEngineSupervisor() {
         if (!histRes.ok) continue;
         const hist = await histRes.json();
         const entry = hist[promptId];
+        if (entry?.status?.status_str === 'error') return {ok:false,error:'ComfyUI image generation failed. Check GPU memory and checkpoint.'};
         const outputs = entry?.outputs;
         if (!outputs) continue;
         for (const nodeOut of Object.values(outputs)) {
@@ -605,6 +646,7 @@ function createLocalEngineSupervisor() {
     getVoiceSampleStatus,
     saveVoiceSample,
     localVoiceTts,
+    offlineNarration,
     localVoiceLock,
     localOllamaGenerate,
     localComfyGenerateImage,
