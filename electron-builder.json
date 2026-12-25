@@ -10,7 +10,9 @@
     "src/remotion/**/*",
     "src/services/videoStudio.ts",
     "package.json",
-    "electron-builder.json"
+    "electron-builder.json",
+    "!**/.env*",
+    "!**/*~"
   ],
   "asarUnpack": [
     "**/node_modules/@ffmpeg-installer/**",
