@@ -11,6 +11,7 @@
     "src/services/videoStudio.ts",
     "package.json",
     "electron-builder.json",
+    "!node_modules/@capacitor/android{,/**/*}",
     "!**/.env*",
     "!**/*~"
   ],
@@ -22,6 +23,7 @@
     "src/services/videoStudio.ts",
     "electron/miki_local_ai.py"
   ],
+  "afterPack": "./scripts/check-windows-package.cjs",
   "win": {
     "icon": "electron/assets/icon.ico",
     "target": [
@@ -31,6 +33,7 @@
     "verifyUpdateCodeSignature": false
   },
   "nsis": {
+    "include": "scripts/windows-update.nsh",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "deleteAppDataOnUninstall": false,
