@@ -427,6 +427,7 @@ export default function App() {
   const [bridgeUrlOverrides, setBridgeUrlOverrides] = useState<Partial<PcBridgeUrls>>(() =>
     loadBridgeUrlOverrides()
   );
+  const [remoteStatus, setRemoteStatus] = useState('');
   const [localPcOnline, setLocalPcOnline] = useState(
     () => typeof window !== 'undefined' && Boolean(window.mikiDesktop)
   );
@@ -902,6 +903,9 @@ export default function App() {
     if (runtimePlatform !== 'desktop-electron' || !window.mikiDesktop) return;
     let disposed = false;
 
+    const uid = session?.user.id;
+    let publishing = false;
+    setRemoteStatus(uid ? 'Connecting to phone…' : 'Sign in to connect a phone');
     const pollDesktop = async () => {
       try {
         const snap = await window.mikiDesktop!.getTelemetry();
@@ -928,8 +932,8 @@ export default function App() {
             typeof snap.gpuUtilPercent === 'number' ? snap.gpuUtilPercent : prev.gpuUtilPercent,
           gpuTempC: typeof snap.gpuTempC === 'number' ? snap.gpuTempC : prev.gpuTempC,
         }));
-        const uid = userIdRef.current;
-        if (uid && isSupabaseConfigured) {
+        if (uid && uid === userIdRef.current && isSupabaseConfigured && !publishing) {
+          publishing = true;
           void publishDeviceHeartbeat({
             userId: uid,
             deviceId: activePc,
@@ -940,8 +944,15 @@ export default function App() {
               ramPercent: snap.ramPercent,
               diskPercent: snap.diskPercent,
               uptimeSeconds: snap.uptimeSeconds,
+              gpuUtilPercent: snap.gpuUtilPercent,
             },
-          });
+          }).then(result=>{
+            if (disposed) return;
+            setRemoteStatus(result.ok ? PC_DEVICE_LABELS[activePc]+' · Phone link available'
+              : result.missingSchema ? 'PC link tables missing' : 'PC link unavailable · Check account access');
+          }).catch(()=>{
+            if (!disposed) setRemoteStatus('PC link offline · Retrying');
+          }).finally(()=>{publishing=false;});
         }
       } catch {
         if (!disposed) { electronDesktopOnlineRef.current = false; setLocalPcOnline(false); }
@@ -949,18 +960,24 @@ export default function App() {
     };
 
     void pollDesktop();
-    const timer = window.setInterval(() => {
-      void pollDesktop();
-    }, 15_000);
+    const timer = window.setInterval(pollDesktop, 15_000);
+    window.addEventListener('online',pollDesktop);
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      window.removeEventListener('online',pollDesktop);
     };
-  }, [runtimePlatform, activePc]);
+  }, [runtimePlatform, activePc, session?.user.id]);
 
   useEffect(() => {
     const uid = session?.user?.id;
-    if (!uid || !isSupabaseConfigured) return;
+    if (!uid || !isSupabaseConfigured) {
+      if (runtimePlatform !== 'desktop-electron' && !bridgeHandleRef.current) {
+        setLocalPcOnline(false);
+        setRemoteStatus('Sign in on this device and in the Windows app');
+      }
+      return;
+    }
 
     let disposed = false;
     const heartbeat = (hb: import('./services/deviceBridge').DeviceHeartbeatRow) => {
@@ -974,11 +991,13 @@ export default function App() {
         setActivePc(hb.deviceId);
       }
       setLocalPcOnline(true);
+      setRemoteStatus(PC_DEVICE_LABELS[hb.deviceId]+' · Connected via Supabase');
       const data = hb.telemetry;
       if (data && typeof data.cpuPercent === 'number') {
         setTelemetry(prev => ({
           ...prev, cpuPercent: Number(data.cpuPercent), ramPercent: Number(data.ramPercent ?? prev.ramPercent),
           diskPercent: Number(data.diskPercent ?? prev.diskPercent),
+          gpuUtilPercent: Number(data.gpuUtilPercent ?? prev.gpuUtilPercent),
         }));
       }
     };
@@ -987,7 +1006,13 @@ export default function App() {
       const res = await fetchDeviceHeartbeats(uid);
       if (disposed || bridgeHandleRef.current) return;
       if (res.ok) res.heartbeats.forEach(heartbeat);
-      setLocalPcOnline(isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current]));
+      const connected = isDeviceHeartbeatFresh(heartbeatRef.current[activePcRef.current]);
+      setLocalPcOnline(connected);
+      if (!connected) {
+        const target = pcMode === 'auto' ? 'PC' : PC_DEVICE_LABELS[pcMode];
+        setRemoteStatus(!res.ok ? (res.missingSchema ? 'PC link tables missing' : 'Check connection and account access')
+          : target+' offline · Open the Windows app and sign in');
+      }
     };
     const inFlight = new Set<string>();
     const onCommand = (cmd: import('./services/deviceBridge').DeviceCommandRow, eventType: 'INSERT' | 'UPDATE') => {
@@ -1111,13 +1136,25 @@ export default function App() {
       const queued = await pendingCommands(uid, activePc);
       if (!disposed && queued.length) onCommand(queued[0], 'INSERT');
     };
-    const tick = () => void refresh().catch(() => pushLog('WARN','Remote PC','Status refresh failed.'));
+    let polling=false;
+    const tick = () => {
+      if (disposed || polling) return;
+      polling=true;
+      void refresh().catch(() => {
+        if (!disposed) pushLog('WARN','Remote PC','Status refresh failed.');
+      }).finally(()=>{polling=false;});
+    };
+    const wake = () => { if (!document.hidden) tick(); };
     tick();
     const timer = window.setInterval(tick, 12000);
+    window.addEventListener('online', tick);
+    document.addEventListener('visibilitychange', wake);
 
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      window.removeEventListener('online', tick);
+      document.removeEventListener('visibilitychange', wake);
       heartbeatRef.current = {};
       unsubscribe();
     };
@@ -1323,6 +1360,8 @@ export default function App() {
             'MIKI',
             `${PC_DEVICE_LABELS[nextOnlineDevice]} Online (Live) — auto-connected.`
           );
+        } else if (isAnyOnline && !desktopNativeOnline) {
+          pushLog('OK', 'Remote PC', PC_DEVICE_LABELS[activePcRef.current]+' online via Supabase.');
         } else if (desktopNativeOnline) {
           pushLog(
             'OK',
@@ -1435,6 +1474,11 @@ export default function App() {
     setVoiceState('idle');
     setLastTranscript('');
   }, [clearVoiceTimers]);
+
+  // A disconnected session must not restart after sign-out or failed verification.
+  useEffect(()=>{
+    if (!session && liveClientRef.current) stopVoiceSession();
+  },[session,stopVoiceSession]);
 
   // Cleanup active Gemini Live audio session on unmount
   useEffect(() => {
@@ -4262,6 +4306,7 @@ export default function App() {
         >
           {activeSection==='command-center' && !detailed &&
             <WorkspaceHome design={design} telemetry={telemetry} online={localPcOnline} logs={logs}
+              remoteStatus={bridgeHandleRef.current ? 'Connected via PC bridge' : remoteStatus}
               voice={voiceState} toggleMic={handleToggleVoice} send={handleSendMessage} navigate={setActiveSection}
               tasks={openTaskCount} recent={activeTaskLabels[0]} job={activeVideoJob?.stage}/>}
           {activeSection === 'command-center' && detailed ? (

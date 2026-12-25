@@ -580,6 +580,11 @@ export class GeminiLiveAudioClient {
   private currentOutputLevel = 0;
   private nextPlayTime = 0;
   private stopped = false;
+  private ready = false;
+  private attempts = 0;
+  private connectedAt = 0;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private setupTimer?: ReturnType<typeof setTimeout>;
   private isMutedByVoice = false;
   private currentState: VoiceState = 'idle';
   private nearZeroSinceMs: number | null = null;
@@ -596,7 +601,7 @@ export class GeminiLiveAudioClient {
   private mutePending = false;
   private interruptedUntilMs = 0;
 
-  constructor(callbacks: GeminiLiveSessionCallbacks) {
+  constructor(callbacks: GeminiLiveSessionCallbacks, private readonly accessToken = getWorkerAccessToken) {
     this.callbacks = callbacks;
   }
 
@@ -606,7 +611,7 @@ export class GeminiLiveAudioClient {
    */
   public sendTextTurn(text: string): boolean {
     const trimmed = typeof text === 'string' ? text.trim() : '';
-    if (!trimmed || this.stopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!trimmed || this.stopped || !this.ready || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       console.warn('[MIKI Live] Cannot send text turn — socket not open or empty text.');
       return false;
     }
@@ -750,7 +755,7 @@ export class GeminiLiveAudioClient {
   async start(): Promise<void> {
     if (this.stopped) return;
 
-    const token = await getWorkerAccessToken().catch(() => '');
+    const token = await this.accessToken().catch(() => '');
     if (this.stopped) return;
     if (!token) {
       this.callbacks.onError?.('Sign in to use Gemini Live voice.');
@@ -829,7 +834,36 @@ export class GeminiLiveAudioClient {
       });
     }
 
-    // 3. Connect WebSocket to Gemini Live proxy
+    this.connect(token);
+  }
+
+  // Keep the same microphone, playback queue and mute state through a short outage.
+  // Do not replay audio or tool calls when a new connection is established.
+  private reconnect(code: number) {
+    clearTimeout(this.setupTimer);
+    this.ws = null;
+    if (this.ready && Date.now()-this.connectedAt >= 30000) this.attempts = 0;
+    this.ready = false;
+    this.recentInputWindow = '';
+    if (this.stopped) return;
+    if (![1000,1001,1005,1006,1011,1012,1013].includes(code) || this.attempts>=4) {
+      this.callbacks.onError?.(code===1008 ? 'Live session denied. Check operator sign-in.' : 'Live session ended. Please reconnect.');
+      this.stop();
+      return;
+    }
+    this.setState('thinking');
+    const delay=750 * 2**this.attempts++;
+    this.callbacks.onStatusLog?.('INFO', 'Restoring live voice ('+this.attempts+'/4)…');
+    this.retryTimer=setTimeout(async()=>{
+      if (this.stopped) return;
+      const token=await this.accessToken().catch(()=>'');
+      if (this.stopped) return;
+      if (!token) return this.reconnect(1008);
+      this.connect(token);
+    },delay);
+  }
+
+  private connect(token: string) {
     const wsUrl = buildGeminiLiveWsUrl(this.callbacks.voiceGender);
     const voiceLabel = VOICE_NAME_BY_GENDER[this.callbacks.voiceGender];
 
@@ -837,18 +871,21 @@ export class GeminiLiveAudioClient {
     try {
       ws = new WebSocket(wsUrl);
     } catch {
-      this.callbacks.onError?.('Unable to open Gemini Live Audio WebSocket.');
-      this.stop();
+      this.reconnect(1011);
       return;
     }
 
     if (this.stopped) { ws.close(); return; }
     this.ws = ws;
+    this.setupTimer = setTimeout(()=>{
+      if (this.stopped || this.ready || this.ws!==ws) return;
+      ws.close(4000, 'Setup timed out');
+      this.reconnect(1011);
+    },25000);
 
     ws.onopen = () => {
       if (!this.stopped && this.ws === ws) ws.send(JSON.stringify({ type: 'auth', token }));
     };
-    let ready = false;
     const startSession = () => {
       if (this.stopped || this.ws !== ws) return;
       const trackLabel = this.micStream?.getAudioTracks?.()[0]?.label || 'Default Mic';
@@ -886,16 +923,18 @@ export class GeminiLiveAudioClient {
           // Ignore context seeding failure
         }
       }
-      this.startMicStreaming(ws);
+      if (!this.processor) this.startMicStreaming();
       this.setState('listening');
     };
 
     ws.onmessage = (event: MessageEvent) => {
       if (this.stopped || this.ws !== ws) return;
-      if (!ready && typeof event.data === 'string') {
+      if (!this.ready && typeof event.data === 'string') {
         try {
           if (JSON.parse(event.data)?.setupComplete) {
-            ready = true;
+            clearTimeout(this.setupTimer);
+            this.ready = true;
+            this.connectedAt = Date.now();
             startSession();
           }
         } catch { /* Ignore non-JSON status frames. */ }
@@ -912,16 +951,15 @@ export class GeminiLiveAudioClient {
     };
 
     ws.onclose = (event: CloseEvent) => {
-      if (this.stopped) return;
+      if (this.stopped || this.ws !== ws) return;
       const summary = `close (code=${event.code}, reason=${event.reason || 'none'}, wasClean=${event.wasClean})`;
       console.warn(`[MIKI Live] ${summary}`);
       this.callbacks.onStatusLog?.('WARN', `Live socket ${summary}`);
-      this.cleanup();
-      this.callbacks.onClose?.();
+      this.reconnect(event.code);
     };
   }
 
-  private startMicStreaming(ws: WebSocket) {
+  private startMicStreaming() {
     if (!this.inputCtx || !this.micStream) return;
 
     if (this.inputCtx.state === 'suspended') {
@@ -939,7 +977,8 @@ export class GeminiLiveAudioClient {
 
     this.processor.onaudioprocess = (event: AudioProcessingEvent) => {
       // Never block outgoing audio on turnComplete or isMutedByVoice
-      if (this.stopped || ws.readyState !== WebSocket.OPEN) return;
+      const ws = this.ws;
+      if (this.stopped || !this.ready || !ws || ws.readyState !== WebSocket.OPEN) return;
 
       if (this.inputCtx && this.inputCtx.state === 'suspended') {
         void this.inputCtx.resume().catch(() => {
@@ -1029,6 +1068,7 @@ export class GeminiLiveAudioClient {
   }
 
   private async handleIncomingFrame(raw: unknown) {
+    const socket = this.ws;
     let textPayload: unknown = raw;
     if (typeof Blob !== 'undefined' && raw instanceof Blob) {
       try {
@@ -1040,6 +1080,7 @@ export class GeminiLiveAudioClient {
       textPayload = new TextDecoder().decode(new Uint8Array(raw));
     }
 
+    if (this.stopped || this.ws !== socket) return;
     const parsed = parseLiveServerMessage(textPayload);
     if (!parsed) return;
 
@@ -1157,10 +1198,11 @@ export class GeminiLiveAudioClient {
 
   private async handleToolCalls(calls: ParsedLiveToolCall[]) {
     if (!this.callbacks.onToolCall || this.stopped) return;
+    const socket = this.ws;
     const responses: LiveToolResponseItem[] = [];
 
     for (const call of calls) {
-      if (this.stopped) return;
+      if (this.stopped || this.ws !== socket) return;
       try {
         const response = await this.callbacks.onToolCall(call);
         responses.push({
@@ -1181,7 +1223,7 @@ export class GeminiLiveAudioClient {
     }
 
     if (
-      this.stopped ||
+      this.stopped || !this.ready || this.ws !== socket ||
       !this.ws ||
       this.ws.readyState !== WebSocket.OPEN ||
       responses.length === 0
@@ -1287,6 +1329,9 @@ export class GeminiLiveAudioClient {
 
   private cleanup() {
     this.stopped = true;
+    this.ready = false;
+    clearTimeout(this.retryTimer);
+    clearTimeout(this.setupTimer);
     this.stopQueuedPlayback();
 
     if (this.processor) {

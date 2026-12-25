@@ -6,7 +6,6 @@ import {
   ChevronDown,
   Moon,
   PanelLeftClose,
-  PanelLeftOpen,
   Check,
   Cpu,
   Database,
@@ -93,18 +92,55 @@ export function Sidebar({
   localPcOnline = false,
 }: SidebarProps) {
   const isVoiceActive = voiceState !== 'idle';
-  const [quickOpen, setQuickOpen] = useState(false);
-  const [llmOpen, setLlmOpen] = useState(false);
-
+  const [submenu,setSubmenu] = useState<'quick'|'models'|null>(null);
   const {open,design} = useAvatar();
   const [compact,setCompact]=useState(()=>localStorage.getItem('miki.rail')==='compact');
   const rail=useRef<HTMLElement>(null);
+  const timer=useRef<number | undefined>(undefined);
   const slim=compact && !mobileOpen;
-  const close=()=>{ if (mobileOpen) onCloseMobile?.(); };
-  const toggleRail=()=>{
-    localStorage.setItem('miki.rail', compact?'full':'compact');
-    setCompact(!compact);
+  const cancelHide=()=>window.clearTimeout(timer.current);
+  const resizeRail=(next:boolean)=>{
+    cancelHide();
+    setSubmenu(null);
+    setCompact(next);
+    localStorage.setItem('miki.rail',next?'compact':'full');
   };
+  const close=()=>{
+    setSubmenu(null);
+    if (mobileOpen) onCloseMobile?.();
+    else resizeRail(true);
+  };
+  const leave=()=>{
+    cancelHide();
+    if (!mobileOpen && !slim) timer.current=window.setTimeout(()=>{
+      if (!rail.current?.matches(':hover') && !rail.current?.querySelector(':focus-visible')) resizeRail(true);
+    },450);
+  };
+  useEffect(()=>{
+    setSubmenu(null);
+    return cancelHide;
+  },[mobileOpen,activeSection]);
+  useEffect(()=>{
+    if (mobileOpen || slim) return;
+    const outside=(event:Event)=>{
+      if (!rail.current?.contains(event.target as Node)) resizeRail(true);
+    };
+    const escape=(event:KeyboardEvent)=>{
+      if (event.key==='Escape') {
+        resizeRail(true);
+        rail.current?.querySelector<HTMLButtonElement>('.rail-brand button')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown',outside);
+    document.addEventListener('focusin',outside);
+    document.addEventListener('keydown',escape);
+    return ()=>{
+      cancelHide();
+      document.removeEventListener('pointerdown',outside);
+      document.removeEventListener('focusin',outside);
+      document.removeEventListener('keydown',escape);
+    };
+  },[slim,mobileOpen]);
   useEffect(()=>{
     if(!mobileOpen) return;
     const from=document.activeElement;
@@ -131,13 +167,15 @@ export function Sidebar({
     };
   },[mobileOpen,onCloseMobile]);
 
-  const disclosure=(title:string,Icon:typeof Zap,expanded:boolean,toggle:(open:boolean)=>void)=>
-    <button className="rail-link" title={title} aria-label={title} aria-expanded={!slim && expanded}
+  const disclosure=(title:string,Icon:typeof Zap,name:'quick'|'models')=>
+    <button className="rail-link" title={title} aria-label={title} aria-expanded={!slim && submenu===name}
       onClick={e=>{
-        if (slim) toggleRail();
-        toggle(slim || !expanded);
+        if (slim) resizeRail(false);
+        setSubmenu(submenu===name ? null : name);
         const button=e.currentTarget;
-        requestAnimationFrame(()=>button.nextElementSibling?.scrollIntoView({block:'nearest'}));
+        requestAnimationFrame(()=>{
+          if(button.nextElementSibling?.classList.contains('rail-options')) button.nextElementSibling.scrollIntoView({block:'nearest'});
+        });
       }}>
       <Icon/><span>{title}</span><ChevronDown className="rail-arrow"/>
     </button>;
@@ -145,12 +183,13 @@ export function Sidebar({
   return <>
     {mobileOpen && <div className="rail-backdrop" onClick={close}/>}
     <aside className="app-rail" data-open={mobileOpen} data-slim={slim} ref={rail}
+      onMouseEnter={cancelHide} onMouseLeave={leave}
       role={mobileOpen?'dialog':undefined} aria-modal={mobileOpen || undefined} aria-label="MIKI navigation">
       <div className="rail-brand">
         {!slim && <><img src="./brand/miki-logo-mark.png" alt=""/><strong>MIKI <span>AI</span></strong></>}
         {mobileOpen ? <button className="rail-close" aria-label="Close navigation" onClick={close}><X/></button> :
-          <button aria-label={slim?'Expand sidebar':'Collapse sidebar'} title={slim?'Expand sidebar':'Collapse sidebar'} onClick={toggleRail}>
-            {slim?<PanelLeftOpen/>:<PanelLeftClose/>}
+          <button aria-label={slim?'Expand sidebar':'Collapse sidebar'} title={slim?'Expand sidebar':'Collapse sidebar'} onClick={()=>resizeRail(!compact)}>
+            {slim?<img src="./brand/miki-logo-mark.png" alt="MIKI"/>:<PanelLeftClose/>}
           </button>}
       </div>
       <nav aria-label="Main navigation">
@@ -168,8 +207,8 @@ export function Sidebar({
           })}
         </div>)}
         <div className="rail-extras">
-          {onRunQuickCommand && disclosure('Quick commands',Zap,quickOpen,setQuickOpen)}
-          {!slim && quickOpen && onRunQuickCommand && <div className="rail-options">
+          {onRunQuickCommand && disclosure('Quick commands',Zap,'quick')}
+          {!slim && submenu==='quick' && onRunQuickCommand && <div className="rail-options">
             {QUICK_COMMANDS.map(cmd=>{
               const Icon=CMD_ICONS[cmd.id];
               const disabled=Boolean(cmd.requiresLocalPc && !localPcOnline);
@@ -180,8 +219,8 @@ export function Sidebar({
               </button>;
             })}
           </div>}
-          {onSelectPrimaryProvider && providers.length>0 && disclosure('AI models',Sparkles,llmOpen,setLlmOpen)}
-          {!slim && llmOpen && onSelectPrimaryProvider && <div className="rail-options">
+          {onSelectPrimaryProvider && providers.length>0 && disclosure('AI models',Sparkles,'models')}
+          {!slim && submenu==='models' && onSelectPrimaryProvider && <div className="rail-options">
             {providers.map(p=><button key={p.id} aria-pressed={p.isPrimary}
               title={p.name+' · '+(p.roleLabel || p.host)+' · '+p.status}
               onClick={()=>{close();onSelectPrimaryProvider(p.id);}}>
@@ -192,7 +231,7 @@ export function Sidebar({
         </div>
       </nav>
       <div className="rail-bottom">
-        <button className="rail-link" title="Focus mode" aria-label="Focus mode" aria-pressed={focusMode} onClick={onToggleFocusMode}>
+        <button className="rail-link" title="Focus mode" aria-label="Focus mode" aria-pressed={focusMode} onClick={()=>{onToggleFocusMode();close();}}>
           <Moon/><span>Focus mode</span><i/>
         </button>
         <div className="rail-profile">

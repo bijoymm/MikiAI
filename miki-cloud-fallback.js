@@ -123,10 +123,19 @@ function openLiveSession(url, env) {
       if (!await isOperator("Bearer " + message.token, env)) return stop(1008, "Sign in as operator");
       if (state === "closed") return;
       const endpoint = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-      const res = await fetch(endpoint, {
-        headers: { Upgrade: "websocket", "x-goog-api-key": env.GEMINI_API_KEY },
-        redirect: "manual", signal: AbortSignal.timeout(10000),
-      });
+      // An AbortSignal remains attached to the upgraded socket in workerd.
+      // Limit the handshake only. The existing setup timer covers setupComplete.
+      const controller = new AbortController();
+      const handshakeTimer = setTimeout(() => controller.abort(), 10000);
+      let res;
+      try {
+        res = await fetch(endpoint, {
+          headers: { Upgrade: "websocket", "x-goog-api-key": env.GEMINI_API_KEY },
+          redirect: "manual", signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(handshakeTimer);
+      }
       if (res.status !== 101) return stop(1011, "Gemini Live unavailable");
       upstream = res.webSocket;
       if (!upstream) return stop(1011, "Gemini Live unavailable");
@@ -144,7 +153,11 @@ function openLiveSession(url, env) {
         } catch { stop(1011, "Invalid upstream frame"); }
       });
       upstream.addEventListener("error", () => stop(1011, "Gemini Live failed"));
-      upstream.addEventListener("close", () => stop(1000, "Gemini Live closed"));
+      upstream.addEventListener("close", event => {
+        // Report the class of failure without forwarding upstream error text or secrets.
+        const code = [1000, 1001, 1008, 1009, 1012, 1013].includes(event.code) ? event.code : 1011;
+        stop(code, "Gemini Live closed");
+      });
       upstream.send(JSON.stringify({ setup: {
         model: "models/" + (env.GEMINI_LIVE_MODEL || "gemini-4-live"),
         generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } },

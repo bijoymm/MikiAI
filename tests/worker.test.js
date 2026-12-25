@@ -32,6 +32,7 @@ test('Live voice authenticates before setup and only forwards session frames aft
     globalThis.Response = original;
     browser.listeners.close?.();
   });
+  t.mock.timers.enable({apis:['setTimeout']});
   const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (String(url).includes('/auth/v1/user')) return original.json({ id: 'owner' });
     assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY);
@@ -48,6 +49,9 @@ test('Live voice authenticates before setup and only forwards session frames aft
   assert.equal(setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Charon');
   assert.equal(setup.tools[0].functionDeclarations[0].name, 'run_agent');
   upstream.receive({ setupComplete: {} });
+  t.mock.timers.tick(25000);
+  assert.equal(upstream.readyState,1);
+  assert.equal(fetch.mock.calls[1].arguments[1].signal.aborted,false);
   assert.deepEqual(browser.sent, [{ setupComplete: {} }]);
   const input = { realtimeInput: { text: 'hello' } };
   await browser.receive(input);

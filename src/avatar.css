@@ -257,3 +257,8 @@ footer[aria-label="Voice command dock"]>div>button:nth-child(2)[aria-pressed=fal
   [data-design] header.sticky .w-10{width:32px}
   [data-design] header.sticky button[aria-label="Edit Operator profile"]{padding-right:0}
 }
+
+.app-rail[data-slim=true] .rail-brand button{width:46px;height:46px;border-radius:14px}
+.rail-brand button img{width:34px;filter:drop-shadow(0 2px 7px #775aff3b)}
+
+.pc-link-status{color:var(--sub);font-size:12px;line-height:1.45;margin:-3px 0 8px;overflow-wrap:anywhere}

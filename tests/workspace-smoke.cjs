@@ -29,12 +29,29 @@ app.whenReady().then(async()=>{
     if(width>=1024) {
       await click('[aria-label="Collapse sidebar"]');
       assert.equal(await run("document.querySelector('.app-rail').dataset.slim"),'true');
+      assert.ok(await run("document.querySelector('.rail-brand img').naturalWidth>0"));
       await snap('compact');
+      await click('[aria-label="Expand sidebar"]');
+      await click('[aria-label="Quick commands"]');
+      await click('[aria-label="AI models"]');
+      assert.equal(await run('document.querySelectorAll(".rail-options").length'),1);
+      await run("document.querySelector('main').dispatchEvent(new Event('pointerdown',{bubbles:true}))");
+      await wait();
+      assert.equal(await run("document.querySelector('.app-rail').dataset.slim"),'true');
+      assert.equal(await run('document.querySelectorAll(".rail-options").length'),0);
+      await click('[aria-label="Quick commands"]');
+      await click('.app-rail [aria-label="Command Center"]');
+      assert.equal(await run("document.querySelector('.app-rail').dataset.slim"),'true');
       await click('[aria-label="Expand sidebar"]');
     } else {
       await click('[aria-label="Open navigation menu"]');
       await snap('drawer');
+      await click('[aria-label="Quick commands"]');
       await click('.rail-close');
+      await click('[aria-label="Open navigation menu"]');
+      assert.equal(await run("document.querySelectorAll('.rail-options').length"),0);
+      await click('.app-rail [aria-label="Command Center"]');
+      assert.equal(await run("document.querySelector('.app-rail').dataset.open"),'false');
     }
     for(const label of ['Bloom','Atlas','Pulse']){
       await run('document.querySelector("[data-name='+label+']").click()');

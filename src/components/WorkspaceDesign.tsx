@@ -30,11 +30,12 @@ export function DesignBar({design,select,detailed,toggle}:{
 }
 
 interface Props {
+  remoteStatus?:string;
   design:Design; telemetry:SystemTelemetry; online:boolean; logs:IntelligenceLog[];
   voice:VoiceState; toggleMic:()=>void; send:(message:string)=>void; navigate:(section:NavSection)=>void;
   tasks:number; recent?:string; job?:string;
 }
-export function WorkspaceHome({design,telemetry,online,logs,voice,toggleMic,send,navigate,tasks,recent,job}:Props) {
+export function WorkspaceHome({design,remoteStatus,telemetry,online,logs,voice,toggleMic,send,navigate,tasks,recent,job}:Props) {
   const [input,setInput]=useState('');
   const active=voice!=='idle';
   const links: [NavSection,LucideIcon,string,string][]=[
@@ -66,6 +67,7 @@ export function WorkspaceHome({design,telemetry,online,logs,voice,toggleMic,send
       </button>)}</div>
     <section className="work-machine">
       <h2><Monitor size={17}/> PC status <small>{online?'Connected':'Offline'}</small></h2>
+      {remoteStatus && <p role="status" className="pc-link-status">{remoteStatus}</p>}
       {([['CPU',telemetry.cpuPercent],['Memory',telemetry.ramPercent],['GPU',telemetry.gpuUtilPercent]] as const).map(([name,value])=>
         <div key={name}><span>{name}</span><progress value={online?value:0} max={100}/><b>{online?Math.round(value)+'%':'—'}</b></div>)}
     </section>
