@@ -81,7 +81,9 @@ async function isOperator(authorization, env) {
     if (endpoint.protocol !== "https:") return false;
     const res = await fetch(endpoint, {
       headers: { Authorization: authorization, apikey: env.SUPABASE_ANON_KEY },
-      redirect: "error", signal: AbortSignal.timeout(6000),
+      // Workers before 2026-12-22 reject redirect: "error" before sending the request.
+      // Never forward the bearer token. Only a successful response can authorize the operator.
+      redirect: "manual", signal: AbortSignal.timeout(6000),
     });
     return res.ok && (await res.json()).id === env.MIKI_OPERATOR_ID;
   } catch {
@@ -123,8 +125,9 @@ function openLiveSession(url, env) {
       const endpoint = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
       const res = await fetch(endpoint, {
         headers: { Upgrade: "websocket", "x-goog-api-key": env.GEMINI_API_KEY },
-        redirect: "error", signal: AbortSignal.timeout(10000),
+        redirect: "manual", signal: AbortSignal.timeout(10000),
       });
+      if (res.status !== 101) return stop(1011, "Gemini Live unavailable");
       upstream = res.webSocket;
       if (!upstream) return stop(1011, "Gemini Live unavailable");
       upstream.accept();

@@ -36,7 +36,8 @@ test('Live voice authenticates before setup and only forwards session frames aft
     if (String(url).includes('/auth/v1/user')) return original.json({ id: 'owner' });
     assert.equal(init.headers['x-goog-api-key'], env.GEMINI_API_KEY);
     assert.equal(init.headers.Authorization, undefined);
-    return { webSocket: upstream };
+    assert.equal(init.redirect, 'manual');
+    return { status: 101, webSocket: upstream };
   });
   const req = new Request('https://worker.example.test/live?voice=Charon', { headers: { Upgrade: 'websocket' } });
   assert.equal((await worker.fetch(req, env)).status, 101);
@@ -97,10 +98,22 @@ test('operator verification allows only the configured Supabase subject', async 
   t.mock.method(globalThis,'fetch',async (url,init) => {
     assert.equal(String(url),env.SUPABASE_URL+'/auth/v1/user');
     assert.equal(init.headers.apikey, env.SUPABASE_ANON_KEY);
+    assert.equal(init.redirect, 'manual');
     return Response.json({id:init.headers.Authorization === 'Bearer ok' ? 'owner' : 'guest'});
   });
   assert.equal((await check('guest')).status,401);
   assert.deepEqual(await (await check('ok')).json(),{id:'owner'});
+});
+
+test('operator lookup refuses a redirect without sending credentials to another host', async t => {
+  const lookup = t.mock.method(globalThis, 'fetch', async () =>
+    Response.redirect('https://untrusted.example.test/user', 302));
+  const response = await worker.fetch(request('/operator', 'test-only'), env);
+  assert.equal(response.status, 401);
+  assert.equal(lookup.mock.callCount(), 1);
+  const [url, init] = lookup.mock.calls[0].arguments;
+  assert.equal(String(url), env.SUPABASE_URL + '/auth/v1/user');
+  assert.equal(init.redirect, 'manual');
 });
 
 test('Omni route requires a session, approval and 3–15 seconds, never forwards supplied raw audio',async t=>{
