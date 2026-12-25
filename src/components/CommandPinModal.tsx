@@ -1,3 +1,4 @@
+import { MikiAvatar } from './MikiAvatar';
 import { KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -127,11 +128,7 @@ export function CommandPinModal({
         </button>
 
         <div className="flex flex-col items-center text-center">
-          <img
-            src="./brand/miki-logo-mark.png"
-            alt="MIKI AI"
-            className="mb-2 h-8 w-auto drop-shadow-[0_0_14px_rgba(56,189,248,0.3)]"
-          />
+          <div className="auth-avatar"><MikiAvatar/></div>
           <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-sky-400/40 bg-sky-500/12 text-sky-300 shadow-[0_0_24px_rgba(56,189,248,0.22)]">
             {mode === 'setup' ? <ShieldCheck className="h-5 w-5" /> : mode === 'change' ? <KeyRound className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
           </div>

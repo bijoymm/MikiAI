@@ -1,3 +1,4 @@
+import { AvatarButton } from './MikiAvatar';
 import {
   Activity,
   Bot,
@@ -60,8 +61,8 @@ export function MobileCommandCenter({
       {/* System Health Hero + AI Core Status */}
       <section className="miki-panel rounded-2xl p-5 flex items-center justify-between gap-4">
         <div className="space-y-1.5 min-w-0">
-          <div className="text-[11px] font-mono uppercase tracking-wider text-sky-300">
-            MIKI AI Core
+          <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-sky-300">
+            <AvatarButton/> MIKI AI Core
           </div>
           <h2 className="text-lg font-semibold text-slate-50 leading-tight">
             Online & Optimal

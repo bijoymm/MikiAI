@@ -20,10 +20,6 @@
   background-size:28px 28px;
 }
 [data-design] :is(aside,header.sticky){background:var(--rail);border-color:color-mix(in srgb,var(--rail),white 13%)}
-[data-design] aside nav button {padding-block:9px;border-radius:calc(var(--curve)*.6)}
-[data-design] aside nav button[aria-current=page]{background:var(--tint);color:var(--button);border-color:transparent;box-shadow:none}
-[data-design] aside nav button[aria-current=page] * {color:inherit}
-[data-design=Atlas] aside nav button[aria-current=page]{background:#fff5d8;color:#124135}
 [data-design=Atlas] main:not(:has(.work-home)) {background:#0f2925}
 [data-design=Atlas] .miki-panel {background:#14352f}
 [data-design=Bloom] .miki-panel {background:#191727}
@@ -35,16 +31,12 @@
 .design-bar>div{border:1px solid var(--line);background:var(--card);padding:3px;border-radius:var(--curve)}
 .design-bar button,.miki-motion button{padding:7px 13px;border-radius:var(--curve);font-weight:600}
 .design-bar button[aria-pressed=true],.miki-motion button[aria-pressed=true]{color:var(--button);background:var(--tint)}
-.design-bar i{width:9px;height:9px;background:#a781f5;border-radius:50%;box-shadow:0 0 0 1px #fff6}
-.design-bar [data-name=Atlas] i {background:#df995d}
-.design-bar [data-name=Pulse] i {background:#11b79b}
 .miki-motion{flex-wrap:wrap;font-size:12px}
 .miki-motion button{border:1px solid #ffffff24}
 .miki-motion span{font-size:11px;color:#abbcca;margin-left:6px}
 .work-home{color:var(--ink);margin:0 auto;max-width:1520px;display:grid;gap:16px;grid-template-columns:minmax(0,2fr) minmax(260px,3fr);grid-template-areas:"hero hero" "links links" "pc logs";padding-bottom:60px}
 .work-home section,.work-shortcuts button {min-width:0;background:var(--card);border:1px solid var(--line);border-radius:var(--curve)}
 .work-home .work-hero{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;grid-area:hero;position:relative;isolation:isolate;overflow:hidden;min-height:clamp(270px,33vh,440px);padding:clamp(24px,3vw,54px);background:linear-gradient(114deg,#241e36,#37255a 68%,#292149)}
-.signature{position:absolute;right:0;width:53%;height:108%;z-index:-1;top:-4%;color:var(--tint);overflow:visible}
 .work-tag,.work-home time{font:600 11px/1.4 var(--font-mono);letter-spacing:.12em;color:var(--sub)}
 .work-tag{text-transform:uppercase;color:var(--tint)}
 .work-home h1{max-width:13em;line-height:1.07;font-weight:600;letter-spacing:-.045em;font-size:clamp(32px,3.2vw,68px);margin:12px 0 22px;text-wrap:balance}
@@ -85,14 +77,12 @@
 .work-recent p time{margin-left:auto;flex:none;letter-spacing:.02em;font-weight:400}
 [data-design=Atlas] .work-home {grid-template-areas:"hero links" "logs pc";grid-template-columns:minmax(0,2fr) minmax(235px,1fr);gap:22px}
 [data-design=Atlas] .work-hero {background:#e8ede1;justify-content:space-between;min-height:390px}
-[data-design=Atlas] .signature {width:74%;height:auto;bottom:0;top:auto}
 [data-design=Atlas] .work-home h1{font:normal clamp(42px,4.5vw,84px)/1 Georgia,serif;letter-spacing:-.05em}
 [data-design=Atlas] .work-shortcuts{grid-template-columns:1fr;gap:9px}
 [data-design=Atlas] .work-shortcuts button{padding-block:13px}
 [data-design=Atlas] .work-ask {width:90%}
 [data-design=Pulse] .work-home {grid-template-areas:"hero pc" "hero logs" "links links";grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:12px}
 [data-design=Pulse] .work-hero{background:linear-gradient(140deg,#0b181e,#102d2d);justify-content:space-between}
-[data-design=Pulse] .signature{width:75%;height:70%;top:13%;opacity:.66}
 [data-design=Pulse] .work-home :is(h1,h2,strong){font-family:var(--font-mono);letter-spacing:-.05em}
 [data-design=Pulse] .work-ask{width:100%}
 @media(max-width:1200px){
@@ -107,7 +97,6 @@
   [data-design] .work-home{grid-template-areas:"hero hero" "links links" "pc logs";grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:12px}
   [data-design] .work-shortcuts{grid-template-columns:repeat(2,minmax(0,1fr))}
   [data-design=Atlas] .work-hero{min-height:300px}
-  [data-design=Pulse] .signature{width:60%}
   [data-design] header.sticky>div:first-child>div{display:none}
   [data-design] header.sticky>div:last-child{min-width:0}
 }
@@ -123,8 +112,6 @@
   [data-design] header.sticky .w-10{width:34px;height:36px}
   [data-design] .work-hero{padding:22px 17px;min-height:298px}
   [data-design] .work-home h1{font-size:32px;max-width:7em}
-  [data-design] .signature{width:79%;right:-17%;height:75%;top:4%}
-  [data-design=Atlas] .signature{right:0;top:auto;height:auto;width:87%}
   [data-design=Atlas] .work-ask,.work-ask {width:100%;padding-left:12px}
   .work-ask input{font-size:14px}
   [data-design] .work-shortcuts{gap:9px}

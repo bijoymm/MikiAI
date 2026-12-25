@@ -5,7 +5,8 @@ import { CLOUD_FALLBACK_ENDPOINT as operatorWorker } from './services/workerClie
 import type { Session } from '@supabase/supabase-js';
 import { Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AiCoreVisualizer } from './components/AiCoreVisualizer';
+import { AvatarStage, useAvatarStage } from './components/AiCoreVisualizer';
+import { AvatarContext } from './components/MikiAvatar';
 import {
   CommandCenterView,
   type CommandCenterLayoutId,
@@ -513,7 +514,8 @@ export default function App() {
   const executeUiCommandRef = useRef<((rawText: string) => { handled: boolean; ok: boolean; summary: string }) | null>(null);
   const [videoActivityLog, setVideoActivityLog] = useState<VideoStudioActivityItem[]>([]);
   const [lastVideoCodeUpdatedAt, setLastVideoCodeUpdatedAt] = useState<number>(0);
-  const [videoAvatarFullscreenOpen, setVideoAvatarFullscreenOpen] = useState(false);
+  const avatar = useAvatarStage();
+  const closeMobileMenu = useCallback(()=>setMobileMenuOpen(false),[]);
 
   // Command PIN Gate (disabled by default — Boss can enable anytime in Profile settings)
   const [pinLockEnabled, setPinLockEnabled] = useState<boolean>(() => isCommandPinEnabled());
@@ -4159,6 +4161,7 @@ export default function App() {
   // Commands remain locked behind the user's salted SHA-256 Command PIN.
 
   return (
+    <AvatarContext.Provider value={{design,state:voiceState,muted:isMutedByVoice,level:voiceOutputLevel,open:avatar.open}}>
     <div data-design={design} className="min-h-screen lg:h-screen lg:overflow-hidden w-full miki-grid-bg text-slate-100 flex">
       {showLogin && !session && (
         <div role="dialog" aria-label="Operator sign in" aria-modal="true" className="fixed inset-0 z-[150] overflow-auto bg-[#060D1A]">
@@ -4186,7 +4189,7 @@ export default function App() {
         }}
         openTaskCount={openTaskCount}
         mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
+        onCloseMobile={closeMobileMenu}
         isMutedByVoice={isMutedByVoice}
         providers={providers}
         onSelectPrimaryProvider={handleSelectPrimaryProvider}
@@ -4295,8 +4298,6 @@ export default function App() {
                 telemetry={telemetry}
                 primaryModel={primaryProvider?.name}
                 isMutedByVoice={isMutedByVoice}
-                voiceGender={voiceGender}
-                voiceOutputLevel={voiceOutputLevel}
                 activeVideoJob={activeVideoJob}
                 activeTaskLabels={activeTaskLabels}
                 latestPreviewItem={latestPreviewItem}
@@ -4311,7 +4312,6 @@ export default function App() {
                 onNavigate={setActiveSection}
                 onToggleVoice={handleToggleVoice}
                 onStopSpeaking={handleStopSpeaking}
-                onSelectVoiceGender={handleSelectVoiceGender}
                 onSendMessage={handleSendMessage}
                 onSelectHistoryItem={setLatestPreviewItem}
                 onQuickFetchNews={() => {
@@ -4348,13 +4348,8 @@ export default function App() {
           {activeSection === 'ai-core' ? (
             <AiCoreView
               voiceState={voiceState}
-              onSetVoiceState={(next) => {
-                if (next === 'idle') {
-                  stopVoiceSession();
-                } else {
-                  setVoiceState(next);
-                }
-              }}
+              onToggleVoice={handleToggleVoice}
+              onStopSpeaking={handleStopSpeaking}
               providers={providers}
               onSelectPrimary={handleSelectPrimaryProvider}
               focusMode={focusMode}
@@ -4371,7 +4366,6 @@ export default function App() {
               isProbingProviders={isProbingProviders}
               probeResults={probeResults}
               usageEntries={modelUsage}
-              outputLevel={voiceOutputLevel}
               multiAiRouting={multiAiRouting}
               onUpdateMultiAiRoute={handleUpdateMultiAiRoute}
             />
@@ -4701,7 +4695,7 @@ export default function App() {
                   handleApplyVideoCommand(commandText, !parseVideoCommandIntent(commandText).matched);
                 });
               }}
-              onOpenAvatarFullscreen={() => setVideoAvatarFullscreenOpen(true)}
+              onOpenAvatarFullscreen={avatar.open}
               onLogActivity={(kind, text) => pushVideoActivity(kind, text)}
             />
           ) : null}
@@ -4870,8 +4864,11 @@ export default function App() {
           </div>
         ) : null}
 
-        {videoAvatarFullscreenOpen ? (
-          <AiCoreVisualizer
+        {avatar.visible ? (
+          <AvatarStage
+            select={setDesign}
+            transcript={lastTranscript}
+            protectedDialogOpen={commandPinModalOpen || (showLogin && !session) || voiceLockModalOpen}
             voiceState={voiceState}
             primaryModel={primaryProvider?.name}
             onActivateVoice={handleToggleVoice}
@@ -4879,14 +4876,12 @@ export default function App() {
             isMutedByVoice={isMutedByVoice}
             voiceGender={voiceGender}
             onSelectVoiceGender={handleSelectVoiceGender}
-            outputLevel={voiceOutputLevel}
             agents={agents}
             activeVideoJob={activeVideoJob}
             activeTaskLabels={activeTaskLabels}
-            startFullscreen
-            onExitFullscreen={() => setVideoAvatarFullscreenOpen(false)}
+            onExitFullscreen={avatar.close}
             onOpenVideoStudio={() => {
-              setVideoAvatarFullscreenOpen(false);
+              avatar.close();
               setActiveSection('video-studio');
             }}
           />
@@ -5141,7 +5136,7 @@ export default function App() {
       />
 
       {/* Sticky Mobile Bottom Nav on secondary views too */}
-      {activeSection !== 'command-center' ? (
+      {activeSection !== 'command-center' || !detailed ? (
         <MobileBottomNav
           activeSection={activeSection}
           voiceState={voiceState}
@@ -5151,5 +5146,6 @@ export default function App() {
         />
       ) : null}
     </div>
+    </AvatarContext.Provider>
   );
 }

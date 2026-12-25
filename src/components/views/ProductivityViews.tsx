@@ -1,3 +1,4 @@
+import { MikiAvatar } from '../MikiAvatar';
 import { Check, CheckCircle2, Circle, Copy, Download, Eye, Mail, Plus, Send, Trash2, X } from 'lucide-react';
 import { FormEvent, useState } from 'react';
 import { buildEmlDraft } from '../../services/mailDraft';
@@ -606,6 +607,7 @@ export function ConversationsView({
               }`}
             >
               <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                {isMiki && <MikiAvatar small/>}
                 <span className="font-semibold text-slate-300">
                   {isMiki ? 'MIKI' : 'Operator'}
                 </span>

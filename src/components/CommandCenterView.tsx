@@ -59,8 +59,6 @@ interface CommandCenterViewProps {
   telemetry: SystemTelemetry;
   primaryModel?: string;
   isMutedByVoice: boolean;
-  voiceGender: 'female' | 'male';
-  voiceOutputLevel: number;
   activeVideoJob: VideoRenderJob | null;
   activeTaskLabels: string[];
   latestPreviewItem: PreviewItem | null;
@@ -75,7 +73,6 @@ interface CommandCenterViewProps {
   onNavigate: (section: NavSection) => void;
   onToggleVoice: () => void;
   onStopSpeaking?: () => void;
-  onSelectVoiceGender: (gender: 'female' | 'male') => void;
   onSendMessage: (text: string) => void;
   onSelectHistoryItem: (item: PreviewItem) => void;
   onQuickFetchNews: () => void;
@@ -183,8 +180,6 @@ export function CommandCenterView(props: CommandCenterViewProps) {
     telemetry,
     primaryModel,
     isMutedByVoice,
-    voiceGender,
-    voiceOutputLevel,
     activeVideoJob,
     activeTaskLabels,
     latestPreviewItem,
@@ -199,7 +194,6 @@ export function CommandCenterView(props: CommandCenterViewProps) {
     onNavigate,
     onToggleVoice,
     onStopSpeaking,
-    onSelectVoiceGender,
     onSendMessage,
     onSelectHistoryItem,
     onQuickFetchNews,
@@ -295,9 +289,6 @@ export function CommandCenterView(props: CommandCenterViewProps) {
                 onActivateVoice={onToggleVoice}
                 onStopSpeaking={onStopSpeaking}
                 isMutedByVoice={isMutedByVoice}
-                voiceGender={voiceGender}
-                onSelectVoiceGender={onSelectVoiceGender}
-                outputLevel={voiceOutputLevel}
                 agents={agents}
                 activeVideoJob={activeVideoJob}
                 activeTaskLabels={activeTaskLabels}
@@ -393,9 +384,6 @@ export function CommandCenterView(props: CommandCenterViewProps) {
                     onActivateVoice={onToggleVoice}
                     onStopSpeaking={onStopSpeaking}
                     isMutedByVoice={isMutedByVoice}
-                    voiceGender={voiceGender}
-                    onSelectVoiceGender={onSelectVoiceGender}
-                    outputLevel={voiceOutputLevel}
                     agents={agents}
                     activeVideoJob={activeVideoJob}
                     activeTaskLabels={activeTaskLabels}
@@ -519,9 +507,6 @@ export function CommandCenterView(props: CommandCenterViewProps) {
               onActivateVoice={onToggleVoice}
               onStopSpeaking={onStopSpeaking}
               isMutedByVoice={isMutedByVoice}
-              voiceGender={voiceGender}
-              onSelectVoiceGender={onSelectVoiceGender}
-              outputLevel={voiceOutputLevel}
               agents={agents}
               activeVideoJob={activeVideoJob}
               activeTaskLabels={activeTaskLabels}

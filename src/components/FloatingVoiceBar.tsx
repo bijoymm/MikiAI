@@ -1,3 +1,4 @@
+import { AvatarButton } from './MikiAvatar';
 import { Mic, Shield, ShieldCheck, Square, Users, VolumeX } from 'lucide-react';
 import {
   type MikiVoiceGender,
@@ -46,6 +47,7 @@ export function FloatingVoiceBar({
       className="hidden lg:flex shrink-0 items-center justify-center border-t border-sky-400/20 bg-[#0A1324]/92 px-6 py-2 backdrop-blur-xl"
     >
       <div className="flex items-center gap-4 rounded-full border border-sky-400/35 bg-[#060D1A]/85 py-1.5 pl-1.5 pr-4 shadow-[0_8px_24px_-8px_rgba(2,6,23,0.85),0_0_18px_rgba(56,189,248,0.14)]">
+        <AvatarButton/>
         <button
           type="button"
           onClick={onToggleVoice}

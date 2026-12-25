@@ -1,3 +1,4 @@
+import { AvatarButton } from './MikiAvatar';
 import {
   Bot,
   Check,
@@ -332,10 +333,7 @@ export function LivePreviewPanel({
 
         {!item ? (
           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-3">
-            <div className="relative flex h-12 w-12 items-center justify-center rounded-full border border-sky-400/30 bg-sky-500/8">
-              <span className="h-3 w-3 rounded-full bg-sky-400/75 shadow-[0_0_16px_rgba(56,189,248,0.85)]" />
-              <span className="absolute inset-0 rounded-full border border-dashed border-sky-400/30 animate-miki-spin" />
-            </div>
+            <AvatarButton/>
             <div className="font-mono text-[11px] uppercase tracking-[0.26em] text-sky-300/80">
               Standby
             </div>

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Activity, Bot, Layers, Plug, Power, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   BRIDGE_CONNECTIONS,
@@ -27,7 +28,8 @@ import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
 interface AiCoreViewProps {
   voiceState: VoiceState;
-  onSetVoiceState: (next: VoiceState) => void;
+  onToggleVoice: () => void;
+  onStopSpeaking: () => void;
   providers: LlmProvider[];
   onSelectPrimary: (id: string) => void;
   focusMode: boolean;
@@ -42,7 +44,6 @@ interface AiCoreViewProps {
   isProbingProviders?: boolean;
   probeResults?: ProviderProbeResult[];
   usageEntries?: ModelUsageEntry[];
-  outputLevel?: number;
   multiAiRouting?: MultiAiRoutingMap;
   onUpdateMultiAiRoute?: (
     role: MultiAiTaskRole,
@@ -54,7 +55,8 @@ const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking']
 
 export function AiCoreView({
   voiceState,
-  onSetVoiceState,
+  onToggleVoice,
+  onStopSpeaking,
   providers,
   onSelectPrimary,
   focusMode,
@@ -69,10 +71,14 @@ export function AiCoreView({
   isProbingProviders = false,
   probeResults = [],
   usageEntries = [],
-  outputLevel = 0,
   multiAiRouting = DEFAULT_MULTI_AI_ROUTING,
   onUpdateMultiAiRoute,
 }: AiCoreViewProps) {
+  const [preview,setPreview] = useState<VoiceState>('idle');
+  useEffect(()=>{
+    if (voiceState!=='idle') setPreview('idle');
+  },[voiceState]);
+  const shown = voiceState==='idle' ? preview : voiceState;
   const primary = providers.find((p) => p.isPrimary) ?? providers[0];
   const usageSummary = summarizeModelUsage(usageEntries);
 
@@ -84,13 +90,9 @@ export function AiCoreView({
             voiceState={voiceState}
             primaryModel={primary.name}
             isMutedByVoice={isMutedByVoice}
-            voiceGender={voiceGender}
-            onSelectVoiceGender={onSelectVoiceGender}
-            outputLevel={outputLevel}
-            onActivateVoice={() => {
-              const idx = VOICE_STATES.indexOf(voiceState);
-              onSetVoiceState(VOICE_STATES[(idx + 1) % VOICE_STATES.length]);
-            }}
+            preview={shown!==voiceState ? shown : undefined}
+            onStopSpeaking={onStopSpeaking}
+            onActivateVoice={()=>{setPreview('idle');onToggleVoice();}}
           />
         </div>
 
@@ -113,9 +115,11 @@ export function AiCoreView({
                 <button
                   key={st}
                   type="button"
-                  onClick={() => onSetVoiceState(st)}
+                  disabled={voiceState!=='idle'}
+                  aria-pressed={st===shown}
+                  onClick={() => setPreview(st)}
                   className={`rounded-xl border px-3 py-2 text-xs font-semibold capitalize transition-colors ${
-                    voiceState === st
+                    shown === st
                       ? 'border-sky-400/60 bg-sky-400/18 text-sky-200'
                       : 'border-sky-400/18 bg-[#0A1324]/70 text-slate-400 hover:text-slate-100'
                   }`}

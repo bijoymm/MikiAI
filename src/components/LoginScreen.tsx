@@ -1,3 +1,4 @@
+import { MikiAvatar } from './MikiAvatar';
 import {
   AlertCircle,
   Eye,
@@ -75,11 +76,7 @@ export function LoginScreen({operatorError}: {operatorError?: string}) {
       <div className="relative w-full max-w-md miki-panel rounded-2xl border border-sky-400/25 p-7 sm:p-8 shadow-[0_24px_80px_rgba(2,8,23,0.85)]">
         {/* Top Brand Emblem */}
         <div className="flex flex-col items-center text-center mb-7">
-          <img
-            src="./brand/miki-logo-mark.png"
-            alt="MIKI AI Logo"
-            className="mb-3 h-14 w-auto drop-shadow-[0_0_24px_rgba(56,189,248,0.35)]"
-          />
+          <div className="auth-avatar"><MikiAvatar/></div>
           <img
             src="./brand/miki-wordmark-dark.png"
             alt="MIKI AI Assistant"

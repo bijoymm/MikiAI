@@ -1,4 +1,4 @@
-param([switch]$SkipWebBuild, [switch]$PrepareOnly)
+param([switch]$SkipWebBuild, [switch]$PrepareOnly, [switch]$IsolatedBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -36,10 +36,17 @@ if (!$env:MIKI_ANDROID_KEYSTORE) {
     if ($LASTEXITCODE) { throw 'Android signing key generation failed' }
   }
 }
+$outputDirectory = Join-Path $root 'android\app\build'
+$gradleOptions = @()
+if ($IsolatedBuild) {
+  $outputDirectory = Join-Path ([IO.Path]::GetTempPath()) ('miki-build-' + [Guid]::NewGuid().ToString('N'))
+  $gradleOptions += "-PmikiBuildDir=$outputDirectory"
+  Write-Host "Using isolated Android build directory $outputDirectory"
+}
 Push-Location android
 try {
   $task = if ($PrepareOnly) { ':app:assembleDebug' } else { ':app:assembleRelease' }
-  & .\gradlew.bat --no-daemon --max-workers=3 --console=plain $task
+  & .\gradlew.bat --no-daemon --max-workers=3 --console=plain @gradleOptions $task
   if ($LASTEXITCODE) { throw 'Gradle failed' }
 } finally {
   Pop-Location
@@ -50,7 +57,7 @@ if ($PrepareOnly) { return }
 $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
 $apk = "release\MIKI-AI-$ver.apk"
 $buildTools = Get-ChildItem "$env:ANDROID_HOME\build-tools" -Directory | Sort-Object Name -Descending | Select-Object -First 1
-$artifact = 'android\app\build\outputs\apk\release\app-release.apk'
+$artifact = Join-Path $outputDirectory 'outputs\apk\release\app-release.apk'
 & "$($buildTools.FullName)\apksigner.bat" verify --verbose --print-certs $artifact
 if ($LASTEXITCODE) { throw 'APK signature invalid' }
 Copy-Item -LiteralPath $artifact -Destination $apk

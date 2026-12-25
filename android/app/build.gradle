@@ -1,5 +1,10 @@
 apply plugin: 'com.android.application'
 
+// An isolated release directory avoids reusing intermediates locked by Windows sync clients.
+if (providers.gradleProperty('mikiBuildDir').isPresent()) {
+    layout.buildDirectory.set(file(providers.gradleProperty('mikiBuildDir').get()))
+}
+
 def pkg = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json'))
 def semver = pkg.version.tokenize('-')[0].tokenize('.').collect { it.toInteger() }
 def appBuildCode = semver[0] * 10000000 + semver[1] * 100000 + semver[2]

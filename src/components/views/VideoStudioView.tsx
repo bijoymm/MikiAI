@@ -1,3 +1,4 @@
+import { MikiAvatar } from '../MikiAvatar';
 import {Capacitor} from '@capacitor/core';
 import { Player } from '@remotion/player';
 import {
@@ -1222,9 +1223,10 @@ export function VideoStudioView({
             <button
               type="button"
               onClick={onOpenAvatarFullscreen}
+              aria-label="Open studio avatar fullscreen"
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/60 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:border-violet-400/50 hover:text-violet-100 transition-colors cursor-pointer"
             >
-              <Maximize2 className="h-3 w-3" />
+              <MikiAvatar small/>
               Avatar
             </button>
           ) : null}

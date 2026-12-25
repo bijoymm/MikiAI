@@ -37,15 +37,28 @@ jobs:
       channel: ${{ steps.info.outputs.channel }}
       prerelease: ${{ steps.info.outputs.prerelease }}
       should_publish: ${{ steps.info.outputs.should_publish }}
+      already_published: ${{ steps.info.outputs.already_published }}
       tag: ${{ steps.info.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
       - id: info
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
+            # Publishing a prepared draft also pushes its tag. Preserve the signed
+            # installers and matching updater metadata uploaded with that release.
+            if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+              PREPARED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and any(.assets[]; .name == "update-manifest.json")) | .tag_name')
+              if grep -Fxq -- "$TAG" <<< "$PREPARED"; then
+                echo "already_published=true" >> "$GITHUB_OUTPUT"
+                echo "Release $TAG already contains update metadata. Keeping the published files."
+              fi
+            fi
             VERSION="${TAG#v}"
             if [[ "${VERSION}" == *"-beta"* || "${VERSION}" == *"-alpha"* || "${VERSION}" == *"-rc"* ]]; then
               CHANNEL="beta"
@@ -71,6 +84,7 @@ jobs:
   build-windows:
     name: Build Windows Installer (.exe)
     needs: meta
+    if: needs.meta.outputs.already_published != 'true'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -179,6 +193,7 @@ jobs:
   build-android:
     name: Build Signed Android APK
     needs: meta
+    if: needs.meta.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
