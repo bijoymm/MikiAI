@@ -1,4 +1,4 @@
-param([string]$Root = 'F:\MIKI-Models', [string]$Comfy = 'D:\Comfy\Comfy\ComfyUI')
+param([string]$Root = 'D:\MIKI-Models', [string]$Comfy = 'D:\Comfy\Comfy\ComfyUI', [switch]$VerifyOnly)
 $ErrorActionPreference = 'Stop'
 $repo = 'https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/5df3a4a3ed0628002308022198249dbbbd045d09/split_files'
 $files = @(
@@ -10,10 +10,33 @@ $files = @(
   'diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors 16394832474 140e75af5534ac3d91e710d9df756f7032addd64b341ba2c1c70e3e6da9aa216'
 )
 if (!(Test-Path (Join-Path $Comfy 'main.py'))) { throw 'Set -Comfy to the ComfyUI installation.' }
+$yaml = Join-Path $Comfy 'extra_model_paths.yaml'
+# Respect the model location written by earlier versions of this installer.
+if (Test-Path -LiteralPath $yaml) {
+  $config = [IO.File]::ReadAllText($yaml)
+  if ($config -match '(?m)^miki_wan:[ \t]*\r?\n[ \t]+base_path:[ \t]*([A-Za-z]:[\\/][^\r\n#]+)') {
+    $configured = [IO.Path]::GetFullPath($Matches[1].Trim()).TrimEnd('\')
+    if (!$PSBoundParameters.ContainsKey('Root')) { $Root = $configured }
+    elseif ([IO.Path]::GetFullPath($Root).TrimEnd('\') -ne $configured) {
+      throw "ComfyUI uses $configured. Update miki_wan.base_path in $yaml before changing -Root."
+    }
+  }
+}
+if ($VerifyOnly) {
+  foreach ($file in $files) {
+    $name,$size,$hash = $file.Split(' ')
+    $target = Join-Path $Root $name
+    if ((Get-Item -LiteralPath $target).Length -ne [long]$size -or
+        (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $hash) {
+      throw "Model size or SHA-256 mismatch: $target"
+    }
+    "Verified $target"
+  }
+  return
+}
 foreach ($folder in 'vae','text_encoders','diffusion_models','audio_encoders') {
   New-Item -ItemType Directory -Path (Join-Path $Root $folder) -Force | Out-Null
 }
-$yaml = Join-Path $Comfy 'extra_model_paths.yaml'
 if (!(Test-Path $yaml) -or !(Select-String -LiteralPath $yaml -Pattern '^miki_wan:')) {
   $entry = @"
 

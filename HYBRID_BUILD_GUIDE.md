@@ -49,7 +49,9 @@ Try “সুন্দরবন নিয়ে ৩০ সেকেন্ডের 
 
 MIKI tries Gemini first. On Windows, it can use Ollama for planning, Juggernaut XL or Flux Schnell for images, and ComfyUI Wan for acting or speech-driven video. Standard narration uses Gemini. A recorded performance or compatible, approved local clone can drive Wan without cloud speech. The phone and web clients cannot run desktop models through the command bridge.
 
-Run `powershell.exe -NoProfile -File scripts/install-wan.ps1` to install or resume Wan. The defaults are `F:\MIKI-Models` and `D:\Comfy\Comfy\ComfyUI`. Use `-Root` and `-Comfy` for other locations. The installer adds the model paths to extra_model_paths.yaml and downloads six pinned files from Comfy-Org, about 35.4 GB in total. It verifies each SHA-256 before renaming the file. See download-progress.csv in the model directory. Restart ComfyUI after adding new search paths. Studio checks model availability every ten seconds. Video inference on 8 GB VRAM can require substantial time and system memory.
+Run `powershell.exe -NoProfile -File scripts/install-wan.ps1` to install or resume Wan. Use the `-VerifyOnly` switch to check file sizes and hashes without downloading or writing files. The installer reuses the existing `miki_wan` base path from ComfyUI when present.
+
+Fresh installations default to `D:\MIKI-Models` and `D:\Comfy\Comfy\ComfyUI`. Use `-Root` and `-Comfy` for other locations. The installer adds the model paths to extra_model_paths.yaml and downloads six pinned files from Comfy-Org, about 35.4 GB in total. It verifies each SHA-256 before renaming the file. See download-progress.csv in the model directory. Restart ComfyUI after adding new search paths. Studio checks model availability every ten seconds. Video inference on 8 GB VRAM can require substantial time and system memory.
 
 Windows remembers the output folder you pick. The browser uses its own download settings. Add local audio files to the Studio before starting a job. Auto selects by topic words in the filename, falling back to the first track. Without a library there is no background music.
 
