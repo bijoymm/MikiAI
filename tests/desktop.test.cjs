@@ -30,10 +30,11 @@ function harness(t) {
         cb(null, 'Done', '');
       },
     },
+    './workspaceTools.cjs': require('../electron/workspaceTools.cjs'),
   };
   const dir = path.resolve('electron');
   const source = fs.readFileSync(path.join(dir, 'main.cjs'), 'utf8');
-  vm.runInNewContext(source + '\nmainWindowRef = { webContents: sender }; registerIpcHandlers();', {
+  vm.runInNewContext(source + '\nmainWindowRef = { webContents: sender }; agentSettings = { get: () => ({ workspace: "", autoApprove: {} }) }; registerIpcHandlers();', {
     __dirname: dir, sender, process: { platform: 'win32', env: {} }, Buffer, URL,
     require: name => mock[name] || (name.startsWith('node:') ? require(name) : {}),
   });
@@ -66,19 +67,23 @@ test('only the packaged main frame can dispatch PC requests', async t => {
   assert.equal(h.calls.length, 0);
 });
 
-test('redirected Windows folders work, existing files and path boundaries are preserved', async t => {
+test('redirected Windows folders work and overwrites require native consent', async t => {
   const h = harness(t);
   h.approve = true;
   for (const name of ['../test', 'a/../test', 'file:stream', 'nul.txt', 'dir./x']) {
     assert.equal((await h.invoke('write-file', 'desktop', name, 'no')).ok, false);
   }
   assert.equal((await h.invoke('write-file', 'desktop', 'a.txt', 'first')).ok, true);
-  assert.equal((await h.invoke('write-file', 'desktop', 'a.txt', 'second')).ok, false);
+  h.approve = false;
+  assert.equal((await h.invoke('write-file', 'desktop', 'a.txt', 'rejected')).ok, false);
+  assert.equal(fs.readFileSync(path.join(h.root, 'OneDrive/desktop/a.txt'), 'utf8'), 'first');
+  h.approve = true;
+  assert.equal((await h.invoke('write-file', 'desktop', 'a.txt', 'second')).ok, true);
   assert.equal((await h.invoke('copy-item', 'desktop', 'a.txt', 'downloads')).ok, true);
   assert.equal((await h.invoke('move-item', 'desktop', 'a.txt', 'downloads')).ok, false);
-  assert.equal(fs.readFileSync(path.join(h.root, 'OneDrive/desktop/a.txt'), 'utf8'), 'first');
+  assert.equal(fs.readFileSync(path.join(h.root, 'OneDrive/desktop/a.txt'), 'utf8'), 'second');
   assert.equal((await h.invoke('move-item', 'desktop', 'a.txt', 'documents')).ok, true);
-  assert.equal((await h.invoke('read-file', 'documents', 'a.txt')).output, 'first');
+  assert.equal((await h.invoke('read-file', 'documents', 'a.txt')).output, 'second');
 });
 
 test('sample storage and cloned narration require separate native approval', async t => {

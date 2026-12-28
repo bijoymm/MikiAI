@@ -24,6 +24,7 @@ import {
   getProviderMeta,
 } from '../../services/multiAiConfig';
 import type { AgentInfo, LlmProvider, ModelUsageEntry, VoiceState } from '../../types/miki';
+import type { DesktopAgentSettings, DesktopApprovalCategory, DesktopMcpServer } from '../../types/mikiDesktop';
 import { AiCoreVisualizer } from '../AiCoreVisualizer';
 
 interface AiCoreViewProps {
@@ -52,6 +53,259 @@ interface AiCoreViewProps {
 }
 
 const VOICE_STATES: VoiceState[] = ['idle', 'listening', 'thinking', 'speaking'];
+
+const SETTINGS_INPUT = 'w-full rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-2 text-sm text-slate-100';
+const SETTINGS_BUTTON = 'rounded-lg border border-sky-400/30 px-3 py-2 text-xs font-medium text-sky-200 disabled:opacity-50';
+const EMPTY_MCP_DRAFT = { id: '', command: '', args: '', env: '' };
+const APPROVAL_OPTIONS: Array<[DesktopApprovalCategory, string]> = [
+  ['read', 'Read files and list folders'],
+  ['edit', 'Create, edit, or remove files'],
+  ['commands', 'Run terminal and desktop commands'],
+  ['web', 'Search and read webpages'],
+  ['mcp', 'Call MCP server tools'],
+];
+
+function DesktopAgentSettingsPanel() {
+  const desktop = typeof window !== 'undefined' ? window.mikiDesktop : undefined;
+  const [settings, setSettings] = useState<DesktopAgentSettings>();
+  const [geminiKey, setGeminiKey] = useState('');
+  const [clearGeminiKey, setClearGeminiKey] = useState(false);
+  const [servers, setServers] = useState<DesktopMcpServer[]>([]);
+  const [editingId, setEditingId] = useState<string>();
+  const [draft, setDraft] = useState(EMPTY_MCP_DRAFT);
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!desktop?.getAgentSettings || !desktop.listMcp) return;
+    let active = true;
+    Promise.all([desktop.getAgentSettings(), desktop.listMcp({ includeConfig: true })])
+      .then(([next, mcp]) => {
+        if (!active) return;
+        setSettings(next);
+        setServers(mcp.servers);
+        setNotice(next.loadError || mcp.error || '');
+      })
+      .catch((error: Error) => { if (active) setNotice(error.message); });
+    return () => { active = false; };
+  }, [desktop]);
+
+  const connecting = servers.some((server) => server.status === 'connecting');
+  useEffect(() => {
+    if (!desktop?.listMcp || !connecting || busy) return;
+    const list = desktop.listMcp;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void list({ includeConfig: true }).then(({ servers: updated }) => {
+        if (active) setServers(updated);
+      }).catch(() => {});
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [desktop, connecting, busy]);
+
+  if (!desktop?.getAgentSettings) return null;
+
+  const run = async (work: () => Promise<void>) => {
+    setBusy(true);
+    setNotice('');
+    try {
+      await work();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Desktop settings could not be updated.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveSettings = async () => {
+    if (!settings) return;
+    const saved = await desktop.saveAgentSettings?.({
+      enabled: settings.enabled,
+      geminiModel: settings.geminiModel,
+      ollamaBaseUrl: settings.ollamaBaseUrl,
+      ollamaModel: settings.ollamaModel,
+      geminiApiKey: clearGeminiKey ? '' : geminiKey || undefined,
+    });
+    if (saved) {
+      setSettings(saved);
+      setGeminiKey('');
+      setClearGeminiKey(false);
+      setNotice('API settings saved.');
+    }
+  };
+
+  const saveServers = async (next: DesktopMcpServer[]) => {
+    const result = await desktop.saveMcpConfig?.(next.map(({ id, command, args, env, enabled }) => ({ id, command, args, env, enabled })));
+    if (!result) return;
+    setServers(result.servers);
+    setNotice(result.error || 'MCP settings saved.');
+  };
+
+  const saveDraft = async () => {
+    const id = draft.id.trim();
+    const command = draft.command.trim();
+    if (!id || !command) throw new Error('Enter a server ID and executable.');
+    if (servers.some((server) => server.id === id && server.id !== editingId)) throw new Error('That server ID already exists.');
+    const args = draft.args.trim() ? JSON.parse(draft.args) : [];
+    const env = draft.env.trim() ? JSON.parse(draft.env) : undefined;
+    const prior = servers.find((server) => server.id === editingId);
+    await saveServers([
+      ...servers.filter((server) => server.id !== editingId),
+      { id, command, args, env, enabled: prior?.enabled ?? false, status: prior?.status ?? 'disabled', tools: [] },
+    ]);
+    setDraft(EMPTY_MCP_DRAFT);
+    setEditingId(undefined);
+  };
+
+  return (
+    <section className="miki-panel rounded-2xl p-6 space-y-6">
+      <div className="space-y-3">
+        <h3 className="text-sm font-semibold text-slate-100">Desktop agent API settings</h3>
+        {settings && (
+          <>
+            <label className="flex items-center gap-2 text-sm text-slate-200">
+              <input type="checkbox" checked={settings.enabled} disabled={busy}
+                onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })} />
+              Enable multi-step desktop chat
+            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => void run(async () => {
+                const selected = await desktop.selectWorkspace?.();
+                if (selected) setSettings({ ...settings, workspace: selected.workspace });
+              })}>Choose workspace</button>
+              <span className="break-all text-xs text-slate-300">{settings.workspace || 'No workspace selected'}</span>
+            </div>
+            <fieldset className="space-y-2 rounded-lg border border-slate-700 p-3">
+              <legend className="px-1 text-xs font-semibold text-slate-100">Auto-Approve</legend>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {APPROVAL_OPTIONS.map(([category, label]) => (
+                  <label key={category} className="flex items-center gap-2 text-xs text-slate-300">
+                    <input type="checkbox" checked={settings.autoApprove[category] === true} disabled={busy}
+                      onChange={(event) => {
+                        const approved = event.target.checked;
+                        void run(async () => {
+                          const saved = await desktop.saveAgentSettings?.({
+                            autoApprove: { ...settings.autoApprove, [category]: approved },
+                          });
+                          if (saved) setSettings((current) => current ? { ...current, autoApprove: saved.autoApprove } : saved);
+                        });
+                      }} />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="space-y-1 text-xs text-slate-300">
+                Gemini API key
+                <input type="password" className={SETTINGS_INPUT} value={geminiKey} autoComplete="off"
+                  placeholder={settings.hasGeminiKey ? 'Key configured' : 'Enter API key'} disabled={busy || clearGeminiKey}
+                  onChange={(event) => setGeminiKey(event.target.value)} />
+              </label>
+              <label className="space-y-1 text-xs text-slate-300">
+                Gemini model
+                <input className={SETTINGS_INPUT} value={settings.geminiModel} disabled={busy}
+                  onChange={(event) => setSettings({ ...settings, geminiModel: event.target.value })} />
+              </label>
+              <label className="space-y-1 text-xs text-slate-300">
+                Ollama URL
+                <input type="url" className={SETTINGS_INPUT} value={settings.ollamaBaseUrl} disabled={busy}
+                  onChange={(event) => setSettings({ ...settings, ollamaBaseUrl: event.target.value })} />
+              </label>
+              <label className="space-y-1 text-xs text-slate-300">
+                Ollama fallback model
+                <input className={SETTINGS_INPUT} value={settings.ollamaModel} disabled={busy}
+                  onChange={(event) => setSettings({ ...settings, ollamaModel: event.target.value })} />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => void run(saveSettings)}>
+                Save API settings
+              </button>
+              {settings.hasGeminiKey && (
+                <label className="flex items-center gap-2 text-xs text-slate-300">
+                  <input type="checkbox" checked={clearGeminiKey} disabled={busy}
+                    onChange={(event) => setClearGeminiKey(event.target.checked)} />
+                  Clear saved Gemini key
+                </label>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-100">MCP Server Manager</h3>
+          <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => void run(async () => {
+            const mcp = await desktop.listMcp?.({ includeConfig: true, refresh: true });
+            if (mcp) {
+              setServers(mcp.servers);
+              setNotice(mcp.error || 'MCP status refreshed.');
+            }
+          })}>
+            Refresh tools
+          </button>
+        </div>
+        <p className="text-xs text-slate-400">Enable the servers you want to start with the desktop app. On Windows, Fetch uses uvx when available and falls back to the Python module mcp_server_fetch. The other presets use npx.</p>
+        {servers.map((server) => (
+          <div className="space-y-2 rounded-lg border border-slate-700 p-3 text-xs" key={server.id}>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-slate-100">
+                <input type="checkbox" checked={server.enabled} disabled={busy} onChange={(event) => void run(() =>
+                  saveServers(servers.map((entry) => entry.id === server.id ? { ...entry, enabled: event.target.checked } : entry)))} />
+                {server.id}
+              </label>
+              <span className="capitalize text-slate-400">{server.status}</span>
+              <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => {
+                setEditingId(server.id);
+                setDraft({ id: server.id, command: server.command, args: JSON.stringify(server.args), env: '' });
+              }}>Edit</button>
+              <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => void run(async () => {
+                await saveServers(servers.filter((entry) => entry.id !== server.id));
+                if (editingId === server.id) {
+                  setEditingId(undefined);
+                  setDraft(EMPTY_MCP_DRAFT);
+                }
+              })}>Remove</button>
+            </div>
+            <p className="break-all font-mono text-slate-400">{[server.command, ...server.args].join(' ')}</p>
+            {server.error && <p className="text-amber-300">{server.error}</p>}
+            {server.tools.length > 0 && <p className="break-words text-slate-300">{server.tools.map((tool) => tool.name).join(', ')}</p>}
+          </div>
+        ))}
+        <div className="grid gap-3 sm:grid-cols-2">
+          {([
+            ['id', 'Server ID', 'filesystem'],
+            ['command', 'Stdio executable', 'npx'],
+            ['args', 'Arguments (JSON array)', '["-y", "@modelcontextprotocol/server-filesystem", "C:/Projects"]'],
+            ['env', 'Environment (JSON object)', editingId ? 'Leave blank to retain saved values' : '{}'],
+          ] as const).map(([key, label, placeholder]) => (
+            <label key={key} className="space-y-1 text-xs text-slate-300">
+              {label}
+              <input className={SETTINGS_INPUT} type={key === 'env' ? 'password' : 'text'} autoComplete="off"
+                placeholder={placeholder} disabled={busy || (key === 'id' && Boolean(editingId))}
+                value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
+            </label>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => void run(saveDraft)}>
+            {editingId ? 'Save server' : 'Add server'}
+          </button>
+          {editingId && <button type="button" className={SETTINGS_BUTTON} disabled={busy} onClick={() => {
+            setEditingId(undefined);
+            setDraft(EMPTY_MCP_DRAFT);
+          }}>Cancel edit</button>}
+        </div>
+      </div>
+      {notice && <p role="status" className="text-xs text-slate-300">{notice}</p>}
+    </section>
+  );
+}
 
 export function AiCoreView({
   voiceState,
@@ -350,6 +604,8 @@ export function AiCoreView({
           })}
         </div>
       </section>
+
+      <DesktopAgentSettingsPanel />
 
       {/* Multi-Model Health Probing & Real Usage Stats (Phase 4) */}
       <section className="miki-panel rounded-2xl p-6 space-y-4">

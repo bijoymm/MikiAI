@@ -1,15 +1,4 @@
-/**
- * Live Person, Organization & Fact Lookup (Zero API Key, Zero HTTP 429)
- * -------------------------------------------------------------------
- * Fetches verified summaries directly from CORS-enabled public APIs:
- *   1. Bengali Wikipedia (bn.wikipedia.org) — search + REST summary
- *   2. English Wikipedia (en.wikipedia.org) — search + REST summary
- *   3. DuckDuckGo Instant Answer API (api.duckduckgo.com)
- *
- * Used by MIKI's Research Agent when the operator asks about a specific
- * person, leader, company, place, or topic — instead of returning unrelated
- * news homepage headlines or stale model memory.
- */
+/** Native multi-engine entity search with public API fallbacks for browser builds. */
 
 export interface EntityLookupResult {
   found: boolean;
@@ -18,7 +7,7 @@ export interface EntityLookupResult {
   description: string;
   extract: string;
   url: string;
-  source: 'Wikipedia (BN)' | 'Wikipedia (EN)' | 'DuckDuckGo' | 'None';
+  source: 'Wikipedia (BN)' | 'Wikipedia (EN)' | 'DuckDuckGo' | 'Live Web' | 'None';
   alternatives: Array<{ title: string; snippet: string; url: string; source: string }>;
 }
 
@@ -243,6 +232,24 @@ export async function searchPersonOrEntity(
   }
 
   const hasBengali = /[\u0980-\u09FF]/.test(query);
+  const search = typeof window !== 'undefined' && fetchFn === fetch ? window.mikiDesktop?.liveSearch : undefined;
+  if (search) {
+    const response = await search(rawPrompt.trim()).catch(() => undefined);
+    const [first, ...otherResults] = response?.ok ? (response.data?.results ?? []) : [];
+    if (first) {
+      return {
+        found: true,
+        query,
+        title: first.title,
+        description: first.source,
+        extract: first.snippet,
+        url: first.url,
+        source: 'Live Web',
+        alternatives: otherResults,
+      };
+    }
+    return { found: false, query, title: query, description: '', extract: '', url: '', source: 'None', alternatives: [] };
+  }
   // Query both Bengali & English Wikipedia in parallel (prioritize user's language)
   const [bnRes, enRes, ddgRes] = await Promise.all([
     hasBengali ? lookupWikipediaLang('bn', query, fetchFn) : Promise.resolve(null),

@@ -1,4 +1,5 @@
 import { DesignBar, savedDesign, WorkspaceHome } from './components/WorkspaceDesign';
+import { cinemaInputs } from './services/cinemaExport';
 import { pcVideoPayload, readPcVideo } from './services/pcVideo';
 import { isPcActivityQuery, wantsPcStatus, pcActivity, pcActivityReply } from './services/pcActivity';
 import { generateStoryboardHybrid } from './services/hybridMediaEngine';
@@ -189,6 +190,7 @@ import {
   inferArtifactSpec,
   type MikiAgentId,
   parseAgentToolCallArgs,
+  runConfiguredDesktopAgent,
 } from './services/agentDispatcher';
 import {
   getProviderMeta,
@@ -1836,6 +1838,19 @@ export default function App() {
       });
 
       try {
+        if(wantsMp4ViaFfmpeg && window.mikiDesktop?.video?.convertToMp4) {
+          const cinema=await cinemaInputs(spec,abortCtrl.signal);
+          if(cinema){
+            abortCtrl.signal.throwIfAborted();
+            const result=await window.mikiDesktop.video.convertToMp4({
+              cinema,title:spec.title,outputFilename:spec.outputFilename || spec.title,
+              resolution:spec.resolution,aspect:spec.aspect,fps:spec.fps,durationSec:spec.durationSec,muteAudio:spec.muteAudio,
+            });
+            abortCtrl.signal.throwIfAborted();
+            if(result.ok)return;
+            throw Error(result.output || 'FFmpeg assembly failed.');
+          }
+        }
         const { blob, filename } = await exportBrowserWebmVideo(
           spec,
           (pct, stage) => {
@@ -2062,7 +2077,7 @@ export default function App() {
       const preview = /preview|প্রিভিউ|video studio|ভিডিও স্টুডিও/i.test(commandText) && !intent.autoRender;
       if (pending || create || (intent.matched && !preview && (topicRequest || (intent.autoRender && intent.topic && !videoSpecRef.current.sourcePath)))) {
         if (productionRef.current || browserExportAbortRef.current) return {ok:false, summary: 'আগের ভিডিওর কাজ চলছে।'};
-        const {brief, question} = readVideoBrief(commandText, pending || {});
+        const {brief, question} = readVideoBrief(commandText, pending || {motionMode:'action',visualStyle:'realistic',language:'bn'});
         videoBriefRef.current = question ? brief : null;
         setVideoQuestion(question);
         setActiveSection('video-studio');
@@ -2109,9 +2124,12 @@ export default function App() {
         kind: 'code',
       });
       pushLog('OK', 'Video Studio', `Configured: ${intent.summary}`);
-      pushVideoActivity('code', `টপিক অনুযায়ী ${nextSpec.scenes?.length || 4}টি সিন তৈরি: ${intent.summary}`);
+      pushVideoActivity('code', `টপিক অনুযায়ী ${nextSpec.scenes?.length ?? 0}টি সিন তৈরি: ${intent.summary}`);
       if (intent.autoRender) {
         pushVideoActivity('render', `MP4 রেন্ডার শুরু হচ্ছে (${intent.summary}) — পাশে অন্য কাজ করতে পারেন`);
+        if (!nextSpec.sourcePath && (!nextSpec.scenes?.length || !nextSpec.scenes.every(scene=>scene.videoUrl))) {
+          return startVideo({...nextSpec,motionMode:nextSpec.motionMode==='dialogue'?'dialogue':'action'});
+        }
         void handleStartVideoRender('auto', nextSpec);
         return { ok: true, summary: `Opening Video Studio and rendering MP4 (${intent.summary})...` };
       }
@@ -2218,7 +2236,7 @@ export default function App() {
             `- Clear Agent Live Preview (agent="app", action="clear_preview").`,
             `- Switch Male/Female voice (agent="app", action="voice_gender", prompt="male" or "female"). Always call this when user asks to change between male and female voice.`,
             `- Write or save text/code/reports into the File Downloads Card (agent="app", action="save_file", prompt="the full content or exact request to write and save").`,
-            `- Create topic videos and relay follow-up answers (agent="app", action="create_video", prompt="exact spoken words only"). Ask the returned questions without guessing. For existing video edits use video_edit.`,
+            `- Create topic videos and relay follow-up answers (agent="app", action="create_video", prompt="exact spoken words only"). Default to a Bengali cinematic live-action story. Ask the returned questions without guessing. Never create presentation graphics. For existing video edits use video_edit.`,
             `- Control Windows PC directly inside .exe: open apps/websites, switch/list windows, read PDF files, create/delete/rename/move/copy folders and files, mouse move/click/scroll, keyboard type/hotkeys, volume up/down/mute, lock/sleep/shutdown/restart PC, screenshot, live web search, live webpage read, and organize folders (agent="system" or "browser" or "research").`,
             `- When asked what is running on the PC, what work is in progress, or which apps are open ("পিসিতে কী কী কাজ চলছে", "PC te ki ki kaj cholche"), use run_agent agent="system", action="telemetry", prompt=the exact question. Report only the tool result. Never guess.`,
             `- Check live video render progress %, update download progress %, or PC online status (agent="app", action="status", prompt="the user question"). Always call this whenever Boss asks "koto percent", "progress", "render status", "download status", or "PC online?".`,
@@ -3850,6 +3868,8 @@ export default function App() {
       {
         localPcOnline,
         useLiveEndpoints: true,
+        runDesktopAgent: (prompt) => runConfiguredDesktopAgent(prompt, window.mikiDesktop,
+          (tool) => pushLog('INFO', 'Desktop Agent', tool)),
         adapters: {
           checkOllamaHealth: async () => Boolean(window.mikiDesktop?.engines && !route.proxyEndpoint &&
             (route.providerId === 'ollama' || route.providerId === 'gemini')),
@@ -3894,7 +3914,7 @@ export default function App() {
             providerLabel: routed.providerUsed,
             promptChars: text.length,
             latencyMs,
-            ok: true,
+            ok: routed.completed !== false,
           }),
           ...prev,
         ].slice(0, MAX_USAGE_ENTRIES)
@@ -3918,7 +3938,7 @@ export default function App() {
           modelUsed: routed.providerUsed,
         });
       }
-      if (wantsFileSave) {
+      if (wantsFileSave && routed.completed !== false) {
         const fenced = routed.reply.match(/```(?:[a-z0-9_+-]*)\n([\s\S]*?)```/i);
         const spec = inferArtifactSpec(text, routed.reply);
         saveCustomArtifact({

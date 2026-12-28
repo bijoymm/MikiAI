@@ -1,22 +1,4 @@
-/**
- * Live News & Social Media Trends Service (No Local PC Required)
- * --------------------------------------------------------------
- * Fetches REAL-TIME headlines from verified live newspaper RSS feeds:
- * - BD: Prothom Alo, BBC Bangla
- * - Intl: Al Jazeera, BBC World, The Guardian
- * - Category feeds: BBC Politics, BBC Business, BBC Sport, BBC Entertainment,
- *   BBC Tech, Guardian Tech, BleepingComputer, The Hacker News, KrebsOnSecurity
- * - Tech/Social: Hacker News Algolia API
- *
- * Why direct newspaper feeds instead of Google News RSS?
- * - `api.rss2json.com` returns `HTTP 429` / `503` on dynamic Google News search URLs
- *   and stale 2022/2023 caches for Daily Star/CNN.
- * - Direct Prothom Alo, BBC, Al Jazeera, Guardian, and Cyber feeds all return
- *   fresh `HTTP 200` today-dated articles with CORS headers for `miki.mavxon.com`.
- * - Optional turbo path: tries our Cloudflare Worker `/news` endpoint first if
- *   deployed (zero rate limit + real-time Google News topic search), and silently
- *   falls back to the verified direct feeds when unavailable.
- */
+import type { DesktopWebResult } from '../types/mikiDesktop';
 
 export type ResearchIntent = 'social' | 'news' | 'general';
 
@@ -110,121 +92,10 @@ export const TREND_CATEGORIES: Array<{ id: TrendCategory; label: string; labelBn
   { id: 'social', label: 'Social', labelBn: 'সোশ্যাল মিডিয়া' },
 ];
 
-const RSS2JSON_BASE = 'https://api.rss2json.com/v1/api.json?rss_url=';
-const HN_FRONT_PAGE_URL =
-  'https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=6';
 const WORKER_NEWS_URL = 'https://miki-cloud-fallback.mavxon.workers.dev/news';
-const FETCH_TIMEOUT_MS = 8500;
-const WORKER_TIMEOUT_MS = 3500;
-const CACHE_TTL_MS = 90_000;
-const STALE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // Drop dead 2022/2023 cached feeds
-
-interface FeedSource {
-  url: string;
-  platform: TrendPlatform;
-  edition: TrendEdition;
-  defaultCategory?: TrendCategory;
-  limit: number;
-}
-
-const VERIFIED_FEEDS: Record<string, FeedSource> = {
-  prothomAlo: {
-    url: 'https://www.prothomalo.com/feed/',
-    platform: 'Prothom Alo',
-    edition: 'BD',
-    limit: 6,
-  },
-  bbcBangla: {
-    url: 'https://feeds.bbci.co.uk/bengali/rss.xml',
-    platform: 'BBC',
-    edition: 'BD',
-    limit: 6,
-  },
-  bbcWorld: {
-    url: 'https://feeds.bbci.co.uk/news/world/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    limit: 5,
-  },
-  bbcPolitics: {
-    url: 'https://feeds.bbci.co.uk/news/politics/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    defaultCategory: 'politics',
-    limit: 5,
-  },
-  bbcBusiness: {
-    url: 'https://feeds.bbci.co.uk/news/business/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    defaultCategory: 'economy',
-    limit: 5,
-  },
-  bbcSport: {
-    url: 'https://feeds.bbci.co.uk/sport/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    defaultCategory: 'sports',
-    limit: 5,
-  },
-  bbcEnt: {
-    url: 'https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    defaultCategory: 'entertainment',
-    limit: 5,
-  },
-  bbcTech: {
-    url: 'https://feeds.bbci.co.uk/news/technology/rss.xml',
-    platform: 'BBC',
-    edition: 'International',
-    defaultCategory: 'tech',
-    limit: 5,
-  },
-  alJazeera: {
-    url: 'https://www.aljazeera.com/xml/rss/all.xml',
-    platform: 'Al Jazeera',
-    edition: 'International',
-    limit: 5,
-  },
-  guardianWorld: {
-    url: 'https://www.theguardian.com/world/rss',
-    platform: 'The Guardian',
-    edition: 'International',
-    limit: 5,
-  },
-  guardianTech: {
-    url: 'https://www.theguardian.com/uk/technology/rss',
-    platform: 'The Guardian',
-    edition: 'International',
-    defaultCategory: 'tech',
-    limit: 4,
-  },
-  bleepingComputer: {
-    url: 'https://www.bleepingcomputer.com/feed/',
-    platform: 'BleepingComputer',
-    edition: 'International',
-    defaultCategory: 'cyber',
-    limit: 5,
-  },
-  theHackerNews: {
-    url: 'https://feeds.feedburner.com/TheHackersNews',
-    platform: 'The Hacker News',
-    edition: 'International',
-    defaultCategory: 'cyber',
-    limit: 5,
-  },
-  krebs: {
-    url: 'https://krebsonsecurity.com/feed/',
-    platform: 'KrebsOnSecurity',
-    edition: 'International',
-    defaultCategory: 'cyber',
-    limit: 4,
-  },
-};
-
+const CACHE_TTL_MS = 90000;
+const STALE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const feedCache = new Map<string, { expiresAt: number; items: TrendItem[] }>();
-
 export function clearLiveTrendsCache(): void {
   feedCache.clear();
 }
@@ -424,420 +295,58 @@ export function isFreshItem(publishedAt: string | undefined, nowMs = Date.now())
   return nowMs - ms <= STALE_MAX_AGE_MS && ms <= nowMs + 24 * 60 * 60 * 1000;
 }
 
-export function buildSocialTrendExploreLinks(): TrendItem[] {
-  const stamp = new Date().toISOString().slice(0, 10);
-  return [
-    {
-      id: 'explore-fb',
-      platform: 'Facebook',
-      category: 'social',
-      edition: 'Social',
-      title: 'Facebook Trending Topics',
-      summary: 'Live trending stories and public discussions going viral on Facebook today.',
-      url: 'https://www.google.com/search?q=site:facebook.com+trending+today&tbm=nws',
-      publishedAt: stamp,
-    },
-    {
-      id: 'explore-x',
-      platform: 'X / Twitter',
-      category: 'social',
-      edition: 'Social',
-      title: 'X / Twitter Breaking Trends',
-      summary: 'Top breaking news conversations and live hashtags trending on X.',
-      url: 'https://trends24.in/',
-      publishedAt: stamp,
-    },
-    {
-      id: 'explore-li',
-      platform: 'LinkedIn',
-      category: 'social',
-      edition: 'Social',
-      title: 'LinkedIn Industry & AI News',
-      summary: 'Latest tech, career, economy, AI, and leadership stories trending on LinkedIn.',
-      url: 'https://www.linkedin.com/news/top/',
-      publishedAt: stamp,
-    },
-    {
-      id: 'explore-tt',
-      platform: 'TikTok',
-      category: 'social',
-      edition: 'Social',
-      title: 'TikTok Viral Hashtags & Sounds',
-      summary: 'Trending hashtags, creators, and viral topics spiking on TikTok today.',
-      url: 'https://ads.tiktok.com/business/creativecenter/inspiration/popular/hashtag/pc/en',
-      publishedAt: stamp,
-    },
-    {
-      id: 'explore-ig',
-      platform: 'Instagram',
-      category: 'social',
-      edition: 'Social',
-      title: 'Instagram Reels & Viral Trends',
-      summary: 'Popular Instagram reels, entertainment news, and creator topics today.',
-      url: 'https://news.google.com/search?q=Instagram+trending+today',
-      publishedAt: stamp,
-    },
-  ];
-}
-
-async function fetchJsonWithTimeout(
-  url: string,
-  timeoutMs = FETCH_TIMEOUT_MS,
-  fetchFn: typeof fetch = fetch
-): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchFn(url, { signal: controller.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const ct = res.headers.get('content-type') || '';
-    if (ct && !ct.includes('json')) {
-      throw new Error('Non-JSON response');
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-interface Rss2JsonResponse {
-  status?: string;
-  items?: Array<{
-    title?: string;
-    description?: string;
-    link?: string;
-    pubDate?: string;
-  }>;
-}
-
-interface HnResponse {
-  hits?: Array<{
-    objectID?: string;
-    title?: string;
-    url?: string;
-    points?: number;
-    num_comments?: number;
-    created_at?: string;
-  }>;
-}
-
-interface WorkerNewsResponse {
-  items?: TrendItem[];
-  providerUsed?: string;
-}
-
-function getSourcesForCategory(category: TrendCategory): FeedSource[] {
-  switch (category) {
-    case 'politics':
-      return [
-        VERIFIED_FEEDS.prothomAlo,
-        VERIFIED_FEEDS.bbcBangla,
-        VERIFIED_FEEDS.bbcPolitics,
-        VERIFIED_FEEDS.alJazeera,
-      ];
-    case 'economy':
-      return [
-        VERIFIED_FEEDS.prothomAlo,
-        VERIFIED_FEEDS.bbcBusiness,
-        VERIFIED_FEEDS.bbcBangla,
-      ];
-    case 'sports':
-      return [
-        VERIFIED_FEEDS.bbcSport,
-        VERIFIED_FEEDS.prothomAlo,
-        VERIFIED_FEEDS.bbcBangla,
-      ];
-    case 'entertainment':
-      return [
-        VERIFIED_FEEDS.bbcEnt,
-        VERIFIED_FEEDS.prothomAlo,
-        VERIFIED_FEEDS.bbcBangla,
-      ];
-    case 'tech':
-      return [
-        VERIFIED_FEEDS.bbcTech,
-        VERIFIED_FEEDS.guardianTech,
-        VERIFIED_FEEDS.prothomAlo,
-      ];
-    case 'cyber':
-      return [
-        VERIFIED_FEEDS.bleepingComputer,
-        VERIFIED_FEEDS.theHackerNews,
-        VERIFIED_FEEDS.krebs,
-        VERIFIED_FEEDS.bbcBangla,
-      ];
-    case 'social':
-      return [VERIFIED_FEEDS.prothomAlo, VERIFIED_FEEDS.bbcWorld];
-    default:
-      return [
-        VERIFIED_FEEDS.prothomAlo,
-        VERIFIED_FEEDS.bbcBangla,
-        VERIFIED_FEEDS.alJazeera,
-        VERIFIED_FEEDS.bbcWorld,
-        VERIFIED_FEEDS.guardianWorld,
-      ];
-  }
-}
-
-async function fetchDirectRssSource(
-  source: FeedSource,
-  category: TrendCategory,
-  options: FetchLiveTrendsOptions
-): Promise<TrendItem[]> {
-  const nowMs = options.nowMs ?? Date.now();
-  const cacheKey = source.url;
-  if (!options.skipCache) {
-    const cached = feedCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowMs) {
-      return cached.items;
-    }
-  }
-
-  const data = (await fetchJsonWithTimeout(
-    `${RSS2JSON_BASE}${encodeURIComponent(source.url)}`,
-    FETCH_TIMEOUT_MS,
-    options.fetchFn
-  )) as Rss2JsonResponse;
-  if (!Array.isArray(data?.items)) return [];
-
-  const parsed: TrendItem[] = [];
-  for (let idx = 0; idx < data.items.length; idx++) {
-    const item = data.items[idx];
-    const cleanTitle = stripHtml(item.title || '').trim();
-    if (!cleanTitle) continue;
-    const cleanDesc = stripHtml(item.description || '').slice(0, 170);
-    const publishedAt = normalizePublishedAt(item.pubDate);
-    if (!isFreshItem(publishedAt, nowMs)) continue;
-
-    const platform = source.platform;
-    const edition = source.edition;
-    const detected = detectTrendCategory(`${cleanTitle} ${cleanDesc}`);
-    const resolvedCategory =
-      source.defaultCategory ??
-      (category !== 'all' ? category : detected !== 'all' ? detected : undefined);
-
-    parsed.push({
-      id: `rss-${platform.replace(/\s+/g, '').toLowerCase()}-${idx}-${cleanTitle.slice(0, 12)}`,
-      platform,
-      edition,
-      category: resolvedCategory,
-      title: cleanTitle,
-      summary: cleanDesc || `Live headline from ${platform}.`,
-      url: item.link || 'https://news.google.com',
-      publishedAt,
-    });
-  }
-
-  if (parsed.length > 0) {
-    feedCache.set(cacheKey, { expiresAt: nowMs + CACHE_TTL_MS, items: parsed });
-  }
-  return parsed.slice(0, source.limit);
-}
-
-async function fetchHackerNewsItems(
-  limit = 4,
-  options: FetchLiveTrendsOptions = {}
-): Promise<TrendItem[]> {
-  const nowMs = options.nowMs ?? Date.now();
-  if (!options.skipCache) {
-    const cached = feedCache.get(HN_FRONT_PAGE_URL);
-    if (cached && cached.expiresAt > nowMs) {
-      return cached.items.slice(0, limit);
-    }
-  }
-
-  const data = (await fetchJsonWithTimeout(
-    HN_FRONT_PAGE_URL,
-    FETCH_TIMEOUT_MS,
-    options.fetchFn
-  )) as HnResponse;
-  if (!Array.isArray(data?.hits)) return [];
-
-  const parsed: TrendItem[] = data.hits
-    .filter((h) => Boolean(h.title))
-    .map((hit, idx) => ({
-      id: `hn-${hit.objectID ?? idx}`,
-      platform: 'Hacker News' as const,
-      edition: 'International' as const,
-      category: 'tech' as const,
-      title: String(hit.title),
-      summary: `${hit.points ?? 0} points · ${hit.num_comments ?? 0} comments on Hacker News.`,
-      url: hit.url || `https://news.ycombinator.com/item?id=${hit.objectID ?? ''}`,
-      publishedAt: normalizePublishedAt(hit.created_at),
-    }));
-
-  if (parsed.length > 0) {
-    feedCache.set(HN_FRONT_PAGE_URL, { expiresAt: nowMs + CACHE_TTL_MS, items: parsed });
-  }
-  return parsed.slice(0, limit);
-}
-
-async function tryWorkerNewsProxy(
-  query: string,
-  category: TrendCategory,
-  options: FetchLiveTrendsOptions
-): Promise<WorkerNewsResponse | null> {
-  if (options.skipWorker) return null;
-  try {
-    const url = `${WORKER_NEWS_URL}?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`;
-    const data = (await fetchJsonWithTimeout(
-      url,
-      WORKER_TIMEOUT_MS,
-      options.fetchFn
-    )) as WorkerNewsResponse;
-    if (Array.isArray(data?.items) && data.items.length > 0) {
-      return data;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function parseTimestampMs(publishedAt?: string): number {
-  if (!publishedAt) return 0;
-  const isoCandidate = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(publishedAt)
-    ? `${publishedAt.replace(' ', 'T')}Z`
-    : publishedAt;
-  const ms = Date.parse(isoCandidate);
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-function scoreTopicMatch(item: TrendItem, cleanedTopic: string): number {
-  if (!cleanedTopic) return 0;
-  const hay = `${item.title} ${item.summary}`.toLowerCase();
-  const tokens = cleanedTopic
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-  let score = 0;
-  for (const tok of tokens) {
-    if (hay.includes(tok)) score += 10;
-  }
-  if (hay.includes(cleanedTopic.toLowerCase())) score += 25;
-  return score;
-}
-
-function dedupeAndSort(
-  items: TrendItem[],
-  cleanedTopic: string,
-  requestedCategory: TrendCategory
-): TrendItem[] {
-  const seen = new Set<string>();
-  const out: TrendItem[] = [];
-  for (const item of items) {
-    const key = item.title.toLowerCase().replace(/\s+/g, ' ').slice(0, 64);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  return out.sort((a, b) => {
-    if (cleanedTopic) {
-      const sa = scoreTopicMatch(a, cleanedTopic);
-      const sb = scoreTopicMatch(b, cleanedTopic);
-      if (sa !== sb) return sb - sa;
-    }
-    if (requestedCategory !== 'all' && requestedCategory !== 'social') {
-      const ca = a.category === requestedCategory ? 1 : 0;
-      const cb = b.category === requestedCategory ? 1 : 0;
-      if (ca !== cb) return cb - ca;
-    }
-    return parseTimestampMs(b.publishedAt) - parseTimestampMs(a.publishedAt);
-  });
+function toTrendItem(result: DesktopWebResult, category: TrendCategory): TrendItem {
+  const platform = inferPlatformFromText(result.source + ' ' + result.url, 'Web');
+  return { id: result.url, platform, category, edition: inferEditionFromPlatform(platform),
+    title: result.title, summary: result.snippet, url: result.url, publishedAt: normalizePublishedAt(result.publishedAt) };
 }
 
 export async function fetchLiveNewsAndTrends(
   rawPrompt: string,
   forcedIntent: ResearchIntent | 'auto' = 'auto',
   forcedCategory: TrendCategory | 'auto' = 'auto',
-  options: FetchLiveTrendsOptions = {}
+  options: FetchLiveTrendsOptions = {},
 ): Promise<LiveTrendsResult> {
   const prompt = rawPrompt.trim() || 'top news today';
-  const category: TrendCategory =
-    forcedCategory === 'auto' ? detectTrendCategory(prompt) : forcedCategory;
-  const intent: ResearchIntent =
-    forcedIntent !== 'auto'
-      ? forcedIntent
-      : category === 'social'
-        ? 'social'
-        : detectResearchIntent(prompt);
-
-  const cleanedTopic = forcedCategory === 'auto' ? extractCleanSearchTopic(prompt) : '';
-  const sources = getSourcesForCategory(category);
-
-  // Turbo Path: if Cloudflare Worker `/news` is deployed, prefer its edge-cached live feed (including Google News topic search)
-  const workerPromise =
-    cleanedTopic.length >= 2 || intent === 'news'
-      ? tryWorkerNewsProxy(cleanedTopic || prompt, category, options)
-      : Promise.resolve(null);
-
-  const workerResult = await workerPromise;
+  const category = forcedCategory === 'auto' ? detectTrendCategory(prompt) : forcedCategory;
+  const intent = forcedIntent !== 'auto' ? forcedIntent : category === 'social' ? 'social' : detectResearchIntent(prompt);
+  const now = options.nowMs ?? Date.now();
+  const cacheKey = JSON.stringify([prompt, category, intent, options.skipWorker]);
+  const cached = !options.skipCache && feedCache.get(cacheKey);
+  let providerUsed = 'Live web search';
   let items: TrendItem[] = [];
-  let providerUsed = 'Prothom Alo, BBC Bangla, Al Jazeera, BBC World & Guardian (Live RSS)';
-
-  if (workerResult?.items && workerResult.items.length > 0) {
-    items = workerResult.items
-      .filter((it) => isFreshItem(it.publishedAt, options.nowMs))
-      .map((it) => ({
-        ...it,
-        publishedAt: normalizePublishedAt(it.publishedAt),
-      }));
-    providerUsed = workerResult.providerUsed || 'MIKI Edge Live News';
+  const search = typeof window !== 'undefined' && !options.fetchFn ? window.mikiDesktop?.liveSearch : undefined;
+  if (cached && cached.expiresAt > now) {
+    items = cached.items;
+    providerUsed = search ? providerUsed : 'MIKI Live News';
+  } else if (search) {
+    const response = await search(prompt).catch(() => undefined);
+    if (response?.ok) items = (response.data?.results ?? []).map((result) => toTrendItem(result, category));
+  } else if (!options.skipWorker && intent !== 'social') {
+    providerUsed = "MIKI Live News";
+    try {
+      const url = new URL(WORKER_NEWS_URL);
+      url.search = new URLSearchParams({ q: prompt, category }).toString();
+      const response = await (options.fetchFn ?? fetch)(url, { signal: AbortSignal.timeout(5000) });
+      if (response.ok) {
+        const data: { items?: TrendItem[]; providerUsed?: string } = await response.json();
+        if (Array.isArray(data.items)) items = data.items;
+        providerUsed = data.providerUsed || providerUsed;
+      }
+    } catch { /* A failed provider returns an empty result. */ }
   }
-
-  // Verified Browser-Safe Direct Feeds (zero HTTP 429, always fresh 2026-12-21!)
-  if (items.length === 0) {
-    const tasks: Array<Promise<TrendItem[]>> = sources.map((src) =>
-      fetchDirectRssSource(src, category, options).catch(() => [])
-    );
-    if (category === 'all' || category === 'tech' || category === 'social') {
-      tasks.push(fetchHackerNewsItems(4, options).catch(() => []));
-    }
-    const settled = await Promise.all(tasks);
-    items = settled.flat();
-
-    const activeNames = Array.from(new Set(items.map((i) => i.platform)));
-    if (activeNames.length > 0) {
-      providerUsed = `${activeNames.slice(0, 4).join(', ')}${activeNames.length > 4 ? ' +' : ''} (Live RSS)`;
-    }
+  const seen = new Set<string>();
+  items = items.filter(({ url, title }) => {
+    if (!title || typeof url !== 'string' || !/^https?:\/\//i.test(url) || seen.has(url)) return false;
+    seen.add(url);
+    return true;
+  });
+  if (items.length && !options.skipCache) {
+    if (feedCache.size >= 100) feedCache.clear();
+    feedCache.set(cacheKey, { expiresAt: now + CACHE_TTL_MS, items });
   }
-
-  items = dedupeAndSort(items, cleanedTopic, category);
-
-  if (intent === 'social' || category === 'social') {
-    const existingPlatforms = new Set(items.map((i) => i.platform));
-    const exploreFallback = buildSocialTrendExploreLinks().filter(
-      (link) => !existingPlatforms.has(link.platform)
-    );
-    items = [...items, ...exploreFallback].slice(0, 14);
-  } else {
-    items = items.slice(0, 16);
-  }
-
-  const spokenLimit = Math.min(items.length, 10);
-  const spokenHeadlines = items
-    .slice(0, spokenLimit)
-    .map(
-      (item, i) =>
-        `${i + 1}. [${item.publishedAt ? `${item.publishedAt} · ` : ''}${item.platform}] ${item.title}`
-    )
-    .join('. ');
-
-  const sectionLabel =
-    TREND_CATEGORIES.find((c) => c.id === category)?.labelBn ?? 'সর্বশেষ';
-
-  const summary =
-    items.length === 0
-      ? `দুঃখিত বস, "${cleanedTopic || prompt}" নিয়ে এই মুহূর্তে কোনো লাইভ হেডলাইন পাওয়া যায়নি। একটু পরে আবার চেষ্টা করুন।`
-      : intent === 'social' || category === 'social'
-        ? `সোশ্যাল মিডিয়া ট্রেন্ডস (${items.length}টি আপডেট): ${spokenHeadlines}. আপনি কি নির্দিষ্ট কোনো প্ল্যাটফর্ম বা বিভাগ নিয়ে আরও জানতে চান?`
-        : `${sectionLabel} লাইভ হেডলাইন (${new Date().toISOString().slice(0, 10)}): ${spokenHeadlines}. আপনি কি আন্তর্জাতিক পত্রিকা (BBC, Al Jazeera, Guardian) অথবা অন্য কোনো বিভাগ পড়ব?`;
-
-  return {
-    intent,
-    category,
-    items,
-    summary,
-    providerUsed,
-  };
+  const summary = items.length
+    ? items.slice(0, 10).map((item, index) => [index + 1 + ". " + item.title, item.publishedAt, item.url].filter(Boolean).join(" ? ")).join("\n")
+    : "?? ?????????? ???? ???? ??? ????? ??????";
+  return { intent, category, items, summary, providerUsed };
 }

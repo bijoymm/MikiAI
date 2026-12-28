@@ -29,6 +29,7 @@ export interface VideoScene {
   imageUrl?: string;
   videoUrl?: string;
   clipAudio?: boolean;
+  clipDurationSec?: number;
   clipProvider?: 'gemini' | 'comfy';
   audioUrl?: string;
   audioDurationSec?: number;
@@ -174,46 +175,20 @@ export const THEME_PALETTES: Record<
   },
 };
 
+// Blank layouts available to composition templates. New projects have no scenes.
 export const DEFAULT_VIDEO_SCENES: VideoScene[] = [
-  {
-    id: 'scene-hero',
-    label: 'INTRO',
-    headline: 'Future of Smart Automation',
-    body: 'Turn any idea or topic into a crisp multi-scene MP4 motion video.',
-    visualKind: 'hero',
-  },
-  {
-    id: 'scene-stats',
-    label: 'IMPACT',
-    headline: 'Built for Speed & Clarity',
-    body: 'Render sharp 1080p, 2K, or 4K visuals ready for YouTube, Reels, and Shorts.',
-    accentMetric: '4K',
-    accentLabel: 'ULTRA HD OUTPUT',
-    visualKind: 'stats',
-  },
-  {
-    id: 'scene-features',
-    label: 'HIGHLIGHTS',
-    headline: 'Custom Storyboard Every Time',
-    body: 'Unique scenes tailored directly to the topic you ask for.',
-    bullets: ['Dynamic Headline & Hook', 'Data Visuals & Highlights', 'Clean Call-to-Action Outro'],
-    visualKind: 'features',
-  },
-  {
-    id: 'scene-cta',
-    label: 'OUTRO',
-    headline: 'Create Your Next Story',
-    body: 'Enter any topic and hit Render MP4 to export directly to Downloads.',
-    visualKind: 'cta',
-  },
+  { id: 'scene-hero', label: 'INTRO', headline: '', body: '', visualKind: 'hero' },
+  { id: 'scene-stats', label: 'IMPACT', headline: '', body: '', visualKind: 'stats' },
+  { id: 'scene-features', label: 'HIGHLIGHTS', headline: '', body: '', visualKind: 'features' },
+  { id: 'scene-cta', label: 'OUTRO', headline: '', body: '', visualKind: 'cta' },
 ];
 
 export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
-  title: 'Future of Smart Automation',
-  subtitle: 'Turn any idea or topic into a crisp multi-scene MP4 motion video.',
-  badgeText: 'TOPIC · STORY',
-  topic: 'Future of Smart Automation',
-  scenes: DEFAULT_VIDEO_SCENES,
+  title: '',
+  subtitle: '',
+  badgeText: '',
+  topic: '',
+  scenes: [],
   outputFormat: 'mp4',
   resolution: '1080p',
   aspect: 'landscape',
@@ -221,7 +196,8 @@ export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
   fps: 30,
   theme: 'cyber',
   voiceEngine: 'cloud-tts',
-  visualStyle: 'pixar-3d',
+  visualStyle: 'realistic',
+  motionMode: 'action',
   language: 'bn',
   musicVolume: 0.15,
   musicUrl: null,
@@ -230,7 +206,7 @@ export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
   voiceoverUrl: null,
   voiceoverBase64: null,
   voiceoverMimeType: 'audio/wav',
-  enableCaptions: true,
+  enableCaptions: false,
   sourcePath: null,
   sourceName: null,
   trimStartSec: 0,
@@ -240,7 +216,7 @@ export const DEFAULT_VIDEO_SPEC: VideoProjectSpec = {
   volume: 1,
   fadeInSec: 0.4,
   fadeOutSec: 0.6,
-  burnOverlayText: true,
+  burnOverlayText: false,
 };
 
 /**
@@ -374,16 +350,6 @@ export function buildFfmpegArgs(spec: {
     const outDuration = Math.max(0.5, (trimEnd - trimStart) / speed);
     const fadeStart = Math.max(0, outDuration - fadeOut);
     vf.push(`fade=t=out:st=${fadeStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
-  }
-
-  if (spec.burnOverlayText && spec.title) {
-    const safeTitle = sanitizeOverlayText(spec.title, 64);
-    if (safeTitle.length > 0) {
-      const fontSize = Math.max(24, Math.round(dims.height * 0.045));
-      vf.push(
-        `drawtext=text='${safeTitle}':fontcolor=white:fontsize=${fontSize}:x=(w-text_w)/2:y=h-text_h-${Math.round(dims.height * 0.08)}:box=1:boxcolor=black@0.45:boxborderw=14`
-      );
-    }
   }
 
   args.push('-vf', vf.join(','));
@@ -559,24 +525,21 @@ export function buildTopicStoryboard(
         id: 'sc-1',
         label: 'FEATURED',
         headline: displayTopic,
-        body: 'Rich aroma, bold flavors, and crafted fresh every single day.',
+        body: 'Introduce the dish and describe its flavors.',
         visualKind: 'hero',
       },
       {
         id: 'sc-2',
         label: 'SIGNATURE',
-        headline: 'Why Everyone Loves It',
-        body: 'Quality ingredients prepared to perfection.',
-        bullets: ['Handpicked Fresh Ingredients', 'Signature Chef Recipe', 'Served Hot & Fast'],
+        headline: 'Ingredients and Preparation',
+        body: 'Show the ingredients and preparation behind the dish.',
         visualKind: 'features',
       },
       {
         id: 'sc-3',
         label: 'POPULARITY',
-        headline: 'Customer Favorite Choice',
-        body: `Rated top pick for ${displayTopic} lovers across town.`,
-        accentMetric: '4.9★',
-        accentLabel: 'TOP RATED',
+        headline: 'Customer Feedback',
+        body: 'Include a verified rating or customer review if available.',
         visualKind: 'stats',
       },
       {
@@ -601,10 +564,8 @@ export function buildTopicStoryboard(
       {
         id: 'sc-2',
         label: 'RESULTS',
-        headline: 'Performance That Scales',
-        body: `Turn ${displayTopic} into measurable growth and higher engagement.`,
-        accentMetric: '3.2×',
-        accentLabel: 'FASTER GROWTH',
+        headline: 'Measure the Results',
+        body: 'Include verified results if available.',
         visualKind: 'stats',
       },
       {
@@ -672,10 +633,8 @@ export function buildTopicStoryboard(
       {
         id: 'sc-2',
         label: 'MOMENTUM',
-        headline: 'Accelerating Adoption',
-        body: `Rapid breakthroughs are turning ${displayTopic} into everyday reality.`,
-        accentMetric: '10×',
-        accentLabel: 'EFFICIENCY GAIN',
+        headline: 'Adoption and Impact',
+        body: 'Describe adoption and include measured impact if available.',
         visualKind: 'stats',
       },
       {

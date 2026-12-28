@@ -4,11 +4,10 @@
  * Runs locally on Windows when packaged via electron-builder (.exe).
  * Security controls:
  *   - contextIsolation: true, nodeIntegration: false, sandbox: true
- *   - IPC calls verified against allowlisted apps, commands & user folders
- *   - No shell string concatenation (execFile with explicit arg arrays)
- *   - Filesystem paths confined via path.resolve + trailing path.sep boundary check
+ *   - IPC calls verified against the main renderer and desktop approval settings
+ *   - Workspace tools accept explicit absolute paths and resolve relative paths within the selected workspace
  */
-const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, safeStorage, shell } = require('electron');
 const { pathToFileURL } = require('node:url');
 const { execFile, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -18,6 +17,12 @@ const path = require('node:path');
 const { createDesktopUpdater } = require('./updater.cjs');
 const { createVideoEngine } = require('./videoEngine.cjs');
 const { createLocalEngineSupervisor } = require('./localEngines.cjs');
+const { searchWeb, readWeb } = require('./liveWeb.cjs');
+const { groundSearch, generateAgentText } = require('./agentModels.cjs');
+const { readInChromium } = require('./liveBrowser.cjs');
+const { createAgentSettings } = require('./agentSettings.cjs');
+const { createMcpManager } = require('./mcpManager.cjs');
+const { listWorkspace, readWorkspace, writeWorkspace, runWorkspaceCommand } = require('./workspaceTools.cjs');
 const { readPdfFile } = require('./pdfReader.cjs');
 
 const IS_DEV = !app.isPackaged;
@@ -26,6 +31,9 @@ let mainWindowRef = null;
 let desktopUpdater = null;
 let desktopVideoEngine = null;
 let localEngineSupervisor = null;
+let agentSettings;
+let mcpManager;
+let mcpReady;
 
 function isTrustedSender(event) {
   if (!event || !event.senderFrame) return false;
@@ -226,48 +234,60 @@ async function collectHardwareTelemetry() {
 }
 
 function registerIpcHandlers() {
-  // Enforce consent in the main process, including calls from custom renderer code.
-  const confirmChannels = new Set([
-    'miki:run-allowed-command', 'miki:gui-action', 'miki:organize-folder',
-    'miki:write-file', 'miki:delete-item', 'miki:move-item', 'miki:copy-item',
-    'miki:rename-item', 'miki:create-folder', 'miki:capture-screen',
-    'miki:read-file', 'miki:read-pdf', 'miki:voice-save-sample', 'miki:local-voice-tts',
-  ]);
-  let awaitingConsent = false;
+  const approvalCategories = {
+    read: ['list-files', 'read-file', 'read-pdf', 'find-duplicates', 'capture-screen', 'workspace-list', 'workspace-read'],
+    edit: ['organize-folder', 'write-file', 'delete-item', 'move-item', 'copy-item', 'rename-item', 'create-folder', 'workspace-write'],
+    commands: ['run-allowed-command', 'gui-action', 'workspace-command'],
+    web: ['live-search', 'live-read'],
+    mcp: ['mcp-call'],
+  };
+  const channelCategories = new Map(Object.entries(approvalCategories).flatMap(([category, channels]) =>
+    channels.map((channel) => ['miki:' + channel, category])));
+  let consentQueue = Promise.resolve();
+  function askConsent(event, message, detail) {
+    const question = consentQueue.then(async () => {
+      if (!isTrustedSender(event)) return false;
+      const { response } = await dialog.showMessageBox(mainWindowRef, {
+        type: 'warning', title: 'MIKI AI Assistant', message, detail,
+        buttons: ['Cancel', 'Allow'], defaultId: 0, cancelId: 0,
+      });
+      return response === 1 && isTrustedSender(event);
+    });
+    consentQueue = question.then(() => {}, () => {});
+    return question;
+  }
+
   const guardedHandle = (channel, handler) => {
     ipcMain.handle(channel, async (event, ...args) => {
-      if (!isTrustedSender(event)) {
-        return { ok: false, output: 'Blocked: untrusted IPC sender.' };
-      }
+      if (!isTrustedSender(event)) return { ok: false, output: 'Blocked: untrusted IPC sender.' };
+      const category = channelCategories.get(channel);
+      const settings = agentSettings.get();
       const powerAction = channel === 'miki:pc-control' &&
         ['shutdown', 'restart', 'sleep', 'lock_screen'].includes(String(args[0]).trim().toLowerCase());
-      if (powerAction || confirmChannels.has(channel)) {
-        const denied = { ok: false, output: 'Desktop action cancelled.', error: 'Desktop action cancelled.' };
-        if (awaitingConsent) return denied;
-        awaitingConsent = true;
-        try {
-          const { response } = await dialog.showMessageBox(mainWindowRef, {
-            type: 'warning',
-            title: 'MIKI AI Assistant',
-            message: 'Allow ' + channel.slice(5).replaceAll('-', ' ') + ' on this PC?',
-            detail: channel === 'miki:voice-save-sample'
-              ? 'Only use your own recording. Allow MIKI to store or replace your voice sample on this PC for voice cloning?'
-              : channel === 'miki:local-voice-tts'
-                ? 'Use your saved voice to narrate this script once?\n' + String(args[0]?.text || '').slice(0, 4000)
-                : JSON.stringify(channel === 'miki:write-file' ? args.slice(0, 2) : args).slice(0, 800),
-            buttons: ['Cancel', 'Allow once'],
-            defaultId: 0,
-            cancelId: 0,
-          });
-          if (response !== 1 || !isTrustedSender(event)) return denied;
-        } finally {
-          awaitingConsent = false;
+      const voiceAction = ['miki:voice-save-sample', 'miki:local-voice-tts'].includes(channel);
+      if (powerAction || voiceAction || (category && settings.autoApprove[category] !== true)) {
+        let detail;
+        if (channel === 'miki:voice-save-sample') {
+          detail = 'Allow MIKI to store or replace your voice sample on this PC for voice cloning?';
+        } else if (channel === 'miki:local-voice-tts') {
+          detail = 'Use your saved voice to narrate this script once?\n' + String(args[0]?.text || '').slice(0, 4000);
+        } else if (channel === 'miki:workspace-command') {
+          detail = String(args[0] ?? '').slice(0, 8000) + '\n\nWorking directory: ' + (args[1] || settings.workspace || '(none)');
+        } else {
+          const preview = channel === 'miki:write-file' ? args.slice(0, 2) : channel === 'miki:workspace-write' ? args.slice(0, 1) : args;
+          detail = JSON.stringify(preview).slice(0, 1600);
+          if (channel.startsWith('miki:workspace-')) detail += '\nWorkspace: ' + (settings.workspace || '(none)');
         }
+        if (!await askConsent(event, 'Allow ' + channel.slice(5).replaceAll('-', ' ') + ' once?', detail)) {
+          return { ok: false, output: 'Desktop action cancelled.', error: 'Desktop action cancelled.' };
+        }
+      }
+      if (category && channel.startsWith('miki:workspace-') && settings.workspace !== agentSettings.get().workspace) {
+        return { ok: false, output: 'The workspace changed. Retry the action against the new selection.' };
       }
       return handler(event, ...args);
     });
   };
-
   guardedHandle('miki:get-telemetry', async () => collectHardwareTelemetry());
 
   guardedHandle('miki:open-app', async (_event, appKey) => {
@@ -556,136 +576,97 @@ function registerIpcHandlers() {
     }
   });
 
-  function isBlockedPrivateHost(hostname) {
-    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-    if (!h) return true;
-    if (h === 'localhost' || h.endsWith('.localhost') || h.includes(':') || h.endsWith('.local')) return true;
-    if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
-    const m172 = h.match(/^172\.(\d+)\./);
-    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
-    return false;
-  }
-
-  function decodeHtmlEntities(str) {
-    return String(str || '')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;|&apos;/g, "'")
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-
-  guardedHandle('miki:live-search', async (_event, rawQuery) => {
-    const query = String(rawQuery || '').trim().slice(0, 200);
-    if (!query) return { ok: false, output: 'Empty search query.' };
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
+  guardedHandle('miki:live-search', (_event, query) => searchWeb(query,
+    agentSettings.publicSettings().hasGeminiKey ? (text) => groundSearch(agentSettings.get(), text) : undefined,
+    app.getLocale()));
+  guardedHandle('miki:live-read', async (_event, url) => {
+    const initial = await readWeb(url);
+    if (initial.ok && String(initial.data?.text || '').length >= 350 &&
+        !/trends24\.in|trends\.google\.com|enable javascript|just a moment/i.test(String(url) + '\n' + initial.output.slice(0, 300))) {
+      return initial;
+    }
     try {
-      const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-          Accept: 'text/html',
-        },
-      });
-      const html = await res.text();
-      const results = [];
-      const blockRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/div>)?/gi;
-      let match;
-      while ((match = blockRe.exec(html)) && results.length < 6) {
-        let link = decodeHtmlEntities(match[1]);
-        const uddg = link.match(/uddg=([^&]+)/);
-        if (uddg) link = decodeURIComponent(uddg[1]);
-        const title = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ''));
-        const snippet = decodeHtmlEntities((match[3] || match[4] || '').replace(/<[^>]+>/g, ''));
-        if (title && /^https?:\/\//i.test(link)) {
-          results.push({ title, url: link, snippet });
-        }
-      }
-      if (!results.length) {
-        // Wikipedia fallback for factual lookups
-        const wikiRes = await fetch(
-          `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query)}`,
-          { signal: controller.signal }
-        );
-        if (wikiRes.ok) {
-          const wiki = await wikiRes.json();
-          if (wiki?.extract) {
-            results.push({
-              title: String(wiki.title || query),
-              url: String(wiki.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(query)}`),
-              snippet: String(wiki.extract).slice(0, 320),
-            });
-          }
-        }
-      }
-      const formatted = results
-        .map((r, i) => `${i + 1}. ${r.title}\n   ${r.snippet}\n   ${r.url}`)
-        .join('\n\n');
-      return {
-        ok: results.length > 0,
-        output: results.length > 0 ? formatted : `No live web results found for "${query}".`,
-        data: { results },
-      };
-    } catch (err) {
-      return { ok: false, output: err instanceof Error ? err.message : 'Live search failed.' };
-    } finally {
-      clearTimeout(timer);
+      return await readInChromium(url);
+    } catch {
+      return initial;
     }
   });
+  guardedHandle('miki:agent-generate', (_event, prompt, options) => {
+    if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 180000) throw new Error('Invalid desktop model prompt.');
+    return generateAgentText(agentSettings.get(), prompt, options?.json === true,
+      options?.preferred === 'ollama' ? 'ollama' : 'gemini');
+  });
 
-  guardedHandle('miki:live-read', async (_event, rawUrl) => {
-    let parsed;
-    try {
-      parsed = new URL(String(rawUrl || '').trim());
-    } catch {
-      return { ok: false, output: 'Invalid URL.' };
+  guardedHandle('miki:agent-settings', () => agentSettings.publicSettings());
+  guardedHandle('miki:agent-save-settings', async (event, input) => {
+    const enabled = Object.keys(approvalCategories).filter((category) =>
+      input?.autoApprove?.[category] === true && agentSettings.get().autoApprove[category] !== true);
+    if (enabled.length && !await askConsent(event, 'Enable Auto-Approve?',
+      'MIKI will run these actions without prompting:\n' + enabled.join(', '))) {
+      throw new Error('Auto-Approve change cancelled.');
     }
-    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || isBlockedPrivateHost(parsed.hostname)) {
-      return { ok: false, output: 'Blocked: only public http/https pages can be read.' };
+    return agentSettings.save(input);
+  });
+  guardedHandle('miki:workspace-select', async (event) => {
+    const result = await dialog.showOpenDialog(mainWindowRef, {
+      title: 'Choose an agent workspace',
+      properties: ['openDirectory'],
+      defaultPath: agentSettings.get().workspace || undefined,
+    });
+    if (!result.canceled && result.filePaths[0] && isTrustedSender(event)) {
+      const updated = agentSettings.setWorkspace(await fs.promises.realpath(result.filePaths[0]));
+      await mcpReady;
+      await mcpManager.workspaceChanged();
+      return updated;
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      const res = await fetch(parsed.toString(), {
-        redirect: 'error',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,text/plain',
-        },
-      });
-      if (!res.ok) return { ok: false, output: 'Page returned HTTP ' + res.status };
-      const contentType = String(res.headers.get('content-type') || '');
-      if (!/text|html|xml|json/i.test(contentType)) {
-        return { ok: false, output: `Unsupported content type: ${contentType}` };
+    return agentSettings.publicSettings();
+  });
+  for (const [channel, action] of [
+    ['miki:workspace-list', listWorkspace],
+    ['miki:workspace-read', readWorkspace],
+    ['miki:workspace-write', writeWorkspace],
+    ['miki:workspace-command', runWorkspaceCommand],
+  ]) {
+    guardedHandle(channel, async (_event, ...args) => {
+      try {
+        return await action(agentSettings.get().workspace, ...args);
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : 'Workspace operation failed.' };
       }
-      const raw = (await res.text()).slice(0, 400_000);
-      const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')) : parsed.hostname;
-      const cleaned = decodeHtmlEntities(
-        raw
-          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-          .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
-          .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
-          .replace(/<(br|p|div|li|h[1-6]|tr)[^>]*>/gi, '\n')
-          .replace(/<[^>]+>/g, ' ')
-      ).slice(0, 6000);
+    });
+  }
+  guardedHandle('miki:mcp-list', async (_event, options) => {
+    await mcpReady;
+    return mcpManager.list(options?.refresh === true, options?.includeConfig === true);
+  });
+  guardedHandle('miki:mcp-save-config', async (event, servers) => {
+    const enabled = Array.isArray(servers) ? servers.filter((server) => server?.enabled) : [];
+    if (enabled.length) {
+      const { response } = await dialog.showMessageBox(mainWindowRef, {
+        type: 'warning',
+        title: 'MCP Server Manager',
+        message: 'Save this configuration and allow enabled MCP servers to start now and at app startup?',
+        detail: enabled.map((server) => [server.id, server.command, ...(Array.isArray(server.args) ? server.args : [])].join(' ')).join('\n').slice(0, 2500),
+        buttons: ['Cancel', 'Save and start'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response !== 1 || !isTrustedSender(event)) throw new Error('MCP configuration cancelled.');
+    }
+    await mcpReady;
+    return mcpManager.save(servers);
+  });
+  guardedHandle('miki:mcp-call', async (_event, serverId, name, args) => {
+    try {
+      await mcpReady;
+      const result = await mcpManager.call(serverId, name, args);
+      const output = result.content?.filter((part) => part.type === 'text').map((part) => part.text).join('\n') ?? '';
       return {
-        ok: cleaned.length > 0,
-        output: `${title}\n${parsed.toString()}\n\n${cleaned.slice(0, 3500)}`,
-        data: { title, url: parsed.toString(), text: cleaned },
+        ok: !result.isError,
+        output: output || (result.structuredContent ? JSON.stringify(result.structuredContent) : 'MCP returned no text.'),
       };
     } catch (err) {
-      return { ok: false, output: err instanceof Error ? err.message : 'Failed to read webpage.' };
-    } finally {
-      clearTimeout(timer);
+      return { ok: false, output: err instanceof Error ? err.message : 'MCP call failed.' };
     }
   });
 
@@ -733,10 +714,7 @@ function registerIpcHandlers() {
       return { ok: false, output: 'Blocked: invalid filename or path outside allowed folder.' };
     }
     try {
-      const text = String(content || '').slice(0, 250 * 1024);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, text, { encoding: 'utf8', flag: 'wx' });
-      return { ok: true, output: `Saved ${path.basename(target)} in ${folderKey}.` };
+      return await writeWorkspace('', target, String(content ?? ''));
     } catch (err) {
       return { ok: false, output: err instanceof Error ? err.message : 'File write error.' };
     }
@@ -1073,6 +1051,9 @@ app.whenReady().then(() => {
     shell,
   });
   localEngineSupervisor = createLocalEngineSupervisor();
+  agentSettings = createAgentSettings(app.getPath('userData'), safeStorage);
+  mcpManager = createMcpManager(app.getPath('userData'), safeStorage, () => agentSettings.get().workspace);
+  mcpReady = mcpManager.start();
   registerIpcHandlers();
   createMainWindow();
   desktopUpdater.startAutoChecks();
@@ -1084,6 +1065,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  void mcpManager?.stop();
   if (localEngineSupervisor) {
     localEngineSupervisor.shutdownAll();
   }

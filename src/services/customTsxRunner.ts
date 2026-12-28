@@ -28,9 +28,9 @@ export const CUSTOM_TSX_TEMPLATES: CustomTsxTemplate[] = [
     code: `import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 
 export default function KineticTitle({
-  title = 'Future of Smart AI',
-  subtitle = 'Write custom Remotion TSX and watch it render live.',
-  badgeText = 'CUSTOM TSX',
+  title = '',
+  subtitle = '',
+  badgeText = '',
 }: {
   title?: string;
   subtitle?: string;
@@ -123,15 +123,15 @@ export default function KineticTitle({
     description: 'Animated metric counters and progress bar layout for explainer videos.',
     code: `import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from 'remotion';
 
-export default function NeonStatsScene({ title = 'Performance Snapshot' }: { title?: string }) {
+export default function NeonStatsScene({
+  title = 'Metrics',
+  metrics = [],
+}: {
+  title?: string;
+  metrics?: Array<{ label: string; value: number; color?: string }>;
+}) {
   const frame = useCurrentFrame();
   const { fps, width } = useVideoConfig();
-
-  const metrics = [
-    { label: 'Speed Boost', value: 94, color: '#38bdf8' },
-    { label: 'Accuracy', value: 98, color: '#34d399' },
-    { label: 'Automation', value: 87, color: '#a78bfa' },
-  ];
 
   return (
     <AbsoluteFill
@@ -144,16 +144,17 @@ export default function NeonStatsScene({ title = 'Performance Snapshot' }: { tit
       }}
     >
       <div style={{ fontSize: Math.round(width * 0.015), letterSpacing: '0.2em', color: '#38bdf8', fontWeight: 700, marginBottom: 12 }}>
-        LIVE METRICS
+        METRICS
       </div>
       <h2 style={{ fontSize: Math.round(width * 0.048), fontWeight: 800, margin: '0 0 42px 0' }}>
         {title}
       </h2>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
-        {metrics.map((m, idx) => {
+      {metrics.length === 0 && <p>Add metrics to preview this card.</p>}
+      {metrics.map((m, idx) => {
           const p = spring({ frame: Math.max(0, frame - idx * 8), fps, config: { damping: 16 } });
-          const pct = Math.round(interpolate(p, [0, 1], [0, m.value]));
+          const pct = Math.round(interpolate(p, [0, 1], [0, Math.max(0, Math.min(100, m.value))]));
           return (
             <div key={m.label}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10, fontSize: Math.round(width * 0.022), fontWeight: 600 }}>
@@ -179,18 +180,14 @@ export default function NeonStatsScene({ title = 'Performance Snapshot' }: { tit
 
 export default function StorySlides({ scenes = [] }: { scenes?: Array<{ label: string; headline: string; body: string }> }) {
   const { durationInFrames, width } = useVideoConfig();
-  const list = scenes.length > 0 ? scenes : [
-    { label: 'INTRO', headline: 'Custom Remotion Story', body: 'Edit this code or plug in any scene JSON.' },
-    { label: 'BUILD', headline: 'Fast Live Iteration', body: 'See every tweak instantaneously in preview.' },
-    { label: 'EXPORT', headline: 'Ready For MP4', body: 'Switch back or sync straight to your timeline.' },
-  ];
-  const slideLen = Math.max(15, Math.floor(durationInFrames / list.length));
+  const slideLen = Math.max(15, Math.floor(durationInFrames / Math.max(1, scenes.length)));
 
   return (
     <AbsoluteFill style={{ background: '#050b16', fontFamily: 'Inter, system-ui, sans-serif' }}>
-      {list.map((scene, idx) => (
+      {scenes.length === 0 && <p style={{ margin: 'auto', color: '#cbd5e1' }}>Add a scene to preview slides.</p>}
+      {scenes.map((scene, idx) => (
         <Sequence key={idx} from={idx * slideLen} durationInFrames={slideLen}>
-          <SlideCard scene={scene} index={idx} total={list.length} width={width} slideLen={slideLen} />
+          <SlideCard scene={scene} index={idx} total={scenes.length} width={width} slideLen={slideLen} />
         </Sequence>
       ))}
     </AbsoluteFill>

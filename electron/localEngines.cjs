@@ -143,7 +143,7 @@ function buildImageWorkflow(checkpoint,prompt, width = 1024, height = 576, steps
     },
     '3': {
       class_type: 'CLIPTextEncode',
-      inputs: { text: 'blurry, watermark, distorted text, low quality, artifacts', clip: ['1', 1] },
+      inputs: { text: 'blurry, watermark, titles, letters, text, captions, diagrams, infographics, interface, charts, logos, low quality, artifacts', clip: ['1', 1] },
     },
     '4': {
       class_type: 'EmptyLatentImage',

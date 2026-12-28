@@ -15,6 +15,7 @@ import type {
   WorkflowPipeline,
 } from '../types/miki';
 
+// Empty readings until a live bridge or the desktop process reports telemetry.
 export const INITIAL_TELEMETRY: SystemTelemetry = {
   cpuPercent: 0,
   ramPercent: 0,
@@ -209,92 +210,6 @@ export const INITIAL_CONVERSATIONS: ConversationMessage[] = [];
 
 export const INITIAL_DOCS: KnowledgeDoc[] = [];
 
-export const INITIAL_TOOLS: ToolSkill[] = [
-  {
-    id: 'tool-sec',
-    name: 'Website Security Scanner',
-    category: 'Security',
-    description: 'Checks TLS expiry, HSTS/CSP headers, and endpoint response latency.',
-    enabled: false,
-    endpointHint: 'bridge.local/security/audit',
-  },
-  {
-    id: 'tool-drive',
-    name: 'Google Drive Post Sync',
-    category: 'Automation',
-    description: 'Pulls approved drafts and markdown assets into the local Knowledge Base.',
-    enabled: false,
-    endpointHint: 'supabase.functions/sync-drive',
-  },
-  {
-    id: 'tool-fs',
-    name: 'Local Project Bridge',
-    category: 'System',
-    description: 'Opens IDE workspaces and monitors local NVMe project folders.',
-    enabled: false,
-    endpointHint: 'ws://localhost:8765/fs',
-  },
-  {
-    id: 'tool-email',
-    name: 'Priority Email Monitor',
-    category: 'Comms',
-    description: 'Triages unread threads and surfaces urgent follow-ups in the Intel Feed.',
-    enabled: false,
-    endpointHint: 'oauth.gmail/watch',
-  },
-  {
-    id: 'tool-browser',
-    name: 'Headless Browser Runner',
-    category: 'Research',
-    description: 'Captures documentation diffs and runs automated visual smoke checks.',
-    enabled: false,
-    endpointHint: 'bridge.local/playwright',
-  },
-  {
-    id: 'tool-voice',
-    name: 'Wake-Word Audio Engine',
-    category: 'Voice',
-    description: 'Local low-power listener for "Hey Miki" before streaming to Gemini Live.',
-    enabled: false,
-    endpointHint: 'ws://localhost:8765/audio',
-  },
-];
+export const INITIAL_TOOLS: ToolSkill[] = [];
 
-export const INITIAL_WORKFLOWS: WorkflowPipeline[] = [
-  {
-    id: 'wf-1',
-    name: 'Morning Command Briefing',
-    trigger: 'Daily at 08:00',
-    steps: ['Scan Priority Emails', 'Fetch Calendar', 'Synthesize Voice Brief'],
-    active: false,
-    lastRun: 'Never',
-    runsToday: 0,
-  },
-  {
-    id: 'wf-2',
-    name: 'Website Security Guard',
-    trigger: 'Every 4 hours',
-    steps: ['Probe Endpoints', 'Check TLS & Headers', 'Push Intel Alerts'],
-    active: false,
-    lastRun: 'Never',
-    runsToday: 0,
-  },
-  {
-    id: 'wf-3',
-    name: 'Drive Drafts to Memory',
-    trigger: 'On Drive webhook',
-    steps: ['Fetch Changed Docs', 'Chunk & Embed', 'Update Knowledge Index'],
-    active: false,
-    lastRun: 'Never',
-    runsToday: 0,
-  },
-  {
-    id: 'wf-4',
-    name: 'Nightly Repo Hygiene',
-    trigger: 'Weekdays at 22:00',
-    steps: ['Check Lint & Build', 'Summarize Open PRs', 'Store Memory Snapshot'],
-    active: false,
-    lastRun: 'Never',
-    runsToday: 0,
-  },
-];
+export const INITIAL_WORKFLOWS: WorkflowPipeline[] = [];

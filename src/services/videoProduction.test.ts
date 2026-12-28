@@ -30,7 +30,7 @@ test('short answers, invalid duration and Banglish unit combinations', () => {
 
 test('generated scenes retain narration separately from captions, aspect and requested length', async () => {
   const calls: string[] = [];
-  const spec = {...DEFAULT_VIDEO_SPEC, topic:'test', aspect:'portrait' as const, durationSec:15,sourcePath:'old.mp4'};
+  const spec = {...DEFAULT_VIDEO_SPEC, topic:'test', motionMode:'slides' as const, aspect:'portrait' as const, durationSec:15,sourcePath:'old.mp4'};
   const prepared = await produceVideo(spec, new AbortController().signal, () => {}, {
     fetchImpl: async (url, init) => {
       const route = new URL(String(url)).pathname;
@@ -61,9 +61,10 @@ test('generated scenes retain narration separately from captions, aspect and req
 test('missing AI and cancellation never export a substitute recording', async () => {
   const ctrl = new AbortController();
   const offline = async () => Response.json({}, {status:503});
-  await assert.rejects(produceVideo(DEFAULT_VIDEO_SPEC, ctrl.signal,()=>{}, {fetchImpl: offline}), /503/);
+  const spec = {...DEFAULT_VIDEO_SPEC, topic: 'Forest'};
+  await assert.rejects(produceVideo(spec, ctrl.signal,()=>{}, {fetchImpl: offline}), /503/);
   ctrl.abort();
-  await assert.rejects(produceVideo(DEFAULT_VIDEO_SPEC, ctrl.signal,()=>{}, {fetchImpl: offline}), /abort/i);
+  await assert.rejects(produceVideo(spec, ctrl.signal,()=>{}, {fetchImpl: offline}), /abort/i);
 });
 
 test('music selection is restricted to the local library and respects silence', () => {

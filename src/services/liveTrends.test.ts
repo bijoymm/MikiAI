@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BD_NEWSPAPERS,
-  buildSocialTrendExploreLinks,
   detectResearchIntent,
   detectTrendCategory,
   extractCleanSearchTopic,
@@ -58,16 +57,9 @@ test('infers BD & International newspapers, editions, social platforms, and stri
   assert.ok(INTL_NEWSPAPERS.includes('Reuters'));
   assert.ok(TREND_CATEGORIES.length >= 8);
 
-  const links = buildSocialTrendExploreLinks();
-  const platforms = links.map((l) => l.platform);
-  assert.ok(platforms.includes('Facebook'));
-  assert.ok(platforms.includes('X / Twitter'));
-  assert.ok(platforms.includes('LinkedIn'));
-  assert.ok(platforms.includes('TikTok'));
-  assert.ok(platforms.includes('Instagram'));
 });
 
-test('preserves Bengali topic names, filters stale 2022 items, and avoids leaking social links on news', async () => {
+test('preserves Bengali topics and historical publication dates without adding static social links', async () => {
   assert.equal(extractCleanSearchTopic('তারেক রহমান কতদিন ধরে ক্ষমতায় আছে?'), 'তারেক রহমান ক্ষমতায়');
   assert.equal(normalizePublishedAt('2026-12-21 08:19:57'), '2026-12-21 08:19');
 
@@ -75,57 +67,18 @@ test('preserves Bengali topic names, filters stale 2022 items, and avoids leakin
   assert.equal(isFreshItem('2026-12-21 08:19', nowMs), true);
   assert.equal(isFreshItem('2022-07-22 12:00', nowMs), false);
 
+  const query = '????? ????? 2022-07-22';
   const mockFetch: typeof fetch = async (input) => {
-    const url = String(input);
-    if (url.includes('prothomalo.com')) {
-      return new Response(
-        JSON.stringify({
-          status: 'ok',
-          items: [
-            {
-              title: 'প্রধানমন্ত্রী তারেক রহমানের নতুন ঘোষণা',
-              description: 'আজকের তাজা খবর',
-              link: 'https://www.prothomalo.com/example',
-              pubDate: '2026-12-21 10:00:00',
-            },
-            {
-              title: 'Old 2022 story',
-              description: 'Should be filtered out',
-              link: 'https://www.prothomalo.com/old',
-              pubDate: '2022-07-22 12:00:00',
-            },
-          ],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      );
-    }
-    return new Response(JSON.stringify({ status: 'ok', items: [] }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
+    assert.equal(new URL(String(input)).searchParams.get('q'), query);
+    return Response.json({ items: [{
+      id: "article", platform: "Prothom Alo", title: "Historical article", summary: "Live archive result",
+      url: "https://www.prothomalo.com/archive", publishedAt: "2022-07-22 12:00",
+    }] });
   };
-
-  const res = await fetchLiveNewsAndTrends('তারেক রহমান', 'news', 'auto', {
-    fetchFn: mockFetch,
-    skipCache: true,
-    skipWorker: true,
-    nowMs,
-  });
+  const res = await fetchLiveNewsAndTrends(query, "news", "auto", { fetchFn: mockFetch, skipCache: true, nowMs });
   assert.equal(res.items.length, 1);
-  assert.equal(res.items[0].platform, 'Prothom Alo');
-  assert.ok(!res.items.some((i) => i.platform === 'Facebook'));
-
-  const emptyFetch: typeof fetch = async () =>
-    new Response(JSON.stringify({ status: 'ok', items: [] }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  const emptyRes = await fetchLiveNewsAndTrends('তারেক রহমান', 'news', 'auto', {
-    fetchFn: emptyFetch,
-    skipCache: true,
-    skipWorker: true,
-    nowMs,
-  });
+  assert.equal(res.items[0].publishedAt, "2022-07-22 12:00");
+  const emptyRes = await fetchLiveNewsAndTrends(query, "social", "auto", { fetchFn: mockFetch, skipCache: true, nowMs });
   assert.equal(emptyRes.items.length, 0);
-  assert.ok(emptyRes.summary.includes('পাওয়া যায়নি'));
+  assert.ok(emptyRes.summary.includes("????? ?????"));
 });

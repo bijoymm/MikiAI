@@ -20,7 +20,7 @@ function MikiRemotionRoot() {
         voiceoverUrl: null,
         musicUrl: null,
         musicVolume: 0.15,
-        enableCaptions: true,
+        enableCaptions: false,
         muteAudio: false,
       }}
     />

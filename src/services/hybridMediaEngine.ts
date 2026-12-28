@@ -48,6 +48,7 @@ export interface ScriptGenerationResult {
 }
 
 export interface HybridAdapters {
+  defaultMusicUrl?: string;
   signal?: AbortSignal;
   localStages?: Set<MediaStage>;
   onFallback?: (engine:string, reason:string) => void;
@@ -193,7 +194,7 @@ export function selectVisualStylePrompt(scene: VideoScene, style: VisualStyleKey
   if (style === 'pixar-3d') {
     return `Original 3D cartoon movie frame, expressive stylized characters, cinematic warm volumetric lighting, rich textures, clean composition, no text, no watermark: ${core}`;
   }
-  return `Ultra-realistic 4K cinematic photography, dramatic lighting, shallow depth of field, sharp natural textures, editorial film grade, no text, no watermark: ${core}`;
+  return `Live-action film still, realistic human proportions, natural skin, motivated light, cinematic depth of field. No titles, letters, charts, UI, captions or watermark: ${core}`;
 }
 
 /** Dynamically computes Remotion durationInFrames per scene from real audio durations (up to 900s). */
@@ -434,9 +435,15 @@ export async function generateStoryboardHybrid(
   const sceneCount = Math.min(8, Math.max(2, Math.round(options.durationSec / 7)));
   const model = options.codingMode ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite';
 
-  const systemPrompt =
-    'You are a video storyboard director. Return ONLY valid JSON with keys: title, badgeText, theme (cyber|emerald|violet|amber), scenes (array of objects with label, headline, body, narration, caption, visualPrompt (detailed original composition, consistent character descriptions and setting across frames), visualKind [hero|stats|features|timeline|cta], optional bullets[], optional accentMetric, optional accentLabel).';
-  const userPrompt = `Create a ${sceneCount}-scene ${langLabel} video storyboard about "${topic}" (~${options.durationSec}s total). Tell a coherent original story with a beginning, a change and a resolution. Total narration at most ${Math.floor(options.durationSec * 1.8)} words. Write narration and a short caption naturally in ${langLabel}. ${options.direction || ""}`;
+  const systemPrompt = [
+    'Direct a cinematic live-action short film. Return only JSON with title (file metadata) and scenes. Each scene contains only narration and visualPrompt.',
+    'Write intimate, emotional spoken '+langLabel+' narration. Use concrete sensory details, natural pauses and short connected sentences. Never read shot directions aloud.',
+    options.language==='bn' ? 'সহজ কথ্য বাংলায় গল্প বলুন। একজন মানুষের মনের কথায় গল্প এগিয়ে নিন। প্রতিটি বাক্য আগেরটির সঙ্গে মিলিয়ে পড়ুন। ছবিতে যা দেখা যাচ্ছে তার বিবরণ না দিয়ে চরিত্রটি কেন এমন করছে তা অনুভব করান।' : '',
+    'Each visualPrompt is an English film shot. Describe a believable fictional adult, consistent face and wardrobe, physical action, environment, light source, lens, camera angle and camera movement. Vary framing across shots and maintain continuity.',
+    'One uninterrupted take per prompt, one observable action. Begin with the subject, wardrobe, action and location, repeating identifying details verbatim in every shot. Keep the face and main action unobstructed. Use subtle camera motion. No internal cuts, new subplots or unrelated characters.',
+    'No visible writing, typography, graphics, interface, logos or watermarks. Do not request slides, charts, statistics or chapter headings.',
+  ].join(' ');
+  const userPrompt = `Film a ${sceneCount}-scene story about ${JSON.stringify(topic)} lasting ${options.durationSec}s. Establish a character and a desire, show a turning point, then resolve it through action. At most ${Math.floor(options.durationSec * 1.8)} spoken words total. ${options.direction || ''}`;
 
   const parse = (text:string) => {
     const parsed = parseAiStoryboardJson(text);
@@ -471,8 +478,7 @@ export async function generateStoryboardHybrid(
       try {
         const result = await adapters.localOllamaGenerate({
           model:'qwen2.5:14b',json:true,storyboardScenes:constrained ? count : undefined,
-          system:'Write a clear short story. Output JSON only with title and scenes. Each scene needs one natural '+langLabel+
-            ' narration sentence and a short visualPrompt in English. Keep the same characters. No markup.',
+          system:systemPrompt,
           prompt:userPrompt.replace(sceneCount+'-scene',count+'-scene')+
             ' Use at most '+Math.max(3,Math.floor(options.durationSec*1.7/count))+' words per line. '+
             'Return {"title":"...","scenes":[{"narration":"...","visualPrompt":"..."}]} with '+count+' scenes.',

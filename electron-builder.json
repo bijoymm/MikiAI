@@ -9,6 +9,7 @@
     "electron/**/*",
     "src/remotion/**/*",
     "src/services/videoStudio.ts",
+    "src/services/shotTimeline.ts",
     "package.json",
     "electron-builder.json",
     "!node_modules/@capacitor/android{,/**/*}",

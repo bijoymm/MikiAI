@@ -55,7 +55,7 @@ function toClip(base64: string) {
 
 async function playableClip(base64:string, signal:AbortSignal) {
   const url = toClip(base64);
-  if (typeof document === 'undefined') return url;
+  if (typeof document === 'undefined') return {videoUrl:url,clipDurationSec:undefined};
   const video = document.createElement('video');
   try {
     await new Promise<void>((resolve,reject) => {
@@ -75,7 +75,8 @@ async function playableClip(base64:string, signal:AbortSignal) {
       video.preload = 'auto';
       video.src = url;
     });
-    return url;
+    if (!Number.isFinite(video.duration) || video.duration<=0) throw Error('Invalid video duration');
+    return {videoUrl:url,clipDurationSec:video.duration};
   } catch (e) {
     URL.revokeObjectURL(url);
     throw e;
@@ -94,18 +95,20 @@ export async function animateShot(scene: VideoScene, spec: VideoProjectSpec,
   if (speaking && spec.recordedSpeech && !recordedPart) throw Error('Missing recorded dialogue.');
   const payload = {
     imageBase64, mimeType, portrait:spec.aspect==='portrait',
-    prompt: [scene.visualPrompt || scene.headline, scene.body,
+    prompt: [scene.visualPrompt || scene.headline,
+      spec.visualStyle==='pixar-3d' ? 'Cinematic 3D animation.' : 'Photorealistic live action, natural light, continuous deliberate camera movement.',
+      'No typography, graphics, UI, logos, captions or watermark.',
       speaking ? 'Medium close-up of one original fictional adult speaking naturally, face visible, expressive eyes.' :
-      'Natural human acting, realistic movement and expressive hands. No speech.'].join(' '),
-    seconds:Math.round(scene.durationInFrames! / spec.fps),
+      'Perform only the action described. Preserve character identity. Use realistic body mechanics and natural environmental motion. Silent, no speech.'].join(' '),
+    seconds:Math.min(15,Math.max(3,Math.round(scene.durationInFrames! / spec.fps))),
   };
   signal.throwIfAborted();
   let reason = localOnly ? 'Owner voice requires local Wan S2V.' : 'Cloud unavailable.';
   if (!localOnly) {
     try {
-      const videoUrl = await requestMedia(api,'video',{...payload,dialogue,language:spec.language || 'bn',approved:true},
+      const clip = await requestMedia(api,'video',{...payload,dialogue,language:spec.language || 'bn',approved:true},
         data=>playableClip(String(data.videoBase64 || ''),signal));
-      return {videoUrl,clipAudio:speaking,clipProvider:'gemini' as const};
+      return {...clip,clipAudio:speaking,clipProvider:'gemini' as const};
     } catch (err) {
       reason = localFallback(api,'video',err,api.localComfyVideo && (speaking ? 'Wan Lip Sync' : 'Wan video'));
     }
@@ -121,5 +124,5 @@ export async function animateShot(scene: VideoScene, spec: VideoProjectSpec,
   const clip = await api.localComfyVideo({...payload,audioBase64});
   signal.throwIfAborted();
   if (!clip.ok || !clip.videoBase64) throw Error(reason+' '+(clip.error || 'Wan video unavailable.'));
-  return {videoUrl:toClip(clip.videoBase64),clipProvider:'comfy' as const,clipAudio:speaking && !recordedPart};
+  return {...await playableClip(clip.videoBase64,signal),clipProvider:'comfy' as const,clipAudio:speaking && !recordedPart};
 }

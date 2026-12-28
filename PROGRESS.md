@@ -1,0 +1,143 @@
+﻿# Upgraded specification
+
+ROLE: Autonomous Lead Full-Stack & Electron Engineer.
+GOAL: Audit, fix, and upgrade this desktop AI agent app (`bijoymm-mikiai`) so it has 100% accurate real-time Web Search/Fetch, pre-configured MCP servers, unrestricted workspace file/command tools, granular Auto-Approve checkboxes, and a multi-step autonomous agent loop.
+
+STRICT TOKEN-SAVING RULES:
+- NEVER read `android/`, `tests/`, `supabase/`, `src/remotion/`, `dist/`, `release/`, or `node_modules/`.
+- Only inspect and modify relevant files in `electron/` and `src/`.
+
+MANDATORY STATE & HANDOFF PROTOCOL (`PROGRESS.md`):
+- Check if `PROGRESS.md` exists in the project root first.
+  - If NOT: Audit `package.json`, `electron/main.cjs`, `electron/preload.cjs`, `src/services/liveTrends.ts`, `src/services/entitySearch.ts`, `src/services/agentDispatcher.ts`, `src/services/aiRouter.ts`, `src/services/approvalGate.ts`, and `src/components/views/CoreAndAgentsViews.tsx`. Create `PROGRESS.md` with: (1) Exact Audit Findings (Missing, Partial, Restricted), (2) Numbered Task Checklist `[ ]` with target file paths, and (3) Current Status.
+  - If `PROGRESS.md` EXISTS: Read ONLY `PROGRESS.md` first, skip all `[x]` tasks, and immediately resume from the first `[ ]` unchecked task.
+- **CRITICAL UPDATE RULE:** After EVERY SINGLE file edit or completed step, you MUST update `PROGRESS.md` BEFORE moving to the next task (marking `[x]`, listing modified files, and noting exact remaining work) so another AI agent can seamlessly take over if your token limit runs out.
+
+REQUIRED IMPLEMENTATION TASKS (Execute sequentially until 100% done):
+
+1. **100% Fix for Real-Time Web Search, Scraping & Trends (`liveTrends.ts`, `entitySearch.ts`, `electron/main.cjs`, `agentDispatcher.ts`):**
+   - Delete all hardcoded RSS-only fallbacks and dummy static social links (`buildSocialTrendExploreLinks`).
+   - Implement a 3-tier Live Web Intelligence pipeline in `electron/main.cjs` (`miki:live-search` & `miki:live-read`) and `src/services/agentDispatcher.ts`:
+     * **Tier 1 (Multi-Engine Live Search):** Query DuckDuckGo HTML/Lite + Google News RSS dynamic query (`https://news.google.com/rss/search?q=<query>&hl=<lang>&gl=<country>`) + Wikipedia API (BN & EN) simultaneously so queries about **specific dates, people, animals, medicines/drugs, products, or specific countries (politics, sports, entertainment)** return exact, current, date-verified results.
+     * **Tier 2 (Deep Page & Dynamic JS Reader):** Upgrade `miki:live-read` to extract clean main-article text from top search result URLs (with fallback to headless Chromium/Playwright if a site blocks standard `fetch` or requires JS, such as social media trend trackers like `trends24.in`, Google Trends, or JS-heavy newspapers).
+     * **Tier 3 (AI Synthesis with Strict Grounding):** Pass the scraped live snippets + current system date (`new Date().toISOString()`) to Gemini/Ollama with strict instructions to answer ONLY from the fetched live data (never hallucinate or substitute unrelated news).
+
+2. **MCP (Model Context Protocol) Auto-Setup & Manager (`electron/mcpManager.cjs` + UI):**
+   - Install `@modelcontextprotocol/sdk` if not present.
+   - Create `electron/mcpManager.cjs` that auto-generates a default `mcp_settings.json` in `userData` pre-configured with 5 free stdio MCP servers:
+     1. `fetch` (`npx -y @modelcontextprotocol/server-fetch`) — reading any webpage/API
+     2. `search` (`npx -y duckduckgo-mcp-server`) — live web & news search
+     3. `browser` (`npx -y @playwright/mcp@latest`) — JS-heavy sites & social media trends
+     4. `filesystem` (`npx -y @modelcontextprotocol/server-filesystem`) — workspace file read/edit
+     5. `memory` (`npx -y @modelcontextprotocol/server-memory`) — persistent knowledge graph
+   - Auto-connect enabled MCP servers on startup, discover their tools dynamically, expose IPC handlers (`miki:mcp-list`, `miki:mcp-call`, `miki:mcp-save-config`), and add an MCP Servers & API Settings panel in `CoreAndAgentsViews.tsx`.
+
+3. **Unrestricted Workspace File Read/Edit & Shell Commands (`electron/main.cjs`):**
+   - Allow selecting any project/workspace folder (and using full paths) to read, create, and edit/overwrite existing files (remove the `flag: 'wx'` overwrite restriction) and execute general terminal commands.
+
+4. **Granular Auto-Approve Checkboxes (`electron/main.cjs` & UI):**
+   - Replace the hardcoded `confirmChannels` popup override in `electron/main.cjs` with dynamic per-category Auto-Approve flags (`read`, `edit`, `commands`, `web`, `mcp`) synced from the UI.
+
+5. **Autonomous Multi-Step Agent Loop (`src/services/agentDispatcher.ts` & `src/services/aiRouter.ts`):**
+   - Build a multi-step tool-calling loop (up to 10 steps) so Gemini (primary) or Local Ollama (fallback) automatically selects the right tool or MCP server, inspects its output, fetches deeper pages if needed, and loops until the user's question is completely answered.
+
+6. **Verification:**
+   - Run `npm run lint` (or `npx tsc --noEmit`) and `node --check electron/main.cjs electron/mcpManager.cjs`, fix any syntax/type errors, and mark `PROGRESS.md` as `100% COMPLETE`.
+
+START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
+
+
+## Checklist
+1. [x] Three-tier live research — electron/liveWeb.cjs, electron/main.cjs, electron/agentModels.cjs, src/services/liveTrends.ts, src/services/entitySearch.ts, src/services/agentDispatcher.ts
+2. [x] Preconfigured MCP and API settings — electron/mcpManager.cjs, electron/main.cjs, electron/preload.cjs, src/components/views/CoreAndAgentsViews.tsx
+3. [x] Workspace tools — electron/workspaceTools.cjs, electron/main.cjs, electron/preload.cjs
+4. [x] Auto-Approve — electron/main.cjs, electron/agentSettings.cjs, src/components/views/CoreAndAgentsViews.tsx
+5. [x] Multi-step loop — src/services/agentDispatcher.ts, src/services/aiRouter.ts, src/App.tsx, electron/agentModels.cjs
+6. [x] Verification
+
+## Current status
+- [x] Replaced PROGRESS.md with the upgraded specification. Restarted at Task 1 and will verify the working tree against each requirement.
+- [x] Task 1: electron/liveWeb.cjs now queries DuckDuckGo HTML and Lite, localized dynamic Google News RSS, Bengali and English Wikipedia, plus optional Gemini grounding in parallel. News retains actual publication timestamps. Main article extraction added.
+- [x] Task 1: added electron/liveBrowser.cjs, an isolated headless Electron Chromium fallback. Requests use the public-address-pinned reader and deny child windows, permissions, downloads and WebSockets.
+- [x] Task 1: electron/agentModels.cjs now exposes shared native Gemini-to-Ollama generation for strictly grounded research and later agent turns.
+- [x] Task 1: electron/main.cjs now runs headless Chromium for blocked, short, or known JS-heavy readings and exposes a validated native synthesis endpoint.
+- [x] Task 1: exposed the native Gemini/Ollama synthesis invoke in electron/preload.cjs.
+- [x] Task 1: typed original publication metadata and model responses in src/types/mikiDesktop.d.ts.
+- [x] Task 1: removed static publisher RSS fallbacks and buildSocialTrendExploreLinks from src/services/liveTrends.ts. Desktop trends now use multi-engine sources; browser news retains only the query-specific Worker.
+- [x] Task 1: src/services/agentDispatcher.ts reads the top two results or a requested URL, passes dated evidence to Gemini/Ollama, and returns raw evidence when synthesis is unavailable.
+- [x] Task 1: src/services/entitySearch.ts now respects native search denial or no-results. Browser-only encyclopedia and Instant Answer lookup remains available.
+- [x] Task 1: updated the existing src/services/liveTrends.test.ts regression expectations for dynamic queries, historical articles, and no fabricated social results.
+- [x] Task 1 implemented. HTML and dated RSS fixtures, syntax, and private-address rejection passed. Live providers and Chromium rendering require separate network verification. Source timestamps are preserved where provided; accuracy depends on source coverage.
+- [x] Task 2: electron/mcpManager.cjs writes five preset servers on first launch, disabled until enabled by the operator. Fetch uses the official uvx package because the requested npm package returns 404. Filesystem follows the selected workspace and Memory persists under userData.
+- [x] Task 2: electron/main.cjs supplies the selected workspace to the MCP manager and restarts workspace-dependent presets when the operator selects another folder.
+- [x] Task 2: src/components/views/CoreAndAgentsViews.tsx shows the exact preset commands, startup behavior, and uvx/npx prerequisites.
+- [x] Task 2 verified all five presets are written on first launch and a local stdio fixture starts, discovers tools, accepts a call and shuts down. Installed MCP SDK already present. External preset launches were not exercised.
+- [x] Task 3 re-verified against the upgraded specification. electron/workspaceTools.cjs and its main/preload IPC handle selected folders, full paths, UTF-8 pagination, file creation/overwrite, and PowerShell execution. Workspace picker already present in the AI Core settings.
+- [x] Task 4: replaced confirmChannels in electron/main.cjs with persisted read, edit, commands, web, and MCP categories. Native confirmation applies when a category is off and when newly enabling Auto-Approve. Power and voice consent remain mandatory.
+- [x] Task 4: added five Auto-Approve checkboxes in src/components/views/CoreAndAgentsViews.tsx. Each saves immediately through Electron and reflects the main process response.
+- [x] Task 4 verified Electron IPC consent with mocked native dialogs: denial blocks execution, Allow runs once, and checked commands skip the popup after approval.
+- [x] Task 5: src/services/aiRouter.ts validates structured tool/final decisions, redacts credentials before native model calls, and routes enabled desktop chat into the agent loop.
+- [x] Task 5: electron/workspaceTools.cjs supports bounded model-sized UTF-8 reads while preserving exact pagination offsets and the default 64 KiB chunk.
+- [x] Task 5: electron/preload.cjs forwards the optional workspace page size.
+- [x] Task 5: added the optional workspace read page-size parameter to the desktop type contract.
+- [x] Task 5: src/services/agentDispatcher.ts implements up to ten validated tool steps, context feedback, dynamic MCP tools, sequential approvals, duplicate-call prevention, and a final response from Gemini or Ollama.
+- [x] Task 5: wired the opt-in multi-step desktop route and tool activity logging into the normal typed chat path in src/App.tsx.
+- [x] Verified live trends regression and the multi-step agent using deterministic model and tool fixtures.
+- [x] Task 5 verified with deterministic Gemini/Ollama and tool adapters: default Gemini order, Ollama continuation, search then deep fetch then dynamic MCP, native denial termination, and ten-tool limit.
+- [x] Live public HTTPS smoke passed: search returned DuckDuckGo and Google News publishers with source dates, and the static reader extracted Example Domain.
+- Headless Electron launch returned without a test report. A result-file check is pending.
+- [x] Task 6 review: src/services/aiRouter.ts now allows the desktop loop to report an incomplete run distinctly from a completed reply.
+- [x] Task 6 review: src/services/agentDispatcher.ts marks cancelled, interrupted, and exhausted tool runs as incomplete.
+- [x] Task 6 review: src/App.tsx records incomplete autonomous runs as unsuccessful and avoids saving their status messages as user artifacts.
+- [x] Task 6: corrected the Chromium verification record to require a positive result from the running app.
+- [x] Final npm run lint, node --check for all eight touched Electron files, and scoped git diff --check passed.
+- [x] Task 6 review: electron/liveWeb.cjs now preserves explicit article publication metadata for source checking and exposes upstream headers to the isolated renderer proxy.
+- [x] Task 6 review: electron/liveBrowser.cjs preserves origin access, CSP and MIME policy headers on fetched JS and article responses.
+- [x] Task 6: selected gemini-3.8-flash in electron/agentModels.cjs after the former default returned 404. Google AI Studio documents Search and structured output for the new default. Live calls reached Google but returned HTTP 503 and HTTP 429.
+- [x] Verified native Ollama fallback and its HTTP request format against a local fixture. No live Ollama daemon was listening at the default URL.
+- [x] Task 6 review: electron/main.cjs rejects a workspace action if its relative base changes while approval is pending, and the header now reflects the desktop tool model.
+
+## Final status
+100% COMPLETE for implementation and the requested lint and syntax checks.
+
+- [x] Reran npm run lint, all eight Electron node --check commands, and scoped git diff --check after the final edits.
+- [x] Verified public DuckDuckGo and Google News results, dated RSS parsing, static page extraction, local MCP stdio discovery/calls, workspace overwrite and shell execution, desktop approval, and the ten-step agent loop.
+- Chromium reader protocol, extraction flow, and cleanup passed with Electron API stubs. Full GUI Electron exited without a fixture report, so real Chromium rendering remains unverified.
+- Gemini 3.8 Flash is listed for the configured key. Live generation and grounding returned HTTP 503 and 429. The Ollama HTTP fallback passed against a local compatible fixture; a live daemon was not reachable at the default address.
+- Five MCP presets ship disabled until enabled. The official Fetch preset uses uvx because the named npm package returns 404. External presets were not launched in verification.
+- Live source coverage and provider availability limit factual accuracy. The application preserves publication timestamps when available and requests source-grounded answers.
+
+## Windows release follow-up
+1. [x] Switch the Fetch MCP preset to the installed Python module and migrate the exact legacy preset.
+2. [x] Run lint and package the Windows installer. Record the exact generated path.
+
+- [x] Ran `npm install @modelcontextprotocol/sdk --legacy-peer-deps` in the project root. The registry-enabled retry succeeded. npm reported six dependency advisories and skipped install scripts subject to its approval settings.
+- [x] Windows release: electron/mcpManager.cjs now seeds Python Fetch and migrates the prior exact uvx preset in userData/mcp_settings.json on startup, preserving enabled state and stored environment.
+- [x] Windows release: updated the Python Fetch prerequisite shown in src/components/views/CoreAndAgentsViews.tsx.
+- [x] Verified a fresh Python preset, migration of an enabled uvx preset, and discovery of the Fetch tool from the installed Python MCP server.
+- [x] npm run lint passed. Windows packaging is next.
+- [x] The standard build script bumped package.json from 1.0.14 to 1.0.15. Vite production build passed and Electron Builder started x64 packaging.
+- [x] npm run electron:build exited successfully. Verified the unsigned Windows x64 NSIS installer at C:\Users\bijoy\OneDrive\Desktop\MikiAI-1\release\MIKI-AI-Setup-1.0.15.exe (177681321 bytes). SHA-256 9670C66E5FAC4B231CA657E450AE192D3AB0D287019AE2A960B2F021590C8DF7.
+- [x] Windows MCP detection: electron/mcpManager.cjs resolves commands via PATH-only where.exe or explicit file paths, prefers npm/npx .cmd shims, selects uvx then Python for the built-in Fetch preset, and reports missing commands per server.
+- [x] Windows MCP detection: src/components/views/CoreAndAgentsViews.tsx now refreshes startup status automatically so missing-command errors appear without a manual refresh, and explains the uvx and Python launcher order.
+- [x] Windows MCP integration check passed for uvx preference, Python fallback, npm/npx shims, explicit executable paths, and missing-command status.
+- [x] Windows MCP auto-detection complete. npm run lint, node --check for electron/mcpManager.cjs, and scoped git diff --check passed. The existing installer predates this change.
+- [x] Pre-push cleanup: .gitignore now excludes generated audio and video and local MCP configuration. Existing release, dist, and environment ignore rules remain in force.
+- [x] Pre-push cleanup: src/data/seedData.ts starts with empty tool and workflow collections. Built-in agents and provider settings remain available. Telemetry uses zero sentinels until live readings arrive.
+- [x] Pre-push cleanup: src/services/videoStudio.ts starts new projects without a subject or scenes and uses blank layout definitions for explicit composition template use.
+- [x] Pre-push cleanup: src/components/views/VideoStudioView.tsx displays an empty project and editor on first use, preserves saved drafts and explicit templates, and prevents exporting an empty timeline.
+- [x] Pre-push cleanup: src/services/customTsxRunner.ts now takes metrics and scenes from input and uses empty template states instead of made-up metrics and storyboard records.
+- [x] Pre-push cleanup: src/App.tsx no longer bundles the generated film score or defaults to it for new renders. User-selected music still works, and an empty storyboard routes to generation.
+- [x] Pre-push cleanup: repaired the pre-existing desktop test harness to initialize approval settings and use the real atomic writer. The regression checks both rejected and approved overwrites and retains the path and consent checks.
+- [x] Pre-push cleanup: removed 109 generated renders, screenshots, and score copies. Protected tracked brand assets passed SHA-256 comparison; operator and app avatars and Windows installer were retained.
+- [x] Audited src/services/liveTrends.ts: live source fetching and empty results are already in place, and no fabricated sources were present.
+- [x] Pre-push cleanup: src/services/motionClips.test.ts now supplies a topic fixture explicitly so motion tests exercise the same behavior with empty new-project defaults.
+- [x] Pre-push cleanup: src/services/videoProduction.test.ts supplies an explicit topic for the outage and cancellation assertions.
+- [x] Pre-push cleanup: removed invented ratings and growth and efficiency claims from the offline storyboard layouts in src/services/videoStudio.ts.
+
+## Pre-push cleanup verification
+- [x] Removed 109 generated media files and build copies. Verified the protected brand files by SHA-256 and preserved app avatars and the previous Windows installer.
+- [x] Removed startup sample records and bundled music, and replaced fabricated metrics and offline storyboard claims with empty states or input-driven layouts.
+- [x] Confirmed generated output folders, media extensions, local MCP settings, and local environment files are ignored.
+- [x] npm run lint passed, npm test passed all 202 tests, and the production Vite build passed.
+- [x] The operator approved publishing the current desktop and cinema updates together with the cleanup.

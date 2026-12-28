@@ -70,7 +70,7 @@ test('buildFfmpegArgs returns shell-safe argument array with trim, scale, speed,
   const vf = args[args.indexOf('-vf') + 1];
   assert.ok(vf.includes('scale=2160:3840'));
   assert.ok(vf.includes('setpts=0.5000*PTS'));
-  assert.ok(vf.includes('drawtext='));
+  assert.ok(!vf.includes('drawtext='));
   assert.equal(args[args.length - 1], 'C:\\Users\\Boss\\Downloads\\out-4k-portrait.mp4');
 });
 

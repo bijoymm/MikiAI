@@ -5,12 +5,13 @@ import {
 } from './hybridMediaEngine';
 
 import { animateShot, divideText, timeShots } from './motionClips';
+import { cinematicVoice } from './cinematicVoice';
 import { narrate, recordedParts } from './narration';
 
 const lipSync = /lip[ -]?sync|লিপ[ -]?সিঙ্ক|লিপ[ -]?সিংক|ঠোঁট মিলিয়ে/gi;
-const action = /ai acting|live action|ai video|অভিনয়|অভিনয়|চলাফেরা|এআই ভিডিও/gi;
+const action = /cinematic|সিনেম্যাটিক|live[- ]action|ai acting|ai video|অভিনয়|অভিনয়|চলাফেরা|এআই ভিডিও/gi;
 export type VideoBrief = Partial<Pick<VideoProjectSpec, 'topic' | 'durationSec' | 'aspect' |
-  'visualStyle' | 'outputFormat' | 'resolution' | 'voiceEngine' | 'language' | 'musicMode' | 'muteAudio' | 'motionMode'>>;
+  'visualStyle' | 'outputFormat' | 'resolution' | 'voiceEngine' | 'language' | 'musicMode' | 'muteAudio' | 'enableCaptions' | 'motionMode'>>;
 const numbers: Record<string, number> = {
   এক: 1, দুই: 2, তিন: 3, চার: 4, পাঁচ: 5, ছয়: 6, দশ: 10, পনেরো: 15, বিশ: 20, ত্রিশ: 30,
   চল্লিশ: 40, পঁয়তাল্লিশ: 45, ষাট: 60, ek: 1, dui: 2, tin: 3, dosh: 10, bish: 20, trish: 30,
@@ -43,6 +44,8 @@ export function readVideoBrief(raw: string, previous: VideoBrief = {}) {
   }
   const look = text.match(style)?.at(-1);
   if (look) brief.visualStyle = /cartoon|কার্টুন|animated|3d animation/i.test(look) ? 'pixar-3d' : 'realistic';
+  if (/no subtitles|without subtitles|সাবটাইটেল ছাড়া|সাবটাইটেল ছাড়া/i.test(text)) brief.enableCaptions=false;
+  else if (/subtitles|captions|সাবটাইটেল/i.test(text)) brief.enableCaptions=true;
   if (text.match(lipSync)) brief.motionMode = 'dialogue';
   else if (text.match(action)) brief.motionMode = 'action';
   else if (/slideshow|স্লাইডশো/.test(text)) brief.motionMode = 'slides';
@@ -90,8 +93,9 @@ export async function produceVideo(
 ): Promise<VideoProjectSpec> {
   const topic = (spec.topic || spec.title).trim();
   const language = spec.language || 'bn';
-  const visualStyle = spec.visualStyle || 'pixar-3d';
-  const musicUrl = selectMusic(spec);
+  const visualStyle = spec.visualStyle || 'realistic';
+  spec = {...spec,visualStyle,motionMode:spec.motionMode || 'action',burnOverlayText:false,enableCaptions:spec.enableCaptions===true};
+  const musicUrl = selectMusic(spec) || (!spec.muteAudio && spec.musicMode!=='off' ? adapters.defaultMusicUrl : null) || null;
   let currentProgress = 0;
   const progress = (stage:string, percent:number) => { currentProgress = percent; report(stage,percent); };
   const previousFallback = adapters.onFallback;
@@ -121,7 +125,7 @@ export async function produceVideo(
       count>1 && 'Write part '+(chapter+1)+' of '+count+'. Continue the same original story. Only conclude in the final part.',
       previous && 'Previous ending: '+previous.narration+' Cast and setting: '+previous.visualPrompt,
       sections[chapter] && 'Plan visuals for this supplied narration: '+sections[chapter],
-      moving && 'Use only fictional adults. Include detailed action and camera direction in English in each visualPrompt.',
+      visualStyle==='pixar-3d' ? 'Use original stylized 3D animation for the visuals.' : 'Use a continuous live-action visual style.',
       spec.motionMode==='dialogue' && 'Narration must be direct dialogue only, one short line per shot. One visible speaking adult facing camera, no narrator.',
     ].filter(Boolean).join(' ');
     const result = await generateStoryboardHybrid(topic, {language,durationSec:Math.round(spec.durationSec/count),direction},adapters);
@@ -138,9 +142,11 @@ export async function produceVideo(
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
   const scale = Math.min(1,1280/Math.max(dims.width,dims.height));
   const narration = custom || stories.map(s=>s.narrationScript).join(' ');
+  const onVoice=(part:number,total:number)=>progress('ভয়েসওভার '+part+'/'+total,10+Math.round(10*part/total));
   const voice = spec.muteAudio || spec.motionMode==='dialogue' ? null :
-    await narrate(narration,language,spec.voiceEngine,signal,(part,total)=>
-      progress('ভয়েসওভার '+part+'/'+total,10+Math.round(10*part/total)),adapters);
+    spec.motionMode==='action' && typeof OfflineAudioContext!=='undefined'
+      ? await cinematicVoice(scenes,spec,signal,onVoice,adapters)
+      : await narrate(narration,language,spec.voiceEngine,signal,onVoice,adapters);
   try {
     if (visualStyle!=='motion-graphics') for (const [i,scene] of scenes.entries()) {
       check();

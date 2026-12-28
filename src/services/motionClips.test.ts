@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {splitNarration} from './narration';
 import {animateShot,timeShots} from './motionClips';
 import {readVideoBrief,produceVideo} from './videoProduction';
-import {DEFAULT_VIDEO_SPEC as base, DEFAULT_VIDEO_SCENES} from './videoStudio';
+import {DEFAULT_VIDEO_SPEC, DEFAULT_VIDEO_SCENES} from './videoStudio';
+
+const base = {...DEFAULT_VIDEO_SPEC, topic: 'A walk by the river'};
 
 const story = DEFAULT_VIDEO_SCENES.slice(0,2).map((s,i)=>({...s,narration:['হ্যালো।','কেমন আছো?'][i]}));
 const signal = new AbortController().signal;
@@ -31,7 +33,7 @@ test('all billable durations are bounded and add up to exactly the time requeste
 });
 test('a 15-minute script is planned in chapters and returns every scene',async()=>{
   let calls=0;
-  const result=await produceVideo({...base,muteAudio:true,durationSec:900,visualStyle:'motion-graphics'},signal,()=>{},{
+  const result=await produceVideo({...base,muteAudio:true,motionMode:'slides',durationSec:900,visualStyle:'motion-graphics'},signal,()=>{},{
     fetchImpl:async()=>{calls++;return Response.json({text:JSON.stringify({scenes:story})});},
   });
   assert.equal(calls,15);

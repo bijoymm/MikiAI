@@ -357,15 +357,6 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       const fadeStart = Math.max(0, outDuration - fadeOut);
       vf.push(`fade=t=out:st=${fadeStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`);
     }
-    if (spec.burnOverlayText && spec.title) {
-      const safeTitle = sanitizeOverlayText(spec.title, 64);
-      if (safeTitle.length > 0) {
-        const fontSize = Math.max(24, Math.round(dims.height * 0.045));
-        vf.push(
-          `drawtext=text='${safeTitle}':fontcolor=white:fontsize=${fontSize}:x=(w-text_w)/2:y=h-text_h-${Math.round(dims.height * 0.08)}:box=1:boxcolor=black@0.45:boxborderw=14`
-        );
-      }
-    }
     args.push('-vf', vf.join(','));
 
     if (muteAudio) {
@@ -586,7 +577,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
         voiceoverUrl: typeof spec.voiceoverUrl === 'string' ? spec.voiceoverUrl : null,
         musicUrl: typeof spec.musicUrl === 'string' ? spec.musicUrl : null,
         musicVolume: clampNum(spec.musicVolume, 0, 1, 0.15),
-        enableCaptions: spec.enableCaptions !== false,
+        enableCaptions: spec.enableCaptions === true,
         muteAudio: Boolean(spec.muteAudio),
       };
       const composition = await selectComposition({
@@ -675,8 +666,9 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       return { ok: false, output: 'Bundled FFmpeg binary not available for MP4 conversion.' };
     }
     const bytes = payload?.bytes;
-    if (!(bytes instanceof Uint8Array) || bytes.length < 100 ||
-        Buffer.from(bytes.subarray(0, 4)).toString('hex') !== '1a45dfa3') {
+    const cinema=payload?.cinema;
+    if (!cinema && (!(bytes instanceof Uint8Array) || bytes.length < 100 ||
+        Buffer.from(bytes.subarray(0, 4)).toString('hex') !== '1a45dfa3')) {
       return { ok: false, output: 'Invalid WebM recording.' };
     }
     const resolution = Object.prototype.hasOwnProperty.call(RESOLUTION_TABLE, payload.resolution)
@@ -696,7 +688,8 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
 
     const jobId = `mp4-${crypto.randomUUID().slice(0, 8)}`;
     const tmpWebm = path.join(os.tmpdir(), `miki-src-${jobId}.webm`);
-    const tempFiles = [tmpWebm];
+    const tempFiles = [];
+    let cinemaArgs;
 
     const cleanupTmp = () => {
       for (const file of tempFiles) {
@@ -709,8 +702,23 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
     };
 
     try {
-      await fs.promises.writeFile(tmpWebm, bytes, { flag: 'wx' });
+      if(cinema){
+        activeJobId=jobId;
+        cinemaArgs=await require('./cinema.cjs').cinemaArgs(cinema,
+          {...dims,duration:expectedSec,fps,mute:muteAudio},async (data,suffix)=>{
+            if(activeJobId!==jobId) throw Error('Cancelled');
+            const file=tmpWebm+'.'+suffix;
+            await fs.promises.writeFile(file,data,{flag:'wx'});
+            tempFiles.push(file);
+            return file;
+          });
+        if(activeJobId!==jobId)throw Error('Cancelled');
+      } else {
+        await fs.promises.writeFile(tmpWebm, bytes, { flag: 'wx' });
+        tempFiles.push(tmpWebm);
+      }
     } catch (err) {
+      if(activeJobId===jobId)activeJobId=null;
       cleanupTmp();
       return { ok: false, output: err instanceof Error ? err.message : 'Failed to write temp media files.' };
     }
@@ -727,10 +735,12 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
       filename,
     });
 
-    const args = ['-n', '-hide_banner', '-loglevel', 'info', '-f', 'matroska', '-i', tmpWebm];
+    const args = ['-n', '-hide_banner', '-loglevel', 'info', ...(cinemaArgs || ['-f','matroska','-i',tmpWebm])];
     const vf = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=#040914,setsar=1,fps=${fps}`;
 
-    if (muteAudio) {
+    if (cinemaArgs) {
+      // Both streams are mapped by the cinematic filter graph.
+    } else if (muteAudio) {
       args.push('-vf', vf, '-an');
     } else {
       // Preserve any audio embedded in the WebM source (no forced -an!)
@@ -761,7 +771,7 @@ function createVideoEngine({ app, dialog, getMainWindow, shell }) {
         const text = String(chunk || '');
         stderrTail = (stderrTail + text).slice(-2000);
         const parsedDur = parseTimeSeconds(text, /Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
-        if (parsedDur && parsedDur > 0.5) durationSec = parsedDur;
+        if (!cinema && parsedDur && parsedDur > 0.5) durationSec = parsedDur;
         const t = parseTimeSeconds(text, /time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
         if (t !== null && durationSec > 0) {
           const ratio = Math.min(1, Math.max(0, t / durationSec));

@@ -1,7 +1,9 @@
+import { shotTimeline } from './shotTimeline';
 import type {VideoProjectSpec} from './videoStudio';
 
 // Retain only two decoders. Audio is connected exclusively to the recording stream.
 export function clipPlayback(spec: VideoProjectSpec, ctx: AudioContext | null, signal: AbortSignal) {
+  const timeline=shotTimeline(spec.scenes || [],Math.round(spec.durationSec*spec.fps),spec.fps);
   const clips = new Map<number, HTMLVideoElement>();
   const mix = ctx?.createDynamicsCompressor();
   let current = -1;
@@ -29,22 +31,23 @@ export function clipPlayback(spec: VideoProjectSpec, ctx: AudioContext | null, s
     el.onerror=()=>{ problem=Error('MP4 decoding failed at shot '+(index+1)); };
     el.onloadedmetadata=()=>{
       if (scene.durationInFrames && Number.isFinite(el.duration)) {
-        el.playbackRate=Math.max(.5, Math.min(2,el.duration*spec.fps/scene.durationInFrames));
+        el.playbackRate=Math.max(.1, Math.min(8,el.duration*spec.fps/timeline[index].playFrames));
       }
     };
     el.src=scene.videoUrl;
     return el;
   }
-  function activate(index:number) {
+  function activate(index:number,blending=false) {
     signal.throwIfAborted();
     if (problem) throw problem;
-    if (index===current) return clips.get(index);
-    for (const id of clips.keys()) if (id!==index) release(id);
-    current=index;
+    for(const id of clips.keys()) if(id<index-(blending?1:0) || id>index+1) release(id);
     const el=clips.get(index) || load(index);
-    if (el) void el.play().catch(()=>{ if (current===index) problem=Error('Cannot play shot '+(index+1)); });
-    load(index+1);
-    return el;
+    if(current!==index){
+      current=index;
+      if(el) void el.play().catch(()=>{ if(current===index) problem=Error('Cannot play shot '+(index+1)); });
+    }
+    if(!blending && !clips.has(index+1)) load(index+1);
+    return {video:el,previous:blending ? clips.get(index-1) : undefined};
   }
   async function prepare() {
     const first = load(0);

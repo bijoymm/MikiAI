@@ -25,6 +25,53 @@ export interface DesktopActionResult {
   data?: Record<string, unknown>;
 }
 
+export interface DesktopWebResult {
+  title: string;
+  url: string;
+  snippet: string;
+  source: string;
+  publishedAt?: string;
+}
+
+export interface DesktopModelReply {
+  text: string;
+  model: string;
+  provider: 'gemini' | 'ollama';
+}
+
+export type DesktopApprovalCategory = 'read' | 'edit' | 'commands' | 'web' | 'mcp';
+
+export interface DesktopAgentSettings {
+  enabled: boolean;
+  hasGeminiKey: boolean;
+  loadError?: string;
+  geminiModel: string;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  workspace: string;
+  autoApprove: Partial<Record<DesktopApprovalCategory, boolean>>;
+}
+
+export interface DesktopMcpConfig {
+  id: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  env?: Record<string, string>;
+}
+
+export interface DesktopMcpServer extends DesktopMcpConfig {
+  envKeys?: string[];
+  status: 'connected' | 'connecting' | 'disconnected' | 'disabled' | 'error';
+  error?: string;
+  tools: { name: string; description?: string; inputSchema: Record<string, unknown> }[];
+}
+
+export interface DesktopMcpStatus<Server = DesktopMcpServer> {
+  error?: string;
+  servers: Server[];
+}
+
 export interface MikiDesktopBridge {
   isElectron: true;
   platform: string;
@@ -57,8 +104,22 @@ export interface MikiDesktopBridge {
       | 'sleep'
   ) => Promise<DesktopActionResult>;
   organizeFolder?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music') => Promise<DesktopActionResult>;
-  liveSearch?: (query: string) => Promise<DesktopActionResult>;
+  liveSearch?: (query: string) => Promise<DesktopActionResult & { data?: { results?: DesktopWebResult[] } }>;
   liveRead?: (url: string) => Promise<DesktopActionResult>;
+  generateAgentText?: (prompt: string, options?: { json?: boolean; preferred?: DesktopModelReply['provider'] }) => Promise<DesktopModelReply>;
+  getAgentSettings?: () => Promise<DesktopAgentSettings>;
+  saveAgentSettings?: (settings: Partial<DesktopAgentSettings> & { geminiApiKey?: string }) => Promise<DesktopAgentSettings>;
+  listMcp?: {
+    (options: { includeConfig: true; refresh?: boolean }): Promise<DesktopMcpStatus>;
+    (options?: { refresh?: boolean }): Promise<DesktopMcpStatus<Pick<DesktopMcpServer, 'id' | 'enabled' | 'status' | 'error' | 'tools'>>>;
+  };
+  saveMcpConfig?: (servers: DesktopMcpConfig[]) => Promise<DesktopMcpStatus>;
+  callMcp?: (serverId: string, name: string, args: Record<string, unknown>) => Promise<DesktopActionResult>;
+  selectWorkspace?: () => Promise<DesktopAgentSettings>;
+  listWorkspace?: (path?: string) => Promise<DesktopActionResult>;
+  readWorkspace?: (path: string, offset?: number, maxBytes?: number) => Promise<DesktopActionResult & { data?: { nextOffset?: number | null } }>;
+  writeWorkspace?: (path: string, content: string) => Promise<DesktopActionResult>;
+  runWorkspaceCommand?: (command: string, cwd?: string) => Promise<DesktopActionResult>;
   listUserFiles: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', query?: string) => Promise<DesktopActionResult>;
   readUserTextFile: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', filename: string) => Promise<DesktopActionResult>;
   writeUserTextFile: (
@@ -169,7 +230,8 @@ export interface MikiDesktopVideoBridge {
   renderFfmpeg: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
   renderRemotion: (spec: Record<string, unknown>) => Promise<DesktopActionResult>;
   convertToMp4?: (payload: {
-    bytes: Uint8Array;
+    bytes?: Uint8Array;
+    cinema?: NonNullable<Awaited<ReturnType<typeof import('../services/cinemaExport').cinemaInputs>>>;
     title?: string;
     outputFilename?: string;
     resolution: string;

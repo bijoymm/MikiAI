@@ -10,8 +10,8 @@ export function pcVideoPayload(spec:VideoProjectSpec) {
   return {
     topic:(spec.topic || spec.title).trim(),aspect:spec.aspect,resolution:spec.resolution,
     outputFormat:spec.outputFormat || 'mp4',durationSec:spec.durationSec,
-    visualStyle:spec.visualStyle || 'realistic',motionMode:spec.motionMode || 'slides',
-    language:spec.language || 'bn', muteAudio:!!spec.muteAudio,enableCaptions:spec.enableCaptions!==false,
+    visualStyle:spec.visualStyle || 'realistic',motionMode:spec.motionMode || 'action',
+    language:spec.language || 'bn', muteAudio:!!spec.muteAudio,enableCaptions:spec.enableCaptions===true,
     musicMode:spec.musicMode==='off' ? 'off' : 'auto',
   };
 }

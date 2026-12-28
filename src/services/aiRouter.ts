@@ -13,6 +13,7 @@
 
 import { generateMikiReply } from '../utils/mikiLogic';
 import { redactSecrets } from './security';
+import type { DesktopModelReply } from '../types/mikiDesktop';
 
 import { CLOUD_FALLBACK_ENDPOINT, fetchWithWorkerAuth } from './workerClient';
 export { CLOUD_FALLBACK_ENDPOINT };
@@ -44,6 +45,7 @@ export interface RouteAttempt {
 
 export interface RouteResult {
   reply: string;
+  completed?: boolean;
   providerId: RoutedProviderId;
   providerUsed: string;
   usedFallback: boolean;
@@ -75,6 +77,42 @@ export interface RouterOptions {
   };
   /** Set true only when running against a real local PC + cloud proxy backend. */
   useLiveEndpoints?: boolean;
+  runDesktopAgent?: (prompt: string) => Promise<RouteResult | undefined>;
+}
+
+export type DesktopAgentDecision =
+  | { type: 'tool'; name: string; args: Record<string, unknown> }
+  | { type: 'final'; answer: string };
+
+export function parseDesktopAgentDecision(raw: string): DesktopAgentDecision {
+  const parsed: unknown = JSON.parse(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid agent response.');
+  if ('type' in parsed && parsed.type === 'final' && 'answer' in parsed && typeof parsed.answer === 'string' && parsed.answer.trim()) {
+    return { type: 'final', answer: parsed.answer.trim() };
+  }
+  if ('type' in parsed && parsed.type === 'tool' && 'name' in parsed && typeof parsed.name === 'string' &&
+      'args' in parsed && parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args)) {
+    return { type: 'tool', name: parsed.name, args: parsed.args as Record<string, unknown> };
+  }
+  throw new Error('Invalid agent decision.');
+}
+
+export async function routeDesktopAgentTurn(
+  generate: (prompt: string, options: { json: boolean; preferred: DesktopModelReply['provider'] }) => Promise<DesktopModelReply>,
+  prompt: string,
+  preferred: DesktopModelReply['provider'],
+): Promise<{ decision: DesktopAgentDecision; model: DesktopModelReply }> {
+  const safePrompt = redactSecrets(prompt).redacted;
+  const model = await generate(safePrompt, { json: true, preferred });
+  try {
+    return { decision: parseDesktopAgentDecision(model.text), model };
+  } catch {
+    const retry = await generate(safePrompt + '\nReturn exactly one valid JSON object in the required format.', {
+      json: true,
+      preferred: model.provider === 'gemini' ? 'ollama' : 'gemini',
+    });
+    return { decision: parseDesktopAgentDecision(retry.text), model: retry };
+  }
 }
 
 /**
@@ -186,6 +224,8 @@ export async function routeGeneralCommand(
   context: RouterContextSummary,
   options: RouterOptions
 ): Promise<RouteResult> {
+  const desktop = await options.runDesktopAgent?.(prompt);
+  if (desktop) return desktop;
   const attempts: RouteAttempt[] = [];
   let localReachable = options.localPcOnline;
 

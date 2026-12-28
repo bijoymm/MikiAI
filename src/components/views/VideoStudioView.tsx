@@ -1,3 +1,4 @@
+import { shotTimeline, subtitleAt } from '../../services/shotTimeline';
 import { MikiAvatar } from '../MikiAvatar';
 import {Capacitor} from '@capacitor/core';
 import { Player } from '@remotion/player';
@@ -60,7 +61,6 @@ import type { LocalEnginesStatus } from '../../types/mikiDesktop';
 import {
   ASPECT_LABELS,
   buildSafeOutputFilename,
-  DEFAULT_VIDEO_SCENES,
   getVideoDimensions,
   parseVideoCommandIntent,
   RESOLUTION_LABELS,
@@ -117,7 +117,7 @@ function generateLiveCompositionCode(spec: VideoProjectSpec): string {
   const safeTitle = JSON.stringify(spec.title);
   const safeSubtitle = JSON.stringify(spec.subtitle);
   const safeBadge = JSON.stringify(spec.badgeText);
-  const scenesJson = JSON.stringify(spec.scenes ?? DEFAULT_VIDEO_SCENES, (key,value)=>/^(audio|video|image)Url$/.test(key)?undefined:value, 2)
+  const scenesJson = JSON.stringify(spec.scenes ?? [], (key,value)=>/^(audio|video|image)Url$/.test(key)?undefined:value, 2)
     .split('\n')
     .map((line, i) => (i === 0 ? line : `      ${line}`))
     .join('\n');
@@ -158,7 +158,7 @@ export async function exportBrowserWebmVideo(
   signal: AbortSignal
 ): Promise<{ blob: Blob; filename: string }> {
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
-  const palette = THEME_PALETTES[spec.theme] ?? THEME_PALETTES.cyber;
+
 
   const {width: cw, height: ch} = dims;
 
@@ -183,32 +183,10 @@ export async function exportBrowserWebmVideo(
   if (!mimeType) throw Error('This browser cannot export ' + format + '. Choose WebM or the desktop app.');
   const fps = Math.max(15, Math.min(60, spec.fps || 30));
 
-  const activeScenes: VideoScene[] =
-    Array.isArray(spec.scenes) && spec.scenes.length > 0
-      ? spec.scenes
-      : [
-          { ...DEFAULT_VIDEO_SCENES[0], headline: spec.title, body: spec.subtitle },
-          ...DEFAULT_VIDEO_SCENES.slice(1),
-        ];
-  const sceneCount = activeScenes.length;
-  const durationMs = Math.max(4000, Math.min(MAX_VIDEO_DURATION_SEC * 1000, Math.round(spec.durationSec * 1000)));
-  const rawWeights = activeScenes.map((s) =>
-    typeof s.durationInFrames === 'number' && s.durationInFrames > 0
-      ? s.durationInFrames
-      : durationMs / sceneCount
-  );
-  const weightSum = rawWeights.reduce((a, b) => a + b, 0) || 1;
-  const sceneStartsMs: number[] = [];
-  const sceneLengthsMs: number[] = [];
-  let cursorMs = 0;
-  for (let i = 0; i < sceneCount; i++) {
-    const len = (rawWeights[i] / weightSum) * durationMs;
-    sceneStartsMs.push(cursorMs);
-    sceneLengthsMs.push(len);
-    cursorMs += len;
-  }
-
-  // Preload AI-generated scene images so Ken Burns animations draw cleanly with zero flicker
+  const activeScenes = spec.scenes ?? [];
+  if (!activeScenes.length || activeScenes.some(s=>!s.videoUrl && !s.imageUrl)) throw Error('Generate the shots before exporting.');
+  const durationMs = spec.durationSec*1000;
+  const cuts=shotTimeline(activeScenes,Math.round(spec.durationSec*fps),fps);
   const loadedImages = new Map<string, HTMLImageElement>();
   await Promise.all(
     activeScenes
@@ -229,408 +207,37 @@ export async function exportBrowserWebmVideo(
   );
 
   const minDim = Math.min(cw, ch);
-  const isPortrait = ch > cw;
-
-  const drawWrapped = (
-    text: string,
-    x: number,
-    y: number,
-    maxWidth: number,
-    lineHeight: number,
-    maxLines = 3,
-    align: CanvasTextAlign = 'center'
-  ): number => {
-    ctx.textAlign = align;
-    const words = String(text || '').split(/\s+/).filter(Boolean);
-    const lines: string[] = [];
-    let current = '';
-    for (const word of words) {
-      const test = current ? `${current} ${word}` : word;
-      if (ctx.measureText(test).width > maxWidth && current) {
-        lines.push(current);
-        current = word;
-        if (lines.length === maxLines - 1) break;
-      } else {
-        current = test;
-      }
-    }
-    if (current) lines.push(current);
-    lines.forEach((line, idx) => ctx.fillText(line, x, y + idx * lineHeight));
-    return y + lines.length * lineHeight;
-  };
-
-  const drawRoundedRect = (x: number, y: number, w: number, h: number, r: number) => {
-    const rad = Math.min(r, w / 2, h / 2);
-    ctx.beginPath();
-    ctx.moveTo(x + rad, y);
-    ctx.arcTo(x + w, y, x + w, y + h, rad);
-    ctx.arcTo(x + w, y + h, x, y + h, rad);
-    ctx.arcTo(x, y + h, x, y, rad);
-    ctx.arcTo(x, y, x + w, y, rad);
-    ctx.closePath();
-  };
-
-  const drawFrame = (t: number) => {
-    const progress = Math.min(1, t / durationMs);
-    let sceneIdx = sceneCount - 1;
-    for (let i = 0; i < sceneCount; i++) {
-      if (t < sceneStartsMs[i] + sceneLengthsMs[i]) {
-        sceneIdx = i;
-        break;
-      }
-    }
-    const localMs = Math.max(0, t - sceneStartsMs[sceneIdx]);
-    const sceneDurMs = Math.max(1, sceneLengthsMs[sceneIdx]);
-    const localRatio = Math.min(1, Math.max(0, localMs / sceneDurMs));
-    const scene = activeScenes[sceneIdx];
-    const video = audio.activate(sceneIdx);
-    if (video) {
-      if (video.readyState < 2) return;
-      const scale = Math.max(cw/video.videoWidth,ch/video.videoHeight);
-      const w = scale*video.videoWidth, h = scale*video.videoHeight;
-      ctx.drawImage(video,(cw-w)/2,(ch-h)/2,w,h);
-      if (spec.enableCaptions!==false && scene.caption) {
-        ctx.save();
-        ctx.fillStyle='rgba(0,0,0,0.66)';
-        ctx.fillRect(cw*.06,ch*.78,cw*.88,minDim*.16);
-        ctx.fillStyle='white';
-        ctx.font='600 '+(minDim*.039)+'px sans-serif';
-        drawWrapped(scene.caption,cw/2,ch*.78+minDim*.053,cw*.83,minDim*.053,2,'center');
-        ctx.restore();
-      }
-      return;
-    }
-
-    const fadeIn = Math.min(1, localRatio / 0.14);
-    const fadeOut = localRatio > 0.86 ? (1 - localRatio) / 0.14 : 1;
-    const sceneAlpha = Math.max(0, Math.min(1, fadeIn, fadeOut));
-    const slideOffset = (1 - Math.min(1, localRatio / 0.22)) * (minDim * 0.045);
-
-    // 1. Background gradient or Ken Burns AI-generated visual image
-    const grad = ctx.createLinearGradient(0, 0, cw, ch);
-    grad.addColorStop(0, palette.bgStart);
-    grad.addColorStop(1, palette.bgEnd);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, cw, ch);
-
-    const bgImg = loadedImages.get(scene.id);
-    if (bgImg && bgImg.naturalWidth > 0) {
-      const kbScale = 1.02 + localRatio * 0.1;
-      const panX = (sceneIdx % 2 === 0 ? -1 : 1) * (localRatio - 0.5) * cw * 0.025;
-      const imgAspect = bgImg.naturalWidth / bgImg.naturalHeight;
-      const canvasAspect = cw / ch;
-      const drawW = imgAspect > canvasAspect ? ch * imgAspect * kbScale : cw * kbScale;
-      const drawH = imgAspect > canvasAspect ? ch * kbScale : (cw / imgAspect) * kbScale;
+  const drawFrame=(time:number)=>{
+    const frame=Math.min(spec.durationSec*fps-1,Math.max(0,time*fps/1000));
+    const i=cuts.findIndex(c=>frame<c.start+c.length);
+    const cut=cuts[i];
+    const pos=frame-cut.start;
+    const blending=pos<cut.fade;
+    const {video,previous}=audio.activate(i,blending);
+    const paint=(index:number,el:HTMLVideoElement|undefined,alpha:number)=>{
+      const source=el || loadedImages.get(activeScenes[index].id);
+      if(!source || (el && el.readyState<2)) throw Error('Cannot decode shot '+(index+1));
+      const width=el ? el.videoWidth : source.width;
+      const height=el ? el.videoHeight : source.height;
+      const scale=Math.max(cw/width,ch/height);
+      ctx.globalAlpha=alpha;
+      ctx.drawImage(source,(cw-width*scale)/2,(ch-height*scale)/2,width*scale,height*scale);
+      ctx.globalAlpha=1;
+    };
+    if(blending) paint(i-1,previous,1);
+    paint(i,video,blending ? pos/cut.fade : 1);
+    if(spec.enableCaptions===true){
+      const line=subtitleAt(activeScenes[i],pos/cut.length);
       ctx.save();
-      ctx.globalAlpha = Math.max(0.18, sceneAlpha * 0.92);
-      ctx.drawImage(bgImg, (cw - drawW) / 2 + panX, (ch - drawH) / 2, drawW, drawH);
-      ctx.restore();
-      const overlay = ctx.createLinearGradient(0, 0, 0, ch);
-      overlay.addColorStop(0, 'rgba(4,9,20,0.52)');
-      overlay.addColorStop(0.5, 'rgba(4,9,20,0.34)');
-      overlay.addColorStop(1, 'rgba(4,9,20,0.86)');
-      ctx.fillStyle = overlay;
-      ctx.fillRect(0, 0, cw, ch);
-    }
-
-    // 2. Subtle animated grid
-    const step = Math.round(minDim * 0.068);
-    const driftX = Math.sin((t / 1000) * 0.45) * 14;
-    const driftY = Math.cos((t / 1000) * 0.35) * 10;
-    ctx.strokeStyle = `${palette.primary}15`;
-    ctx.lineWidth = 1;
-    for (let x = -step; x < cw + step; x += step) {
-      ctx.beginPath();
-      ctx.moveTo(x + driftX, 0);
-      ctx.lineTo(x + driftX, ch);
-      ctx.stroke();
-    }
-    for (let y = -step; y < ch + step; y += step) {
-      ctx.beginPath();
-      ctx.moveTo(0, y + driftY);
-      ctx.lineTo(cw, y + driftY);
-      ctx.stroke();
-    }
-
-    // 3. Dual ambient glows (shift per scene)
-    const g1 = ctx.createRadialGradient(
-      cw * (0.28 + sceneIdx * 0.14),
-      ch * 0.25,
-      0,
-      cw * (0.28 + sceneIdx * 0.14),
-      ch * 0.25,
-      minDim * 0.65
-    );
-    g1.addColorStop(0, palette.glow);
-    g1.addColorStop(1, 'rgba(4,9,20,0)');
-    ctx.fillStyle = g1;
-    ctx.fillRect(0, 0, cw, ch);
-
-    // 4. Subtle bokeh particles
-    for (let i = 0; i < 8; i++) {
-      const px = cw * ((((i * 19 + sceneIdx * 13) % 92) + 4) / 100);
-      const py = ch * ((((i * 29 + (t / 40) + sceneIdx * 17) % 88) + 6) / 100);
-      ctx.fillStyle = i % 2 === 0 ? `${palette.primary}3d` : `${palette.secondary}3d`;
-      ctx.beginPath();
-      ctx.arc(px, py, Math.max(3, minDim * (0.004 + (i % 3) * 0.002)), 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 5. Top metadata badge + scene counter
-    const padX = cw * 0.075;
-    const badgeFont = Math.max(14, Math.round(minDim * 0.02));
-    ctx.font = `700 ${badgeFont}px "JetBrains Mono", monospace`;
-    const labelText = scene.label || spec.badgeText || 'STORY';
-    const badgeW = ctx.measureText(labelText).width + badgeFont * 2;
-    const badgeH = badgeFont * 2.1;
-    ctx.fillStyle = 'rgba(6, 13, 26, 0.72)';
-    ctx.strokeStyle = `${palette.primary}66`;
-    ctx.lineWidth = 1.5;
-    drawRoundedRect(padX, ch * 0.055, badgeW, badgeH, badgeH / 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = palette.primary;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(labelText, padX + badgeFont, ch * 0.055 + badgeH / 2);
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.textAlign = 'right';
-    ctx.fillText(`0${sceneIdx + 1} / 0${sceneCount}`, cw - padX, ch * 0.055 + badgeH / 2);
-    ctx.textBaseline = 'alphabetic';
-
-    // 6. Active scene content (5 distinct templates, ZERO MIKI orb avatar!)
-    ctx.save();
-    ctx.globalAlpha = sceneAlpha;
-    ctx.translate(0, slideOffset);
-
-    if (scene.visualKind === 'stats') {
-      const metric = scene.accentMetric || '10×';
-      const metricLabel = scene.accentLabel || 'KEY METRIC';
-      const cardW = isPortrait ? cw * 0.74 : cw * 0.34;
-      const cardH = isPortrait ? ch * 0.22 : ch * 0.34;
-      const cardX = isPortrait ? (cw - cardW) / 2 : padX;
-      const cardY = isPortrait ? ch * 0.2 : ch * 0.32;
-      ctx.fillStyle = 'rgba(6, 13, 26, 0.8)';
-      ctx.strokeStyle = `${palette.primary}70`;
-      ctx.lineWidth = 2;
-      drawRoundedRect(cardX, cardY, cardW, cardH, minDim * 0.03);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = palette.primary;
-      ctx.font = `900 ${Math.round(minDim * 0.14)}px "Plus Jakarta Sans", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText(metric, cardX + cardW / 2, cardY + cardH * 0.56);
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `700 ${Math.round(badgeFont * 0.96)}px "JetBrains Mono", monospace`;
-      ctx.fillText(metricLabel, cardX + cardW / 2, cardY + cardH * 0.79);
-
-      const tx = isPortrait ? cw / 2 : cardX + cardW + cw * 0.05;
-      const tMax = isPortrait ? cw * 0.82 : cw - padX - tx;
-      const ty = isPortrait ? cardY + cardH + ch * 0.08 : ch * 0.39;
-      const align: CanvasTextAlign = isPortrait ? 'center' : 'left';
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.064))}px "Plus Jakarta Sans", sans-serif`;
-      const afterTitle = drawWrapped(scene.headline, tx, ty, tMax, minDim * 0.078, 2, align);
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
-      drawWrapped(scene.body, tx, afterTitle + minDim * 0.016, tMax, minDim * 0.042, 3, align);
-
-      // Rising bar chart
-      const barBaseY = isPortrait ? ch * 0.82 : ch * 0.72;
-      const barStartX = isPortrait ? cw * 0.25 : tx;
-      const barW = Math.round(minDim * 0.044);
-      const barGap = Math.round(minDim * 0.022);
-      const barGrow = Math.min(1, localRatio / 0.38);
-      [0.36, 0.54, 0.74, 0.62, 0.96].forEach((h, i) => {
-        const bh = minDim * 0.11 * h * barGrow;
-        const bx = barStartX + i * (barW + barGap);
-        const bg = ctx.createLinearGradient(0, barBaseY - bh, 0, barBaseY);
-        bg.addColorStop(0, palette.primary);
-        bg.addColorStop(1, palette.secondary);
-        ctx.fillStyle = bg;
-        drawRoundedRect(bx, barBaseY - bh, barW, Math.max(4, bh), 8);
-        ctx.fill();
-      });
-    } else if (scene.visualKind === 'features') {
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.066))}px "Plus Jakarta Sans", sans-serif`;
-      const afterTitle = drawWrapped(scene.headline, padX, ch * 0.25, cw - padX * 2, minDim * 0.078, 2, 'left');
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
-      const afterBody = drawWrapped(scene.body, padX, afterTitle + 8, cw - padX * 2, minDim * 0.04, 2, 'left');
-
-      const bullets = scene.bullets && scene.bullets.length ? scene.bullets : ['Key Point 1', 'Key Point 2', 'Key Point 3'];
-      const topY = afterBody + minDim * 0.038;
-      const cols = isPortrait ? 1 : bullets.length;
-      const gap = minDim * 0.024;
-      const cardW = (cw - padX * 2 - gap * (cols - 1)) / cols;
-      const cardH = isPortrait ? ch * 0.13 : ch * 0.28;
-      bullets.forEach((b, idx) => {
-        const col = isPortrait ? 0 : idx;
-        const row = isPortrait ? idx : 0;
-        const cx = padX + col * (cardW + gap);
-        const cy = topY + row * (cardH + gap);
-        const cardAlpha = Math.max(0, Math.min(1, (localRatio - idx * 0.07) / 0.16));
-        ctx.save();
-        ctx.globalAlpha = sceneAlpha * cardAlpha;
-        ctx.fillStyle = 'rgba(6, 13, 26, 0.8)';
-        ctx.strokeStyle = `${idx % 2 === 0 ? palette.primary : palette.secondary}55`;
-        ctx.lineWidth = 1.5;
-        drawRoundedRect(cx, cy, cardW, cardH, minDim * 0.022);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = idx % 2 === 0 ? palette.primary : palette.secondary;
-        ctx.font = `800 ${Math.round(badgeFont * 1.25)}px "JetBrains Mono", monospace`;
-        ctx.textAlign = 'left';
-        ctx.fillText(`0${idx + 1}`, cx + minDim * 0.028, cy + minDim * 0.056);
-
-        ctx.fillStyle = '#F8FAFC';
-        ctx.font = `700 ${Math.round(minDim * (isPortrait ? 0.036 : 0.03))}px "Plus Jakarta Sans", sans-serif`;
-        drawWrapped(b, cx + minDim * 0.028, cy + minDim * 0.105, cardW - minDim * 0.056, minDim * 0.042, 3, 'left');
-        ctx.restore();
-      });
-    } else if (scene.visualKind === 'timeline') {
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `800 ${Math.round(minDim * (isPortrait ? 0.07 : 0.066))}px "Plus Jakarta Sans", sans-serif`;
-      const afterTitle = drawWrapped(scene.headline, padX, ch * 0.25, cw - padX * 2, minDim * 0.078, 2, 'left');
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.034 : 0.028))}px "Plus Jakarta Sans", sans-serif`;
-      const afterBody = drawWrapped(scene.body, padX, afterTitle + 8, cw - padX * 2, minDim * 0.04, 2, 'left');
-
-      const steps = scene.bullets && scene.bullets.length ? scene.bullets : ['Step 1', 'Step 2', 'Step 3'];
-      const rowH = minDim * 0.1;
-      const gap = minDim * 0.024;
-      steps.forEach((st, idx) => {
-        const sy = afterBody + minDim * 0.036 + idx * (rowH + gap);
-        const stepAlpha = Math.max(0, Math.min(1, (localRatio - idx * 0.09) / 0.18));
-        ctx.save();
-        ctx.globalAlpha = sceneAlpha * stepAlpha;
-        ctx.fillStyle = 'rgba(6, 13, 26, 0.78)';
-        ctx.strokeStyle = `${palette.primary}44`;
-        ctx.lineWidth = 1.5;
-        drawRoundedRect(padX, sy, cw - padX * 2, rowH, minDim * 0.02);
-        ctx.fill();
-        ctx.stroke();
-
-        const cr = rowH * 0.32;
-        const ccx = padX + minDim * 0.052;
-        const ccy = sy + rowH / 2;
-        const cg = ctx.createLinearGradient(ccx - cr, ccy - cr, ccx + cr, ccy + cr);
-        cg.addColorStop(0, palette.primary);
-        cg.addColorStop(1, palette.secondary);
-        ctx.fillStyle = cg;
-        ctx.beginPath();
-        ctx.arc(ccx, ccy, cr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#040914';
-        ctx.font = `900 ${Math.round(minDim * 0.03)}px "Plus Jakarta Sans", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(idx + 1), ccx, ccy);
-
-        ctx.fillStyle = '#F8FAFC';
-        ctx.font = `700 ${Math.round(minDim * (isPortrait ? 0.036 : 0.032))}px "Plus Jakarta Sans", sans-serif`;
-        ctx.textAlign = 'left';
-        ctx.fillText(st, ccx + cr + minDim * 0.032, ccy, cw - padX * 2 - minDim * 0.14);
-        ctx.textBaseline = 'alphabetic';
-        ctx.restore();
-      });
-    } else if (scene.visualKind === 'cta') {
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `900 ${Math.round(minDim * (isPortrait ? 0.088 : 0.082))}px "Plus Jakarta Sans", sans-serif`;
-      const afterTitle = drawWrapped(scene.headline, cw / 2, ch * 0.42, cw * 0.84, minDim * 0.095, 2, 'center');
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.036 : 0.03))}px "Plus Jakarta Sans", sans-serif`;
-      const afterBody = drawWrapped(scene.body, cw / 2, afterTitle + minDim * 0.02, cw * 0.72, minDim * 0.044, 2, 'center');
-
-      const pillText = (spec.badgeText || 'WATCH NOW').toUpperCase();
-      ctx.font = `800 ${Math.round(minDim * 0.026)}px "Plus Jakarta Sans", sans-serif`;
-      const pw = ctx.measureText(pillText).width + minDim * 0.11;
-      const ph = minDim * 0.075;
-      const px = (cw - pw) / 2;
-      const py = Math.min(ch * 0.78, afterBody + minDim * 0.045);
-      const pg = ctx.createLinearGradient(px, py, px + pw, py);
-      pg.addColorStop(0, palette.primary);
-      pg.addColorStop(1, palette.secondary);
-      ctx.fillStyle = pg;
-      drawRoundedRect(px, py, pw, ph, ph / 2);
-      ctx.fill();
-      ctx.fillStyle = '#040914';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(pillText, cw / 2, py + ph / 2);
-      ctx.textBaseline = 'alphabetic';
-    } else {
-      // HERO scene: bold kinetic headline + glowing accent bar (NO MIKI orb!)
-      const barW = minDim * 0.16 * Math.min(1, localRatio / 0.25);
-      const bg = ctx.createLinearGradient(cw / 2 - barW / 2, 0, cw / 2 + barW / 2, 0);
-      bg.addColorStop(0, palette.primary);
-      bg.addColorStop(1, palette.secondary);
-      ctx.fillStyle = bg;
-      drawRoundedRect(cw / 2 - barW / 2, ch * 0.34, Math.max(8, barW), Math.max(5, minDim * 0.01), 99);
-      ctx.fill();
-
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `900 ${Math.round(minDim * (isPortrait ? 0.095 : 0.092))}px "Plus Jakarta Sans", sans-serif`;
-      const afterTitle = drawWrapped(scene.headline, cw / 2, ch * 0.48, cw * 0.86, minDim * 0.105, 3, 'center');
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = `400 ${Math.round(minDim * (isPortrait ? 0.038 : 0.032))}px "Plus Jakarta Sans", sans-serif`;
-      drawWrapped(scene.body, cw / 2, afterTitle + minDim * 0.022, cw * 0.76, minDim * 0.048, 3, 'center');
-    }
-
-    ctx.restore();
-
-    // 6b. Synchronized bottom caption subtitle overlay
-    if (spec.enableCaptions !== false && (scene.caption || scene.body)) {
-      const captionText = String(scene.caption || scene.body).slice(0, 140);
-      const capFont = Math.max(16, Math.round(minDim * (isPortrait ? 0.032 : 0.025)));
-      ctx.save();
-      ctx.globalAlpha = sceneAlpha;
-      ctx.font = `600 ${capFont}px "Plus Jakarta Sans", sans-serif`;
-      const capBoxW = Math.min(cw - padX * 2, ctx.measureText(captionText).width + capFont * 2.4);
-      const capBoxH = capFont * 2.15;
-      const capX = (cw - capBoxW) / 2;
-      const capY = ch * 0.825;
-      ctx.fillStyle = 'rgba(4, 9, 20, 0.82)';
-      ctx.strokeStyle = `${palette.primary}45`;
-      ctx.lineWidth = 1.2;
-      drawRoundedRect(capX, capY, capBoxW, capBoxH, capFont * 0.65);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#F8FAFC';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(captionText, cw / 2, capY + capBoxH / 2, capBoxW - capFont * 1.4);
+      ctx.font='500 '+(minDim*.045)+'px sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#fff';
+      ctx.shadowColor='black';
+      ctx.shadowBlur=minDim*.008;
+      ctx.shadowOffsetY=2;
+      ctx.fillText(line,cw/2,ch*.91,cw*.9);
       ctx.restore();
     }
-
-    // 7. Bottom segmented scene timeline rail
-    const railY = ch * 0.92;
-    const railLeft = padX;
-    const railRight = cw - padX;
-    const totalW = railRight - railLeft;
-    const segGap = 8;
-    const segW = (totalW - segGap * (sceneCount - 1)) / sceneCount;
-    const railH = Math.max(4, minDim * 0.006);
-    for (let i = 0; i < sceneCount; i++) {
-      const sx = railLeft + i * (segW + segGap);
-      const sStart = sceneStartsMs[i];
-      const sLen = Math.max(1, sceneLengthsMs[i]);
-      const localProgress = Math.min(1, Math.max(0, (t - sStart) / sLen));
-      ctx.fillStyle = 'rgba(148,163,184,0.22)';
-      drawRoundedRect(sx, railY, segW, railH, 99);
-      ctx.fill();
-      const fill = i < sceneIdx ? 1 : i > sceneIdx ? 0 : localProgress;
-      if (fill > 0) {
-        ctx.fillStyle = palette.primary;
-        drawRoundedRect(sx, railY, segW * fill, railH, 99);
-        ctx.fill();
-      }
-    }
-    void progress;
   };
 
   signal.throwIfAborted();
@@ -751,7 +358,7 @@ export function VideoStudioView({
     } catch {
       // Ignore storage errors
     }
-    return CUSTOM_TSX_TEMPLATES[0].code;
+    return '';
   });
   const [customTsxActive, setCustomTsxActive] = useState(false);
   const [customTsxVersion, setCustomTsxVersion] = useState(0);
@@ -778,11 +385,15 @@ export function VideoStudioView({
   const isElectron = engineStatus?.platform === 'electron';
   const ffmpegReady = Boolean(engineStatus?.ffmpegAvailable);
   const remotionNativeReady = Boolean(engineStatus?.remotionAvailable);
+  useEffect(()=>{
+    if (spec.scenes?.some(scene=>scene.videoUrl)) setCustomTsxActive(false);
+  },[spec.scenes]);
+
   const isBusy =
     activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
 
   const activeScenes = useMemo(
-    () => (spec.scenes && spec.scenes.length > 0 ? spec.scenes : DEFAULT_VIDEO_SCENES),
+    () => spec.scenes ?? [],
     [spec.scenes],
   );
   const safeSceneIdx = Math.min(Math.max(0, selectedSceneIdx), Math.max(0, activeScenes.length - 1));
@@ -961,6 +572,10 @@ export function VideoStudioView({
   const handleRunCustomTsx = useCallback(
     (sourceOverride?: string) => {
       const code = sourceOverride ?? customTsxDraft;
+      if (!code.trim()) {
+        setCustomTsxError('Enter TSX or choose a template to preview.');
+        return;
+      }
       if (!CUSTOM_TSX_TEMPLATES.some(template => template.code === code) &&
           !window.confirm('Only run TSX you trust. This code runs inside your signed-in app and could access your data. Continue?')) return;
       const runtimeScope: Record<string, unknown> = {
@@ -1261,7 +876,7 @@ export function VideoStudioView({
                     voiceoverUrl: spec.voiceoverUrl ?? null,
                     musicUrl: spec.musicUrl ?? null,
                     musicVolume: spec.musicVolume ?? DEFAULT_MUSIC_VOLUME,
-                    enableCaptions: spec.enableCaptions !== false,
+                    enableCaptions: spec.enableCaptions === true,
                     muteAudio: spec.muteAudio,
                     __mikiResetKey: customTsxVersion,
                   }}
@@ -1290,7 +905,7 @@ export function VideoStudioView({
                 <span>·</span>
                 <span className="uppercase">{spec.outputFormat || 'mp4'}</span>
                 <span>·</span>
-                <span className="capitalize">{spec.theme}</span>
+                <span>{spec.motionMode==='dialogue'?'Lip Sync':'Cinematic story'}</span>
                 {customTsxActive ? (
                   <>
                     <span>·</span>
@@ -1314,14 +929,14 @@ export function VideoStudioView({
           {/* Unified Prompt / AI Generate / Render Action Deck */}
           <div className="space-y-2.5">
             <div className="miki-motion" role="group" aria-label="Motion mode">
-              {(['slides','action','dialogue'] as const).map((mode,i)=>
-                <button type="button" key={mode} disabled={isBusy} aria-pressed={(spec.motionMode || 'slides')===mode}
+              {(['action','dialogue'] as const).map((mode,i)=>
+                <button type="button" key={mode} disabled={isBusy} aria-pressed={(spec.motionMode || 'action')===mode}
                   onClick={()=>onChangeSpec({motionMode:mode,...(mode==='dialogue'?{muteAudio:false}:{}),
-                    ...(mode!=='slides' && spec.visualStyle==='motion-graphics'?{visualStyle:'realistic'}:{})})}>
-                  {['Photo motion','AI acting','Lip Sync'][i]}
+                    ...(spec.visualStyle==='motion-graphics'?{visualStyle:'realistic'}:{})})}>
+                  {['Cinematic story','Lip Sync'][i]}
                 </button>)}
               <span>{spec.motionMode==='dialogue' && spec.recordedSpeech?'Local Wan S2V · original recording':spec.motionMode==='dialogue' && spec.voiceEngine==='local-cloned'?'Local Wan S2V · voice consent required':
-                spec.motionMode && spec.motionMode!=='slides'?'Gemini Omni 720p · billed per shot · Wan fallback on PC':'Still images with camera motion'}</span>
+                spec.motionMode && spec.motionMode!=='slides'?'Gemini Omni 720p · billed per shot · Wan fallback on PC':'Live action'}</span>
               {isElectron && spec.motionMode && spec.motionMode!=='slides' &&
                 <span>{!localEngines?.comfyui.online?'ComfyUI offline':
                   localEngines.comfyui.wan?.[spec.motionMode]?'Local models detected':'Waiting for Wan models'}</span>}
@@ -1609,7 +1224,7 @@ export function VideoStudioView({
                       [
                         ['pixar-3d', '3D Pixar'],
                         ['realistic', 'Realistic'],
-                        ['motion-graphics', 'Motion'],
+
                       ] as const
                     ).map(([val, label]) => (
                       <button
@@ -1617,7 +1232,7 @@ export function VideoStudioView({
                         type="button"
                         onClick={() => onChangeSpec({ visualStyle: val })}
                         className={`rounded-lg border px-2 py-2 text-[11px] font-medium transition-colors cursor-pointer ${
-                          (spec.visualStyle ?? 'pixar-3d') === val
+                          (spec.visualStyle ?? 'realistic') === val
                             ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
                             : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
                         }`}
@@ -1641,7 +1256,7 @@ export function VideoStudioView({
                     <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
                       <input
                         type="checkbox"
-                        checked={spec.enableCaptions !== false}
+                        checked={spec.enableCaptions === true}
                         onChange={(e) => onChangeSpec({ enableCaptions: e.target.checked })}
                         className="accent-sky-400 h-3.5 w-3.5"
                       />
@@ -1675,7 +1290,7 @@ export function VideoStudioView({
                       onChangeSpec({musicMode: track ? 'selected' : mode === 'off' ? 'off' : 'auto',
                         musicUrl: mode === 'off' ? null : track?.url || spec.musicLibrary?.[0]?.url || null});
                     }}>
-                    <option value="auto">Auto · match local track name to topic</option>
+                    <option value="auto">Auto · library match or cinematic piano</option>
                     <option value="off">No music</option>
                     {spec.musicLibrary?.map((track, i) => <option key={i} value={i}>{track.name}</option>)}
                   </select>
@@ -1759,34 +1374,9 @@ export function VideoStudioView({
 
                 <div className="space-y-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Color Theme
+                    Shot timing
                   </span>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {THEMES.map((t) => {
-                      const pal = THEME_PALETTES[t];
-                      const active = spec.theme === t;
-                      return (
-                        <button
-                          key={t}
-                          type="button"
-                          onClick={() => onChangeSpec({ theme: t })}
-                          className={`flex flex-col items-center gap-1.5 rounded-lg border p-2 text-[10.5px] capitalize transition-colors cursor-pointer ${
-                            active
-                              ? 'border-sky-400/70 bg-slate-900/90 text-slate-100'
-                              : 'border-slate-800 bg-[#040A16] text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          <span
-                            className="h-3.5 w-full rounded-sm"
-                            style={{
-                              background: `linear-gradient(90deg, ${pal.primary}, ${pal.secondary})`,
-                            }}
-                          />
-                          {t}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <p className="text-xs text-slate-400">Voiceover sets each shot’s length. Story shots dissolve into each other. Lip Sync keeps the spoken performance intact.</p>
                 </div>
 
                 <div className="space-y-2">
@@ -1933,22 +1523,6 @@ export function VideoStudioView({
                     placeholder="Video title / topic"
                     className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
                   />
-                  <input
-                    type="text"
-                    maxLength={140}
-                    value={spec.subtitle}
-                    onChange={(e) => onChangeSpec({ subtitle: e.target.value })}
-                    placeholder="Subtitle"
-                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-2 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    maxLength={32}
-                    value={spec.badgeText}
-                    onChange={(e) => onChangeSpec({ badgeText: e.target.value })}
-                    placeholder="Badge text"
-                    className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-3 py-1.5 text-xs font-mono text-sky-200 focus:border-sky-400/60 focus:outline-none"
-                  />
                 </div>
 
                 <div className="border-t border-slate-800/80" />
@@ -1994,56 +1568,9 @@ export function VideoStudioView({
                       </div>
                     ) : null}
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
-                        <span>Label</span>
-                        <input
-                          type="text"
-                          value={selectedScene.label}
-                          onChange={(e) => updateSceneAt(safeSceneIdx, { label: e.target.value })}
-                          className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
-                        />
-                      </label>
-                      <label className="space-y-1 text-[10.5px] font-mono text-slate-500">
-                        <span>Layout</span>
-                        <select
-                          value={selectedScene.visualKind}
-                          onChange={(e) =>
-                            updateSceneAt(safeSceneIdx, {
-                              visualKind: e.target.value as VideoSceneVisualKind,
-                            })
-                          }
-                          className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 capitalize focus:border-sky-400/60 focus:outline-none"
-                        >
-                          {VISUAL_KINDS.map((kind) => (
-                            <option key={kind} value={kind}>
-                              {kind}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
-
-                    <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
-                      <span>Headline</span>
-                      <input
-                        type="text"
-                        value={selectedScene.headline}
-                        onChange={(e) => updateSceneAt(safeSceneIdx, { headline: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
-                      />
-                    </label>
-
-                    <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
-                      <span>Body</span>
-                      <textarea
-                        rows={2}
-                        value={selectedScene.body}
-                        onChange={(e) => updateSceneAt(safeSceneIdx, { body: e.target.value })}
-                        className="w-full resize-none rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/60 focus:outline-none"
-                      />
-                    </label>
-
+                    {selectedScene.videoUrl && <video controls playsInline src={selectedScene.videoUrl} className="w-full rounded-lg"/>}
+                    <p className="text-sm text-slate-200">{selectedScene.narration}</p>
+                    <p className="text-xs text-slate-400">{selectedScene.visualPrompt}</p>
                     <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
                       <span>Caption</span>
                       <input
@@ -2297,7 +1824,7 @@ export function VideoStudioView({
 
                   <div className="relative space-y-0.5">
                     <div className="text-[9.5px] font-mono uppercase tracking-wider text-sky-300/90 truncate">
-                      {scene.visualKind}
+                      {scene.clipProvider || 'Shot'}
                     </div>
                     <div className="text-[11.5px] font-semibold leading-snug text-white line-clamp-2">
                       {scene.headline}
