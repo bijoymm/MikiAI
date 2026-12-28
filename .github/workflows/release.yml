@@ -2,8 +2,7 @@ name: MIKI AI Release Build
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
     inputs:
       channel:
@@ -28,68 +27,120 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: miki-release
+  queue: max
+
 jobs:
   meta:
-    name: Resolve Release Metadata
+    name: Resolve and reserve release version
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.info.outputs.version }}
       channel: ${{ steps.info.outputs.channel }}
       prerelease: ${{ steps.info.outputs.prerelease }}
       should_publish: ${{ steps.info.outputs.should_publish }}
-      already_published: ${{ steps.info.outputs.already_published }}
       tag: ${{ steps.info.outputs.tag }}
+      commit: ${{ steps.info.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_release && github.sha || 'main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
       - id: info
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SHOULD_PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
         run: |
-          PKG_VER=$(node -p "require('./package.json').version")
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            # Publishing a prepared draft also pushes its tag. Preserve the signed
-            # installers and matching updater metadata uploaded with that release.
-            if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-              PREPARED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                --jq '.[] | select(.draft == false and any(.assets[]; .name == "update-manifest.json")) | .tag_name')
-              if grep -Fxq -- "$TAG" <<< "$PREPARED"; then
-                echo "already_published=true" >> "$GITHUB_OUTPUT"
-                echo "Release $TAG already contains update metadata. Keeping the published files."
-              fi
-            fi
-            VERSION="${TAG#v}"
-            if [[ "${VERSION}" == *"-beta"* || "${VERSION}" == *"-alpha"* || "${VERSION}" == *"-rc"* ]]; then
-              CHANNEL="beta"
-              PRERELEASE="true"
-            else
-              CHANNEL="stable"
-              PRERELEASE="false"
-            fi
-            SHOULD_PUBLISH="true"
-          else
-            VERSION=$(node -p "const [a,b,c] = require('./package.json').version.split('.'); [a,b,parseInt(c)+Number(process.env.GITHUB_RUN_NUMBER)].join('.')")
-            TAG="v${VERSION}"
-            CHANNEL="${{ github.event.inputs.channel }}"
-            if [[ "${CHANNEL}" == "beta" ]]; then PRERELEASE="true"; else PRERELEASE="false"; fi
-            SHOULD_PUBLISH="${{ github.event.inputs.publish_release }}"
+          set -euo pipefail
+
+          if [[ "$SHOULD_PUBLISH" == true ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          for attempt in 1 2 3; do
+            if [[ "$SHOULD_PUBLISH" == true ]]; then
+              git fetch --no-tags origin main
+              git checkout --detach FETCH_HEAD
+            fi
+
+            latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -rs 'add | map(select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))) | sort_by(.created_at, .id) | last | .tag_name // empty')
+            reserved=$(git ls-remote --refs --tags origin 'refs/tags/v*')
+            VERSION=$(RESERVED_TAGS="$reserved" node - "$latest" <<'NODE'
+          const latest = process.argv[2] || ('v' + require('./package.json').version);
+          if (!/^v\d+\.\d+\.\d+$/.test(latest)) throw new Error('Invalid release tag: ' + latest);
+          const occupied = new Set(process.env.RESERVED_TAGS.split('\n').map((line) =>
+            line.split('\t')[1]?.replace(/^refs\/tags\//, '')));
+          let [major, minor, patch] = latest.slice(1).split('.').map(Number);
+          let next;
+          do {
+            if (patch >= 10) {
+              patch = 0;
+              minor += 1;
+            } else {
+              patch += 1;
+            }
+            if (minor > 10) {
+              minor = 0;
+              patch = 0;
+              major += 1;
+            }
+            next = [major, minor, patch].join('.');
+          } while (occupied.has('v' + next));
+          console.log(next);
+          NODE
+            )
+            TAG="v$VERSION"
+            if [[ "$SHOULD_PUBLISH" != true ]]; then break; fi
+
+            node - "$VERSION" <<'NODE'
+          const fs = require('node:fs');
+          const version = process.argv[2];
+          for (const file of ['package.json', 'package-lock.json']) {
+            const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+            data.version = version;
+            if (file === 'package-lock.json') data.packages[''].version = version;
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+          }
+          NODE
+            git add -- package.json package-lock.json
+            git commit --allow-empty -m "chore(release): $TAG [skip ci]"
+            # Reserve the version and publish its commit as a single remote transaction.
+            if git push --atomic origin HEAD:refs/heads/main "HEAD:refs/tags/$TAG"; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo 'Could not reserve the version. Refreshing main and the released tags.'
+          done
+
+          echo "Resolved $TAG from ${latest:-package.json}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          if [[ "$CHANNEL" == beta ]]; then
+            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
+          fi
 
   build-windows:
     name: Build Windows Installer (.exe)
     needs: meta
-    if: needs.meta.outputs.already_published != 'true'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
 
       - uses: actions/setup-node@v7
         with:
@@ -193,10 +244,11 @@ jobs:
   build-android:
     name: Build Signed Android APK
     needs: meta
-    if: needs.meta.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.commit }}
 
       - name: Check whether Android native project exists
         id: check_android

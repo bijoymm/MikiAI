@@ -149,3 +149,5 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - [x] The two most recent workflow runs (51810251833 and 51762904039) had no Actions artifacts. No workflow run records were deleted.
 - [x] The release workflow has a final cleanup job after manifest generation. Successful Windows builds retain the two newest non-draft releases and the four newest Actions artifacts across all pages.
 - [x] Validated the workflow YAML, job dependencies, token permissions, retention filters and Bash syntax.
+- [x] Release automation: updated .github/workflows/release.yml for queued main pushes and manual runs, Node rollover from published tags, atomic metadata commit and tag reservation, builds pinned to the reserved commit, and the existing release cleanup.
+- [x] Validated the workflow, Bash syntax, package and lockfile edits, pinned build checkouts, and rollover boundaries including v1.0.12 to v1.1.0 and v1.10.10 to v2.0.0.
