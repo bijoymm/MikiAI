@@ -7,7 +7,8 @@
  *   - IPC calls verified against the main renderer and desktop approval settings
  *   - Workspace tools accept explicit absolute paths and resolve relative paths within the selected workspace
  */
-const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, safeStorage, session, shell } = require('electron');
+const { once } = require('node:events');
 const { pathToFileURL } = require('node:url');
 const { execFile, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -34,6 +35,207 @@ let localEngineSupervisor = null;
 let agentSettings;
 let mcpManager;
 let mcpReady;
+let customSceneJob;
+let devVideoRuntime;
+
+async function loadCustomVideoRuntime(assetUrl) {
+  try {
+    let runtime;
+    if (IS_DEV) {
+      devVideoRuntime ??= require('esbuild').build({
+        entryPoints: [path.join(__dirname, '..', 'src', 'services', 'customVideoRuntime.tsx')],
+        bundle: true, write: false, minify: true, format: 'iife', platform: 'browser',
+        define: { 'process.env.NODE_ENV': '"production"' },
+      }).then(result => result.outputFiles[0].text).catch(error => {
+        devVideoRuntime = undefined;
+        throw error;
+      });
+      runtime = await devVideoRuntime;
+    } else {
+      const filename = String(assetUrl).match(/(?:^|\/)customVideoRuntime-[\w-]+\.js$/)?.[0].split('/').pop();
+      if (!filename) throw Error('Invalid custom video runtime asset.');
+      runtime = await fs.promises.readFile(path.join(__dirname, '..', 'dist', 'assets', filename), 'utf8');
+    }
+    return { ok: true, output: 'Loaded custom video runtime.', data: { runtime } };
+  } catch (error) {
+    return { ok: false, output: error.message };
+  }
+}
+
+async function renderCustomScene({ assetUrl, input }) {
+  if (customSceneJob) return { ok: false, output: 'A custom scene is already rendering.' };
+  const { width, height, fps, frames, js } = input || {};
+  const validInt = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+  if (!validInt(width, 16, 4096) || !validInt(height, 16, 4096) ||
+      width % 2 || height % 2 || width * height > 4096 * 2160 ||
+      !validInt(fps, 15, 60) || !validInt(frames, 1, 900 * fps) ||
+      typeof js !== 'string' || js.length > 512 * 1024) {
+    return { ok: false, output: 'Invalid custom scene render settings.' };
+  }
+  const ffmpeg = require('./videoEngine.cjs').detectFfmpeg();
+  if (!ffmpeg.available) return { ok: false, output: 'FFmpeg is required to render custom scenes.' };
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  customSceneJob = controller;
+  const target = path.join(app.getPath('temp'), `miki-scene-${crypto.randomUUID()}.mp4`);
+  let win;
+  let encoder;
+  let completion;
+  const interrupt = () => {
+    if (win && !win.isDestroyed()) win.destroy();
+    encoder?.kill();
+  };
+  signal.addEventListener('abort', interrupt, { once: true });
+  const timeout = setTimeout(() => controller.abort(), Math.max(60000, frames * 2000));
+  try {
+    const runtimeResult = await loadCustomVideoRuntime(assetUrl);
+    if (!runtimeResult.ok) throw Error(runtimeResult.output);
+    signal.throwIfAborted();
+    const { runtime } = runtimeResult.data;
+    const isolated = session.fromPartition('miki-custom-video');
+    isolated.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    isolated.setPermissionCheckHandler(() => false);
+    isolated.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+      callback({ cancel: !/^(data|blob|about):/.test(details.url) });
+    });
+    win = new BrowserWindow({
+      show: false, width, height, useContentSize: true, paintWhenInitiallyHidden: true,
+      webPreferences: {
+        session: isolated, contextIsolation: true, sandbox: true, nodeIntegration: false,
+        backgroundThrottling: false, zoomFactor: 1,
+      },
+    });
+    const contents = win.webContents;
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-frame-navigate', event => event.preventDefault());
+    const html = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data: blob:">
+      <div id="miki-video"></div><style>html,body{margin:0;overflow:hidden;background:black}</style>
+      <script>${runtime.replace(/<\/script/gi, '<\\/script')}</script>`;
+    await win.loadURL('data:text/html;base64,' + Buffer.from(html).toString('base64'));
+    const renderFrame = async (frame, settings) => {
+      const deadline = setTimeout(() => controller.abort(), 15000);
+      try {
+        await contents.executeJavaScript(`window.mikiRenderVideoFrame(${frame}, ${JSON.stringify(settings ?? null)})`);
+        return await contents.capturePage({ x: 0, y: 0, width, height }, { stayHidden: true });
+      } finally {
+        clearTimeout(deadline);
+      }
+    };
+    // Give Chromium a composited paint after the Player and its first scene mount.
+    await renderFrame(0, input);
+    const firstFrame = await renderFrame(0);
+    encoder = spawn(ffmpeg.path, ['-v', 'error', '-nostdin', '-f', 'image2pipe', '-framerate', String(fps),
+      '-i', 'pipe:0', '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19',
+      '-vf', `scale=${width}:${height}`, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-n', target],
+    { shell: false, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+    // Consume encoder errors even when they occur while Chromium is capturing a frame.
+    encoder.stdin.on('error', () => {});
+    let stderr = '';
+    encoder.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000); });
+    completion = once(encoder, 'close');
+    completion.catch(() => {});
+    for (let frame = 0; frame < frames; frame += 1) {
+      signal.throwIfAborted();
+      const image = frame === 0 ? firstFrame : await renderFrame(frame);
+      if (image.isEmpty()) throw Error('Chromium returned an empty scene frame.');
+      if (!encoder.stdin.write(image.toPNG())) {
+        await Promise.race([
+          once(encoder.stdin, 'drain', { signal }),
+          completion.then(() => { throw Error(stderr || 'FFmpeg stopped encoding the scene.'); }),
+        ]);
+      }
+    }
+    encoder.stdin.end();
+    const [status] = await completion;
+    if (status !== 0) throw Error(stderr || 'FFmpeg could not encode the custom scene.');
+    if ((await fs.promises.stat(target)).size > 64 * 1024 * 1024) throw Error('Custom scene exceeds the 64 MB clip limit.');
+    return { ok: true, output: 'Rendered custom scene.', data: { videoBase64: await fs.promises.readFile(target, 'base64') } };
+  } catch (error) {
+    return { ok: false, output: signal.aborted ? 'Custom scene render cancelled or timed out.' : error.message };
+  } finally {
+    clearTimeout(timeout);
+    interrupt();
+    if (completion) await completion.catch(() => {});
+    await fs.promises.rm(target, { force: true }).catch(() => {});
+    customSceneJob = undefined;
+  }
+}
+
+async function renderStoryboardAsset({ kind, sourceBase64, width, height, fps, frames, camera, captions, clipAudio }) {
+  if (customSceneJob) return { ok: false, output: 'A storyboard clip is already rendering.' };
+  if (!['photo', 'video'].includes(kind) || typeof sourceBase64 !== 'string' || sourceBase64.length > 96 * 1024 * 1024 ||
+      ![width, height, fps, frames].every(Number.isInteger) || width < 16 || height < 16 || width > 4096 || height > 4096 ||
+      width % 2 || height % 2 || width * height > 4096 * 2160 || fps < 15 || fps > 60 || frames < 1 || frames > 900 * fps) {
+    return { ok: false, output: 'Invalid storyboard clip settings.' };
+  }
+  const ffmpeg = require('./videoEngine.cjs').detectFfmpeg();
+  if (!ffmpeg.available) return { ok: false, output: 'FFmpeg is required to render the storyboard.' };
+  const controller = new AbortController();
+  customSceneJob = controller;
+  let folder;
+  try {
+    folder = await fs.promises.mkdtemp(path.join(app.getPath('temp'), 'miki-shot-'));
+    const photo = kind === 'photo';
+    const input = photo ? 'source.png' : 'source.mp4';
+    const bytes = Buffer.from(sourceBase64, 'base64');
+    if (photo ? bytes.toString('hex', 0, 8) !== '89504e470d0a1a0a' : bytes.toString('ascii', 4, 8) !== 'ftyp') {
+      throw Error('Expected a PNG still or an MP4 video clip.');
+    }
+    await fs.promises.writeFile(path.join(folder, input), bytes);
+    const filters = [`scale=${width}:${height}:force_original_aspect_ratio=increase`, `crop=${width}:${height}`, 'setsar=1'];
+    if (photo) {
+      const progress = `on/${Math.max(1, frames - 1)}`;
+      const zoom = camera === 'push' ? `1+0.18*${progress}` : camera === 'pull' ? `1.18-0.18*${progress}`
+        : camera === 'pan' ? '1.18' : '1';
+      const x = camera === 'pan' ? `(iw-iw/zoom)*${progress}` : '(iw-iw/zoom)/2';
+      filters.push(`zoompan=z='${zoom}':x='${x}':y='(ih-ih/zoom)/2':d=${frames}:s=${width}x${height}:fps=${fps}`);
+    } else {
+      filters.push(`fps=${fps}`, `tpad=stop_mode=clone:stop_duration=${frames / fps}`);
+    }
+    if (Array.isArray(captions) && captions.length) {
+      const time = frame => {
+        const centiseconds = Math.round(frame * 100 / fps);
+        return `${Math.floor(centiseconds / 360000)}:${String(Math.floor(centiseconds / 6000) % 60).padStart(2, '0')}:${String(Math.floor(centiseconds / 100) % 60).padStart(2, '0')}.${String(centiseconds % 100).padStart(2, '0')}`;
+      };
+      const events = captions.slice(0, frames).map(cue => {
+        if (!Number.isInteger(cue?.start) || !Number.isInteger(cue?.end) || cue.start < 0 ||
+            cue.end <= cue.start || cue.end > frames || typeof cue.text !== 'string') throw Error('Invalid caption cue.');
+        const text = cue.text.slice(0, 500).replace(/[{}\\\r\n]/g, ' ');
+        return `Dialogue: 0,${time(cue.start)},${time(cue.end)},Default,,0,0,0,,${text}`;
+      });
+      const ass = [
+        '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        `Style: Default,Segoe UI,${Math.round(Math.min(width, height) * .045)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,${Math.round(width * .05)},${Math.round(width * .05)},${Math.round(height * .07)},1`,
+        '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text', ...events,
+      ].join('\n');
+      await fs.promises.writeFile(path.join(folder, 'captions.ass'), ass, 'utf8');
+      filters.push('subtitles=captions.ass');
+    }
+    const args = ['-v', 'error', '-nostdin', '-protocol_whitelist', 'file', '-f', photo ? 'png_pipe' : 'mov',
+      ...(photo ? [] : ['-enable_drefs', '0']), '-i', input, '-vf', filters.join(','),
+      '-map', '0:v:0', ...(clipAudio && !photo ? ['-map', '0:a:0?', '-c:a', 'aac'] : ['-an']),
+      '-t', String(frames / fps), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-n', 'output.mp4'];
+    await new Promise((resolve, reject) => execFile(ffmpeg.path, args, {
+      cwd: folder, signal: controller.signal, windowsHide: true, timeout: 600000,
+    }, (error, _stdout, stderr) => error ? reject(Error(stderr.trim() || error.message)) : resolve()));
+    const target = path.join(folder, 'output.mp4');
+    if ((await fs.promises.stat(target)).size > 64 * 1024 * 1024) throw Error('Storyboard asset exceeds the 64 MB clip limit.');
+    return { ok: true, output: 'Prepared storyboard clip.', data: { videoBase64: await fs.promises.readFile(target, 'base64') } };
+  } catch (error) {
+    return { ok: false, output: controller.signal.aborted ? 'Storyboard clip cancelled.' : error.message };
+  } finally {
+    if (folder) {
+      await Promise.all(['source.png', 'source.mp4', 'captions.ass', 'output.mp4'].map(filename =>
+        fs.promises.rm(path.join(folder, filename), { force: true }).catch(() => {})));
+      await fs.promises.rmdir(folder).catch(() => {});
+    }
+    customSceneJob = undefined;
+  }
+}
 
 function isTrustedSender(event) {
   if (!event || !event.senderFrame) return false;
@@ -905,7 +1107,9 @@ function registerIpcHandlers() {
       : { ok: false, output: 'Video engine unavailable.' }
   );
   guardedHandle('miki:video-render-remotion', async (_event, spec) =>
-    desktopVideoEngine
+    spec?.customVideoRuntimeUrl ? loadCustomVideoRuntime(spec.customVideoRuntimeUrl) :
+      spec?.storyboardAsset ? renderStoryboardAsset(spec.storyboardAsset) :
+      spec?.customScene ? renderCustomScene(spec.customScene) : desktopVideoEngine
       ? desktopVideoEngine.renderRemotionNative(spec)
       : { ok: false, output: 'Video engine unavailable.' }
   );
@@ -915,7 +1119,7 @@ function registerIpcHandlers() {
       : { ok: false, output: 'Video engine unavailable.' }
   );
   guardedHandle('miki:video-cancel', async () =>
-    desktopVideoEngine
+    customSceneJob ? (customSceneJob.abort(), { ok: true, output: 'Custom scene render cancelled.' }) : desktopVideoEngine
       ? desktopVideoEngine.cancelActiveJob()
       : { ok: false, output: 'Video engine unavailable.' }
   );

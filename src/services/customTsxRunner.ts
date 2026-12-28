@@ -245,6 +245,16 @@ function SlideCard({
 
 const BLOCKED_PATTERN = /\b(import\s*\(|require\s*\(|eval\b|mikiDesktop\b|new\s+Function\b|__proto__|prototype\s*\.|constructor\s*\()/;
 
+/** Compile an ordinary module, preserving import aliases, types and named helpers. */
+export function transpileIsolatedVideoCode(rawCode: string) {
+  if (!rawCode.trim()) throw Error('Enter a React or Remotion component.');
+  if (rawCode.length > 256 * 1024) throw Error('Scene code exceeds 256 KB.');
+  const source = /\bexport\s/.test(rawCode)
+    ? rawCode
+    : `${rawCode}\nexport default ${prepareCustomTsxSource(rawCode).exportName || 'VideoCode'};`;
+  return transform(source, { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic', production: true }).code;
+}
+
 /**
  * Strips static ES import statements and normalizes an exported React/Remotion
  * component so sucrase can transpile it cleanly inside a sandboxed factory.

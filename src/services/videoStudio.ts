@@ -13,6 +13,13 @@ export interface VideoResolutionSpec {
 }
 
 export type VideoSceneVisualKind = 'hero' | 'stats' | 'features' | 'timeline' | 'cta';
+export const SCENE_MODES = {
+  photo: 'Photo Motion', wan: 'AI Acting (Wan)', lipSync: 'Lip Sync', code: 'Custom Code',
+} as const;
+export type VideoSceneMode = keyof typeof SCENE_MODES;
+export const SCENE_TRANSITIONS = { cut: 'Cut', fade: 'Crossfade' } as const;
+export const SCENE_CAMERAS = { still: 'Static', push: 'Push in', pull: 'Pull back', pan: 'Pan right' } as const;
+export const MAX_SCENE_SECONDS = 900;
 
 export interface VideoScene {
   id: string;
@@ -26,6 +33,12 @@ export interface VideoScene {
   caption?: string;
   narration?: string;
   visualPrompt?: string;
+  mode?: VideoSceneMode;
+  durationSec?: number;
+  transition?: keyof typeof SCENE_TRANSITIONS;
+  camera?: keyof typeof SCENE_CAMERAS;
+  visualStyle?: VideoProjectSpec['visualStyle'];
+  code?: string;
   imageUrl?: string;
   videoUrl?: string;
   clipAudio?: boolean;
@@ -36,12 +49,57 @@ export interface VideoScene {
   durationInFrames?: number;
 }
 
+export function getAuthoredSceneTimeline(scenes: VideoScene[], fps: number, durationSec: number) {
+  let start = 0;
+  return scenes.map((scene, index) => {
+    const length = Math.max(1, Math.round(scene.durationSec == null
+      ? scene.durationInFrames ?? durationSec * fps / scenes.length
+      : clampNumber(scene.durationSec, 0.5, MAX_SCENE_SECONDS, 3) * fps));
+    const fade = index && scene.transition === 'fade' ? Math.min(Math.round(fps * 0.35), Math.floor(length / 2)) : 0;
+    const entry = { scene, start, length, fade };
+    start += length;
+    return entry;
+  });
+}
+
+export function updateAuthoredScene(scene: VideoScene, patch: Partial<VideoScene>): VideoScene {
+  const next = { ...scene, ...patch };
+  const narrationChanged = next.narration !== scene.narration;
+  const promptChanged = next.visualPrompt !== scene.visualPrompt || next.visualStyle !== scene.visualStyle;
+  if (narrationChanged) {
+    delete next.audioUrl;
+    delete next.audioDurationSec;
+  }
+  if (promptChanged || next.mode !== scene.mode) {
+    delete next.imageUrl;
+  }
+  if (promptChanged || next.mode !== scene.mode || next.camera !== scene.camera ||
+      next.durationSec !== scene.durationSec || (narrationChanged && (next.mode === 'lipSync' || next.clipAudio))) {
+    delete next.videoUrl;
+    delete next.clipAudio;
+    delete next.clipDurationSec;
+    delete next.clipProvider;
+  }
+  return next;
+}
+
+export function sceneCameraTransform(camera: VideoScene['camera'], progress: number) {
+  const t = Math.max(0, Math.min(progress, 1));
+  switch (camera) {
+    case 'push': return { scale: 1 + t * 0.18, offset: 0 };
+    case 'pull': return { scale: 1.18 - t * 0.18, offset: 0 };
+    case 'pan': return { scale: 1.18, offset: (0.5 - t) * 0.16 };
+    default: return { scale: 1, offset: 0 };
+  }
+}
+
 export interface VideoProjectSpec {
   title: string;
   subtitle: string;
   badgeText: string;
   topic?: string;
   scenes?: VideoScene[];
+  authoredStoryboard?: boolean;
   outputFormat?: 'mp4' | 'webm';
   resolution: VideoResolutionKey;
   aspect: VideoAspectKey;

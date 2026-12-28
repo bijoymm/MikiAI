@@ -1,7 +1,8 @@
+import { animateShot } from '../../services/motionClips';
 import { shotTimeline, subtitleAt } from '../../services/shotTimeline';
 import { MikiAvatar } from '../MikiAvatar';
 import {Capacitor} from '@capacitor/core';
-import { Player } from '@remotion/player';
+import { Player, type PlayerRef } from '@remotion/player';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -31,27 +32,27 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AbsoluteFill,
   Audio,
-  Easing,
+  Freeze,
   Img,
-  interpolate,
-  random,
   Sequence,
-  spring,
   useCurrentFrame,
   useVideoConfig,
   Video,
 } from 'remotion';
 import { MikiVideoComposition } from '../../remotion/MikiVideoComposition';
-import { CustomTsxErrorBoundary } from '../CustomTsxErrorBoundary';
+import customVideoRuntimeUrl from '../../services/customVideoRuntime?worker&url';
 import {
-  compileCustomRemotionTsx,
+  transpileIsolatedVideoCode,
   CUSTOM_TSX_TEMPLATES,
 } from '../../services/customTsxRunner';
 import {
   blobToBase64,
-
   DEFAULT_MUSIC_VOLUME,
+  generateSceneVisualHybrid,
+  generateStoryboardHybrid,
+  getDefaultAdapters,
   MAX_VIDEO_DURATION_SEC,
+  synthesizeVoiceoverHybrid,
   type VideoLanguageKey,
   type VisualStyleKey,
   type VoiceEnginePreference,
@@ -61,10 +62,18 @@ import type { LocalEnginesStatus } from '../../types/mikiDesktop';
 import {
   ASPECT_LABELS,
   buildSafeOutputFilename,
+  clampNumber,
+  getAuthoredSceneTimeline,
   getVideoDimensions,
+  MAX_SCENE_SECONDS,
   parseVideoCommandIntent,
   RESOLUTION_LABELS,
+  SCENE_CAMERAS,
+  SCENE_MODES,
+  SCENE_TRANSITIONS,
+  sceneCameraTransform,
   THEME_PALETTES,
+  updateAuthoredScene,
   type VideoAspectKey,
   type VideoEngineStatus,
   type VideoProjectSpec,
@@ -105,6 +114,318 @@ interface VideoStudioViewProps {
 const RESOLUTIONS: VideoResolutionKey[] = ['720p', '1080p', '2k', '4k'];
 const ASPECTS: VideoAspectKey[] = ['landscape', 'portrait', 'square'];
 const THEMES: VideoThemeKey[] = ['cyber', 'emerald', 'violet', 'amber'];
+const SCENE_CONTROL = 'w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100';
+const SCENE_BUTTON = 'rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:border-sky-400 disabled:opacity-40';
+const SCENE_LABEL = 'block space-y-1 text-xs text-slate-300';
+
+let videoRuntime: Promise<string> | undefined;
+
+function loadCustomVideoRuntime() {
+  return videoRuntime ??= (async () => {
+    const desktop = window.mikiDesktop?.video;
+    if (desktop && (import.meta.env.DEV || window.location.protocol === 'file:')) {
+      const result = await desktop.renderRemotion({ customVideoRuntimeUrl });
+      const data = result.data as { runtime?: string } | undefined;
+      if (!result.ok || !data?.runtime) throw Error(result.output);
+      return data.runtime;
+    }
+    if (import.meta.env.DEV) throw Error('Open the Electron development app or a production build for custom video preview.');
+    const response = await fetch(customVideoRuntimeUrl, { signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw Error('Unable to load the custom video runtime.');
+    return response.text();
+  })().catch(error => { videoRuntime = undefined; throw error; });
+}
+
+function customVideoInput(scene: VideoScene, spec: VideoProjectSpec, frames: number) {
+  const { width, height } = getVideoDimensions(spec.resolution, spec.aspect);
+  return {
+    js: transpileIsolatedVideoCode(scene.code ?? ''), width, height, fps: spec.fps, frames,
+    props: { title: spec.title, headline: scene.headline, narration: scene.narration,
+      prompt: scene.visualPrompt, theme: spec.theme, scene: {
+        id: scene.id, headline: scene.headline, narration: scene.narration, prompt: scene.visualPrompt,
+      } },
+  };
+}
+
+function CustomVideoPreview({ scene, spec, frames }: { scene: VideoScene; spec: VideoProjectSpec; frames: number }) {
+  const frame = useCurrentFrame();
+  const iframe = useRef<HTMLIFrameElement>(null);
+  const [source, setSource] = useState('');
+  const [error, setError] = useState('');
+  const [ready, setReady] = useState(false);
+  const started = useRef(false);
+  const input = useMemo(() => {
+    try { return { settings: customVideoInput(scene, spec, frames) }; }
+    catch (err) { return { error: String(err) }; }
+  }, [scene, spec, frames]);
+  useEffect(() => {
+    let live = true;
+    void loadCustomVideoRuntime().then(runtime => {
+      if (live) setSource(`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data: blob:">
+        <div id="miki-video"></div><style>html,body{margin:0;overflow:hidden;background:black}</style>
+        <script>${runtime.replace(/<\/script/gi, '<\\/script')}</script>`);
+    }).catch(err => { if (live) setError(String(err)); });
+    return () => { live = false; };
+  }, []);
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== iframe.current?.contentWindow) return;
+      if (event.data?.type === 'miki-video-ready') setReady(true);
+      if (event.data?.type === 'miki-video-error') setError(String(event.data.message));
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+  useEffect(() => {
+    if (!source || ready) return;
+    const timer = window.setTimeout(() => setError('The isolated scene player did not start.'), 15000);
+    return () => window.clearTimeout(timer);
+  }, [source, ready]);
+  useEffect(() => {
+    if (!ready || !input.settings) return;
+    iframe.current?.contentWindow?.postMessage({
+      type: 'miki-video-frame', frame: Math.min(frames - 1, frame),
+      input: started.current ? undefined : input.settings,
+    }, '*');
+    started.current = true;
+  }, [ready, frame, frames, input]);
+  if (error || input.error) return <AbsoluteFill style={{ color: 'white', padding: 40 }}>{error || input.error}</AbsoluteFill>;
+  return source ? <iframe title="Custom scene preview" ref={iframe} srcDoc={source} sandbox="allow-scripts"
+    style={{ border: 0, width: '100%', height: '100%', pointerEvents: 'none' }} /> : null;
+}
+
+type AuthoredCut = ReturnType<typeof getAuthoredSceneTimeline>[number];
+
+function StoryboardShot({ cut, spec, index }: { cut: AuthoredCut; spec: VideoProjectSpec; index: number }) {
+  const frame = useCurrentFrame();
+  const { scene, length, fade } = cut;
+  const { fps } = useVideoConfig();
+  const progress = Math.min(frame / length, 1);
+  const camera = sceneCameraTransform(scene.camera, progress);
+  const lastVideoFrame = scene.clipDurationSec
+    ? Math.max(0, Math.min(length, Math.floor(scene.clipDurationSec * fps)) - 1) : length - 1;
+  const video = scene.videoUrl && <Video src={scene.videoUrl} muted={spec.muteAudio || !scene.clipAudio || frame >= length}
+    style={{ width: '100%', height: '100%', objectFit: 'cover' }} />;
+  const position = Math.min(frame, length - 1);
+  const caption = spec.enableCaptions && frame < length && subtitleAt(scene, progress);
+  return <AbsoluteFill style={{ backgroundColor: '#060d1a', overflow: 'hidden',
+    opacity: fade ? Math.min(frame / fade, 1) : 1 }}>
+    {scene.mode === 'code' ? <CustomVideoPreview key={JSON.stringify([
+      scene.code, scene.headline, scene.narration, scene.visualPrompt, spec.title, spec.theme,
+    ])} scene={scene} spec={spec} frames={length} />
+      : video ? (position >= lastVideoFrame ? <Freeze frame={lastVideoFrame}>{video}</Freeze> : video)
+      : scene.imageUrl ? <Img src={scene.imageUrl}
+        style={{ width: '100%', height: '100%', objectFit: 'cover',
+          transform: `translateX(${camera.offset * 100}%) scale(${camera.scale})` }} />
+      : <AbsoluteFill style={{ justifyContent: 'center', alignItems: 'center', color: '#cbd5e1', fontSize: '3vw' }}>
+        {scene.headline || `Scene ${index + 1}`}
+      </AbsoluteFill>}
+    {!spec.muteAudio && !scene.clipAudio && scene.audioUrl && <Sequence durationInFrames={length}>
+      <Audio src={scene.audioUrl} volume={spec.volume} />
+    </Sequence>}
+    {caption && <span style={{ position: 'absolute', left: '5%', right: '5%', bottom: '7%', color: '#fff',
+      textShadow: '0 2px 6px black', textAlign: 'center', fontSize: Math.min(
+        getVideoDimensions(spec.resolution, spec.aspect).width, getVideoDimensions(spec.resolution, spec.aspect).height,
+      ) * .045 }}>{caption}</span>}
+  </AbsoluteFill>;
+}
+
+function AuthoredStoryboard({ spec, cuts }: { spec: VideoProjectSpec; cuts: AuthoredCut[] }) {
+  return <AbsoluteFill style={{ background: '#060d1a' }}>
+    {cuts.map((cut, index) => <Sequence key={cut.scene.id} from={cut.start}
+      durationInFrames={cut.length + (cuts[index + 1]?.fade ?? 0)} premountFor={Math.min(cut.length, spec.fps)}>
+      <StoryboardShot cut={cut} spec={spec} index={index} />
+    </Sequence>)}
+    {!spec.muteAudio && spec.musicUrl && spec.musicMode !== 'off' && <Audio src={spec.musicUrl}
+      loop volume={spec.musicVolume ?? DEFAULT_MUSIC_VOLUME} />}
+  </AbsoluteFill>;
+}
+
+async function prepareStoryboardScene(scene: VideoScene, spec: VideoProjectSpec, signal: AbortSignal): Promise<VideoScene> {
+  const adapters = { ...getDefaultAdapters(), signal };
+  const mode = scene.mode ?? 'photo';
+  const needsMotion = mode === 'wan' || mode === 'lipSync';
+  const prompt = [scene.visualPrompt?.trim(), scene.camera && scene.camera !== 'still'
+    ? `Camera direction: ${SCENE_CAMERAS[scene.camera]}.` : ''].filter(Boolean).join(' ');
+  const language = spec.language ?? 'en';
+  const { width, height } = getVideoDimensions(spec.resolution, spec.aspect);
+  let next = { ...scene };
+  if (mode === 'code') {
+    transpileIsolatedVideoCode(scene.code ?? '');
+  } else if ((!scene.imageUrl && !scene.videoUrl) || (needsMotion && !scene.videoUrl)) {
+    if (!scene.visualPrompt?.trim()) throw Error('Enter a visual prompt.');
+    if (!scene.imageUrl) {
+      const image = await generateSceneVisualHybrid({ ...scene, visualPrompt: prompt },
+        { style: scene.visualStyle ?? spec.visualStyle ?? 'realistic', width, height }, adapters);
+      next.imageUrl = image.imageUrl;
+    }
+  }
+  signal.throwIfAborted();
+  if (needsMotion && !next.videoUrl) {
+    const dialogue = mode === 'lipSync' ? scene.narration?.trim() : undefined;
+    if (mode === 'lipSync' && !dialogue) throw Error('Enter dialogue for lip sync.');
+    const seconds = scene.durationSec ?? (scene.durationInFrames ?? spec.fps * 4) / spec.fps;
+    const image = await fetch(next.imageUrl!, { signal }).then(response => {
+      if (!response.ok) throw Error('Could not load the generated image.');
+      return response.blob();
+    });
+    const imageBase64 = await blobToBase64(image);
+    const clip = await animateShot({ ...next, visualPrompt: prompt, durationInFrames: Math.round(seconds * spec.fps) },
+      { ...spec, durationSec: seconds, motionMode: mode === 'lipSync' ? 'dialogue' : 'action', recordedSpeech: undefined },
+      imageBase64, image.type, signal, adapters);
+    if (!clip.videoUrl) throw Error('The video provider returned no clip.');
+    next = { ...next, ...clip };
+  }
+  if (scene.narration?.trim() && !next.clipAudio && !next.audioUrl && !spec.muteAudio) {
+    const voice = await synthesizeVoiceoverHybrid(scene.narration.trim(), { language, preference: spec.voiceEngine }, adapters);
+    next.audioUrl = voice.audioUrl;
+    next.audioDurationSec = voice.durationSec;
+  }
+  signal.throwIfAborted();
+  return next;
+}
+
+async function renderStoryboardVoice(spec: VideoProjectSpec, cuts: AuthoredCut[], signal: AbortSignal) {
+  if (spec.muteAudio || !cuts.some(({ scene }) => scene.audioUrl && !scene.clipAudio)) return;
+  const sampleRate = 24000;
+  const length = Math.ceil(spec.durationSec * sampleRate);
+  const mix = new OfflineAudioContext(1, length, sampleRate);
+  for (const { scene, start, length: frames } of cuts) {
+    if (!scene.audioUrl || scene.clipAudio) continue;
+    signal.throwIfAborted();
+    const response = await fetch(scene.audioUrl, { signal });
+    if (!response.ok) throw Error('Could not read scene narration.');
+    const source = mix.createBufferSource();
+    source.buffer = await mix.decodeAudioData(await response.arrayBuffer());
+    source.connect(mix.destination);
+    source.start(start / spec.fps, 0, Math.min(source.buffer.duration, frames / spec.fps));
+  }
+  const samples = (await mix.startRendering()).getChannelData(0);
+  signal.throwIfAborted();
+  const bytes = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  bytes.setUint32(0, 0x52494646);
+  bytes.setUint32(4, 36 + samples.length * 2, true);
+  bytes.setUint32(8, 0x57415645);
+  bytes.setUint32(12, 0x666d7420);
+  bytes.setUint32(16, 16, true);
+  bytes.setUint16(20, 1, true);
+  bytes.setUint16(22, 1, true);
+  bytes.setUint32(24, sampleRate, true);
+  bytes.setUint32(28, sampleRate * 2, true);
+  bytes.setUint16(32, 2, true);
+  bytes.setUint16(34, 16, true);
+  bytes.setUint32(36, 0x64617461);
+  bytes.setUint32(40, samples.length * 2, true);
+  samples.forEach((sample, index) => bytes.setInt16(44 + index * 2,
+    Math.max(-1, Math.min(sample, 1)) * 32767, true));
+  return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+}
+
+function decodeVideoClip(base64: string) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+type DesktopVideo = NonNullable<NonNullable<Window['mikiDesktop']>['video']>;
+
+async function renderCustomClip(video: DesktopVideo, cut: AuthoredCut, spec: VideoProjectSpec, signal: AbortSignal) {
+  const input = customVideoInput(cut.scene, spec, cut.length);
+  const result = await video.renderRemotion({ customScene: { input, assetUrl: customVideoRuntimeUrl } });
+  signal.throwIfAborted();
+  const data = result.data as { videoBase64?: string } | undefined;
+  if (!result.ok || !data?.videoBase64) throw Error(result.output);
+  return data.videoBase64;
+}
+
+function getCaptionCues(cut: AuthoredCut) {
+  const cues: { start: number; end: number; text: string }[] = [];
+  for (let frame = 0; frame < cut.length; frame += 1) {
+    const text = subtitleAt(cut.scene, frame / cut.length);
+    if (!text) continue;
+    const prior = cues.at(-1);
+    if (prior?.text === text && prior.end === frame) prior.end += 1;
+    else cues.push({ start: frame, end: frame + 1, text });
+  }
+  return cues;
+}
+
+async function loadStoryboardMedia(url: string, signal: AbortSignal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw Error('Could not read scene media.');
+  return response.blob();
+}
+
+async function scenePhotoPng(url: string, signal: AbortSignal) {
+  const media = await loadStoryboardMedia(url, signal);
+  if (media.type === 'image/png') return blobToBase64(media);
+  const src = URL.createObjectURL(media);
+  try {
+    const image = new Image();
+    image.src = src;
+    await image.decode();
+    signal.throwIfAborted();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    canvas.getContext('2d')!.drawImage(image, 0, 0);
+    return canvas.toDataURL('image/png').split(',')[1];
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+
+async function exportNativeStoryboard(video: DesktopVideo, spec: VideoProjectSpec, cuts: AuthoredCut[],
+  signal: AbortSignal, onStatus: (text: string) => void) {
+  if (!video.convertToMp4) throw Error('FFmpeg MP4 conversion is unavailable.');
+  const { width, height } = getVideoDimensions(spec.resolution, spec.aspect);
+  const clips = [];
+  for (const [index, cut] of cuts.entries()) {
+    signal.throwIfAborted();
+    const { scene, start, length, fade } = cut;
+    onStatus(`Rendering scene ${index + 1} of ${cuts.length} for FFmpeg`);
+    try {
+      const code = scene.mode === 'code';
+      const photo = !code && !scene.videoUrl;
+      let sourceBase64 = code ? await renderCustomClip(video, cut, spec, signal) : photo
+        ? await scenePhotoPng(scene.imageUrl!, signal)
+        : await blobToBase64(await loadStoryboardMedia(scene.videoUrl!, signal));
+      const captions = spec.enableCaptions ? getCaptionCues(cut) : [];
+      if (!code || captions.length) {
+        signal.throwIfAborted();
+        const result = await video.renderRemotion({ storyboardAsset: {
+          kind: photo ? 'photo' : 'video', sourceBase64, width, height, fps: spec.fps, frames: length,
+          camera: scene.camera, captions, clipAudio: !spec.muteAudio && scene.clipAudio,
+        } });
+        signal.throwIfAborted();
+        const data = result.data as { videoBase64?: string } | undefined;
+        if (!result.ok || !data?.videoBase64) throw Error(result.output);
+        sourceBase64 = data.videoBase64;
+      }
+      clips.push({ start, length, fade, bytes: decodeVideoClip(sourceBase64),
+        playFrames: length, seconds: length / spec.fps });
+    } catch (error) {
+      throw Error(`Scene ${index + 1} (${scene.headline}) — ${String(error)}`);
+    }
+  }
+  const voiceUrl = await renderStoryboardVoice(spec, cuts, signal);
+  try {
+    const bytes = async (url?: string | null) => url
+      ? new Uint8Array(await (await loadStoryboardMedia(url, signal)).arrayBuffer()) : undefined;
+    const [voice, music] = await Promise.all([bytes(voiceUrl), bytes(spec.muteAudio ? undefined : spec.musicUrl)]);
+    signal.throwIfAborted();
+    onStatus('Stitching scenes and mixing audio with FFmpeg.');
+    return await video.convertToMp4({
+      cinema: { clips, voice, music, musicVolume: spec.musicVolume ?? DEFAULT_MUSIC_VOLUME },
+      title: spec.title, outputFilename: spec.outputFilename, resolution: spec.resolution, aspect: spec.aspect,
+      fps: spec.fps, durationSec: spec.durationSec, muteAudio: spec.muteAudio,
+    });
+  } finally {
+    if (voiceUrl) URL.revokeObjectURL(voiceUrl);
+  }
+}
 
 /**
  * Generates readable live Remotion TSX source mirroring the current spec
@@ -155,7 +476,8 @@ export const TopicVideoScene = () => (
 export async function exportBrowserWebmVideo(
   spec: VideoProjectSpec,
   onProgress: (pct: number, stage: string) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  storyboardCuts?: AuthoredCut[],
 ): Promise<{ blob: Blob; filename: string }> {
   const dims = getVideoDimensions(spec.resolution, spec.aspect);
 
@@ -186,7 +508,7 @@ export async function exportBrowserWebmVideo(
   const activeScenes = spec.scenes ?? [];
   if (!activeScenes.length || activeScenes.some(s=>!s.videoUrl && !s.imageUrl)) throw Error('Generate the shots before exporting.');
   const durationMs = spec.durationSec*1000;
-  const cuts=shotTimeline(activeScenes,Math.round(spec.durationSec*fps),fps);
+  const cuts = storyboardCuts ?? shotTimeline(activeScenes, Math.round(spec.durationSec * fps), fps);
   const loadedImages = new Map<string, HTMLImageElement>();
   await Promise.all(
     activeScenes
@@ -208,7 +530,7 @@ export async function exportBrowserWebmVideo(
 
   const minDim = Math.min(cw, ch);
   const drawFrame=(time:number)=>{
-    const frame=Math.min(spec.durationSec*fps-1,Math.max(0,time*fps/1000));
+    const frame=Math.min(Math.round(spec.durationSec*fps)-1,Math.max(0,time*fps/1000));
     const i=cuts.findIndex(c=>frame<c.start+c.length);
     const cut=cuts[i];
     const pos=frame-cut.start;
@@ -219,9 +541,11 @@ export async function exportBrowserWebmVideo(
       if(!source || (el && el.readyState<2)) throw Error('Cannot decode shot '+(index+1));
       const width=el ? el.videoWidth : source.width;
       const height=el ? el.videoHeight : source.height;
-      const scale=Math.max(cw/width,ch/height);
+      const shot = storyboardCuts?.[index];
+      const camera = sceneCameraTransform(el ? undefined : shot?.scene.camera, shot ? (frame - shot.start) / shot.length : 0);
+      const scale=Math.max(cw/width,ch/height) * camera.scale;
       ctx.globalAlpha=alpha;
-      ctx.drawImage(source,(cw-width*scale)/2,(ch-height*scale)/2,width*scale,height*scale);
+      ctx.drawImage(source,(cw-width*scale)/2 + cw * camera.offset,(ch-height*scale)/2,width*scale,height*scale);
       ctx.globalAlpha=1;
     };
     if(blending) paint(i-1,previous,1);
@@ -298,7 +622,13 @@ export async function exportBrowserWebmVideo(
     const step = (now: number) => {
       if (signal.aborted) return;
       const elapsed = now - start;
-      try { drawFrame(elapsed); } catch (err) { cleanup(); reject(err); return; }
+      try { drawFrame(elapsed); } catch (err) {
+        recorder.onstop = null;
+        recorder.stop();
+        cleanup();
+        reject(err);
+        return;
+      }
       const pct = Math.min(99, Math.round((elapsed / durationMs) * 100));
       onProgress(pct, `Exporting ${format.toUpperCase()} · ${pct}% (${cw}×${ch})`);
       if (elapsed >= durationMs) {
@@ -350,6 +680,7 @@ export function VideoStudioView({
   const [selectedSceneIdx, setSelectedSceneIdx] = useState(0);
   const [jsonDraft, setJsonDraft] = useState('');
   const [jsonError, setJsonError] = useState<string | null>(null);
+  const jsonDirty = useRef(false);
   const [justUpdatedCode, setJustUpdatedCode] = useState(false);
   const [customTsxDraft, setCustomTsxDraft] = useState<string>(() => {
     try {
@@ -360,13 +691,7 @@ export function VideoStudioView({
     }
     return '';
   });
-  const [customTsxActive, setCustomTsxActive] = useState(false);
-  const [customTsxVersion, setCustomTsxVersion] = useState(0);
   const [customTsxError, setCustomTsxError] = useState<string | null>(null);
-  const [customTsxExportName, setCustomTsxExportName] = useState<string | null>(null);
-  const [compiledCustomComp, setCompiledCustomComp] = useState<React.ComponentType<
-    Record<string, unknown>
-  > | null>(null);
   const [codeModalOpen, setCodeModalOpen] = useState(false);
 
   // Local RTX 4060 engine health + Owner Voice Cloning state
@@ -375,6 +700,10 @@ export function VideoStudioView({
   const [recordingSample, setRecordingSample] = useState(false);
   const [sampleStatusNote, setSampleStatusNote] = useState<string | null>(null);
   const [genStatusText, setGenStatusText] = useState<string | null>(null);
+  const [storyboardBusy, setStoryboardBusy] = useState(false);
+  const [storyboardOutput, setStoryboardOutput] = useState<string>();
+  const storyboardAbort = useRef<AbortController | null>(null);
+  const playerRef = useRef<PlayerRef>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordTimerRef = useRef<number | null>(null);
@@ -385,12 +714,8 @@ export function VideoStudioView({
   const isElectron = engineStatus?.platform === 'electron';
   const ffmpegReady = Boolean(engineStatus?.ffmpegAvailable);
   const remotionNativeReady = Boolean(engineStatus?.remotionAvailable);
-  useEffect(()=>{
-    if (spec.scenes?.some(scene=>scene.videoUrl)) setCustomTsxActive(false);
-  },[spec.scenes]);
-
   const isBusy =
-    activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
+    storyboardBusy || activeJob?.status === 'preparing' || activeJob?.status === 'rendering';
 
   const activeScenes = useMemo(
     () => spec.scenes ?? [],
@@ -398,6 +723,9 @@ export function VideoStudioView({
   );
   const safeSceneIdx = Math.min(Math.max(0, selectedSceneIdx), Math.max(0, activeScenes.length - 1));
   const selectedScene = activeScenes[safeSceneIdx] ?? activeScenes[0];
+  const isAuthored = !!spec.authoredStoryboard || activeScenes.some(scene => scene.mode || scene.code);
+  const authoredCuts = useMemo(() => getAuthoredSceneTimeline(activeScenes, spec.fps, spec.durationSec),
+    [activeScenes, spec.fps, spec.durationSec]);
   const liveCode = useMemo(() => generateLiveCompositionCode(spec), [spec]);
   const palette = THEME_PALETTES[spec.theme] ?? THEME_PALETTES.cyber;
 
@@ -407,9 +735,151 @@ export function VideoStudioView({
     }
   }, [activeScenes.length, selectedSceneIdx]);
 
+  const applySceneList = (scenes: VideoScene[], project: Partial<VideoProjectSpec> = {}) => {
+    const defaultDuration = spec.durationSec > 0 && activeScenes.length ? spec.durationSec / activeScenes.length : 4;
+    const saved = scenes.map(scene => ({ ...scene,
+      durationSec: scene.durationSec ?? (scene.durationInFrames == null ? defaultDuration : scene.durationInFrames / spec.fps) }));
+    const fps = project.fps ?? spec.fps;
+    const cuts = getAuthoredSceneTimeline(saved, fps, spec.durationSec);
+    const frames = cuts.reduce((total, cut) => total + cut.length, 0);
+    if (frames > MAX_VIDEO_DURATION_SEC * fps) throw Error(`Storyboard exceeds ${MAX_VIDEO_DURATION_SEC} seconds.`);
+    onChangeSpec({ ...project, authoredStoryboard: true, durationSec: frames / fps,
+      scenes: saved.map((scene, index) => ({ ...scene, durationInFrames: cuts[index].length })),
+      voiceoverUrl: null, voiceoverBase64: null });
+  };
+
   const updateSceneAt = (idx: number, patch: Partial<VideoScene>) => {
-    const next = activeScenes.map((scene, i) => (i === idx ? { ...scene, ...patch } : scene));
-    onChangeSpec({ scenes: next });
+    try {
+      applySceneList(activeScenes.map((scene, i) => {
+        if (i !== idx) return scene;
+        const mode = scene.mode ?? (scene.videoUrl ? spec.motionMode === 'dialogue' ? 'lipSync' : 'wan' : 'photo');
+        return updateAuthoredScene({ ...scene, mode }, patch);
+      }));
+      setGenStatusText(null);
+      return true;
+    } catch (error) {
+      setGenStatusText(String(error));
+      return false;
+    }
+  };
+
+  const addScene = () => {
+    const index = activeScenes.length;
+    try {
+      applySceneList([...activeScenes, { id: crypto.randomUUID(), label: `SCENE ${index + 1}`,
+        headline: `Scene ${index + 1}`, body: '', visualKind: 'hero', mode: 'photo', durationSec: 4, transition: 'cut' }]);
+      setSelectedSceneIdx(index);
+      setInspectorTab('scenes');
+    } catch (error) { setGenStatusText(String(error)); }
+  };
+
+  const moveScene = (delta: number) => {
+    const target = safeSceneIdx + delta;
+    if (target < 0 || target >= activeScenes.length) return;
+    const scenes = [...activeScenes];
+    [scenes[safeSceneIdx], scenes[target]] = [scenes[target], scenes[safeSceneIdx]];
+    applySceneList(scenes);
+    setSelectedSceneIdx(target);
+  };
+
+  const removeScene = () => {
+    applySceneList(activeScenes.filter((_, index) => index !== safeSceneIdx));
+    setSelectedSceneIdx(Math.max(0, Math.min(safeSceneIdx, activeScenes.length - 2)));
+  };
+
+  const cancelStoryboard = () => {
+    storyboardAbort.current?.abort();
+    void window.mikiDesktop?.video?.cancel();
+  };
+
+  useEffect(() => () => { storyboardAbort.current?.abort(); }, []);
+
+  const runStoryboard = async (exportProject: boolean) => {
+    if (storyboardAbort.current || !activeScenes.length) return;
+    if (exportProject) playerRef.current?.pause();
+    const job = new AbortController();
+    storyboardAbort.current = job;
+    setStoryboardBusy(true);
+    setStoryboardOutput(undefined);
+    const scenes = [...activeScenes];
+    const video = window.mikiDesktop?.video;
+    const temporaryUrls: string[] = [];
+    try {
+      if (exportProject && scenes.some(scene => scene.mode === 'code') && (!video || !ffmpegReady)) {
+        throw Error('Custom code export requires the desktop app and FFmpeg.');
+      }
+      const cuts = getAuthoredSceneTimeline(scenes, spec.fps, spec.durationSec);
+      const totalFrames = cuts.reduce((sum, cut) => sum + cut.length, 0);
+      if (totalFrames > MAX_VIDEO_DURATION_SEC * spec.fps) throw Error('Storyboard is too long to export.');
+      for (const index of exportProject ? scenes.keys() : [safeSceneIdx]) {
+        setGenStatusText(`Preparing scene ${index + 1} of ${scenes.length}`);
+        try {
+          scenes[index] = await prepareStoryboardScene(scenes[index], spec, job.signal);
+        } catch (error) {
+          throw Error(`Scene ${index + 1} (${scenes[index].headline}) — ${String(error)}`);
+        }
+        applySceneList(scenes);
+      }
+      if (!exportProject) {
+        setGenStatusText(`Scene ${safeSceneIdx + 1} is ready.`);
+        return;
+      }
+      const renderSpec: VideoProjectSpec = { ...spec, durationSec: totalFrames / spec.fps,
+        scenes: [...scenes], voiceoverUrl: null, musicUrl: spec.musicMode === 'off' ? null : spec.musicUrl };
+      if (video && spec.outputFormat !== 'webm') {
+        const renderCuts = getAuthoredSceneTimeline(scenes, spec.fps, renderSpec.durationSec);
+        const result = await exportNativeStoryboard(video, renderSpec, renderCuts, job.signal, setGenStatusText);
+        if (!result.ok) throw Error(result.output);
+        const output = result.data as { outputPath?: string } | undefined;
+        setStoryboardOutput(output?.outputPath);
+        setGenStatusText(result.output);
+        onLogActivity?.('done', 'Storyboard export completed.');
+        return;
+      }
+      for (const [index, scene] of scenes.entries()) {
+        if (scene.mode !== 'code') continue;
+        job.signal.throwIfAborted();
+        setGenStatusText(`Rendering custom scene ${index + 1} of ${scenes.length}`);
+        const base64 = await renderCustomClip(video!, { ...cuts[index], scene }, renderSpec, job.signal);
+        const videoUrl = URL.createObjectURL(new Blob([decodeVideoClip(base64)], { type: 'video/mp4' }));
+        temporaryUrls.push(videoUrl);
+        renderSpec.scenes![index] = { ...scene, videoUrl, imageUrl: undefined, clipAudio: false,
+          clipDurationSec: cuts[index].length / spec.fps };
+      }
+      const renderCuts = getAuthoredSceneTimeline(renderSpec.scenes!, spec.fps, renderSpec.durationSec);
+      const voice = await renderStoryboardVoice(renderSpec, renderCuts, job.signal);
+      if (voice) temporaryUrls.push(voice);
+      const { blob, filename } = await exportBrowserWebmVideo({ ...renderSpec, voiceoverUrl: voice },
+        (_progress, stage) => setGenStatusText(stage), job.signal, renderCuts);
+      job.signal.throwIfAborted();
+      if (video) {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        setGenStatusText('Saving the storyboard on this PC.');
+        const result = await video.saveWebm({ bytes, title: spec.title, resolution: spec.resolution, aspect: spec.aspect });
+        if (!result.ok) throw Error(result.output);
+        const output = result.data as { outputPath?: string } | undefined;
+        setStoryboardOutput(output?.outputPath);
+        setGenStatusText(result.output);
+      } else {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+        setGenStatusText(`Saved ${filename}.`);
+      }
+      onLogActivity?.('done', 'Storyboard export completed.');
+    } catch (error) {
+      setGenStatusText(job.signal.aborted ? 'Storyboard cancelled.' : String(error));
+      if (!job.signal.aborted) onLogActivity?.('render', String(error));
+    } finally {
+      temporaryUrls.forEach(url => URL.revokeObjectURL(url));
+      storyboardAbort.current = null;
+      setStoryboardBusy(false);
+    }
   };
 
   const refreshLocalEngines = useCallback(async () => {
@@ -569,82 +1039,83 @@ export function VideoStudioView({
     }
   }, [customTsxDraft]);
 
-  const handleRunCustomTsx = useCallback(
-    (sourceOverride?: string) => {
-      const code = sourceOverride ?? customTsxDraft;
-      if (!code.trim()) {
-        setCustomTsxError('Enter TSX or choose a template to preview.');
-        return;
+  const handleRunCustomTsx = (sourceOverride?: string) => {
+    const code = sourceOverride ?? customTsxDraft;
+    try {
+      transpileIsolatedVideoCode(code);
+      if (selectedScene) {
+        if (!updateSceneAt(safeSceneIdx, { mode: 'code', code })) return false;
       }
-      if (!CUSTOM_TSX_TEMPLATES.some(template => template.code === code) &&
-          !window.confirm('Only run TSX you trust. This code runs inside your signed-in app and could access your data. Continue?')) return;
-      const runtimeScope: Record<string, unknown> = {
-        React,
-        useState,
-        useEffect,
-        useMemo,
-        useRef,
-        useCallback,
-        AbsoluteFill,
-        Audio,
-        Easing,
-        Img,
-        Video,
-        Sequence,
-        interpolate,
-        spring,
-        random,
-        useCurrentFrame,
-        useVideoConfig,
-      };
-      const compiled = compileCustomRemotionTsx<React.ComponentType<Record<string, unknown>>>(
-        code,
-        runtimeScope,
-      );
-      if (!compiled.ok || !compiled.Component) {
-        setCustomTsxError(compiled.error || 'Compilation failed.');
-        onLogActivity?.('render', `Custom TSX error: ${compiled.error || 'Failed'}`);
-        return;
-      }
-      const UserComp = compiled.Component;
-      const WrappedComp: React.ComponentType<Record<string, unknown>> = (props) => (
-        <CustomTsxErrorBoundary
-          resetKey={String(props.__mikiResetKey ?? '')}
-          onError={(msg) => setCustomTsxError(msg)}
-        >
-          <UserComp {...props} />
-        </CustomTsxErrorBoundary>
-      );
-      setCompiledCustomComp(() => WrappedComp);
-      setCustomTsxExportName(compiled.exportName || 'CustomScene');
+      else applySceneList([{ id: crypto.randomUUID(), label: 'SCENE 1', headline: 'Custom scene',
+        body: '', visualKind: 'hero', mode: 'code', code, durationSec: 4 }]);
       setCustomTsxError(null);
-      setCustomTsxActive(true);
-      setCustomTsxVersion((v) => v + 1);
-      setJustUpdatedCode(true);
-      onLogActivity?.('code', `Custom TSX running live: <${compiled.exportName || 'CustomScene'} />`);
-    },
-    [customTsxDraft, onLogActivity],
-  );
+      onLogActivity?.('code', 'Custom code applied to the scene.');
+      return true;
+    } catch (error) {
+      setCustomTsxError(String(error));
+      return false;
+    }
+  };
 
-  // Sync JSON editor draft whenever spec changes externally (voice command or controls)
+  const draftSceneCode = async () => {
+    const desktop = window.mikiDesktop;
+    if (storyboardAbort.current) return;
+    const direction = customTsxDraft.trim() || selectedScene?.visualPrompt?.trim();
+    if (!direction) { setCustomTsxError('Describe the requested animation in the visual prompt.'); return; }
+    const job = new AbortController();
+    storyboardAbort.current = job;
+    setStoryboardBusy(true);
+    try {
+      const prompt = 'Write a self-contained React/Remotion TSX module with a default component export. '
+        + 'Use react and remotion imports only. Return the source alone. Scene direction: ' + direction;
+      let text: string | undefined;
+      try { text = (await desktop?.generateAgentText?.(prompt, { preferred: 'gemini' }))?.text; } catch { /* try the local coder */ }
+      job.signal.throwIfAborted();
+      if (!text) text = (await desktop?.engines?.localOllamaGenerate({ prompt }))?.text;
+      job.signal.throwIfAborted();
+      if (!text) throw Error('Gemini and local Ollama are unavailable.');
+      const code = text.replace(/^\s*```(?:tsx|jsx|typescript)?\s*/i, '').replace(/\s*```\s*$/, '');
+      transpileIsolatedVideoCode(code);
+      setCustomTsxDraft(code);
+      setCustomTsxError(null);
+    } catch (error) {
+      if (!job.signal.aborted) setCustomTsxError(String(error));
+    } finally {
+      storyboardAbort.current = null;
+      setStoryboardBusy(false);
+    }
+  };
+
+  const draftSceneText = async () => {
+    if (!selectedScene || storyboardAbort.current) return;
+    const topic = selectedScene.visualPrompt || spec.topic || spec.title;
+    const job = new AbortController();
+    storyboardAbort.current = job;
+    setStoryboardBusy(true);
+    setGenStatusText('Drafting scene text.');
+    try {
+      const draft = await generateStoryboardHybrid(topic, {
+        language: spec.language ?? 'en', durationSec: selectedScene.durationSec ?? 4,
+        direction: 'Draft one concise scene using this narration direction: ' + (selectedScene.narration || topic),
+      }, { ...getDefaultAdapters(), signal: job.signal });
+      job.signal.throwIfAborted();
+      const scene = draft.scenes[0];
+      if (!scene) throw Error('The text model returned no scene.');
+      updateSceneAt(safeSceneIdx, { visualPrompt: scene.visualPrompt, narration: scene.narration });
+      setGenStatusText('Scene text drafted.');
+    } catch (error) {
+      setGenStatusText(job.signal.aborted ? 'Scene draft cancelled.' : String(error));
+    } finally {
+      storyboardAbort.current = null;
+      setStoryboardBusy(false);
+    }
+  };
+
   useEffect(() => {
-    const editable = {
-      title: spec.title,
-      subtitle: spec.subtitle,
-      badgeText: spec.badgeText,
-      resolution: spec.resolution,
-      aspect: spec.aspect,
-      durationSec: spec.durationSec,
-      theme: spec.theme,
-      speed: spec.speed,
-      muteAudio: spec.muteAudio,
-      trimStartSec: spec.trimStartSec,
-      trimEndSec: spec.trimEndSec,
-      scenes: activeScenes.map(({imageUrl,videoUrl,audioUrl,...rest})=>rest),
-    };
-    setJsonDraft(JSON.stringify(editable, null, 2));
-    setJsonError(null);
-  }, [spec, activeScenes]);
+    if (jsonDirty.current) return;
+    setJsonDraft(JSON.stringify(activeScenes.map(({ imageUrl, videoUrl, audioUrl, clipAudio,
+      clipDurationSec, clipProvider, audioDurationSec, ...scene }) => scene), null, 2));
+  }, [activeScenes]);
 
   // Brief calm highlight when agent updates video code live
   useEffect(() => {
@@ -671,64 +1142,81 @@ export function VideoStudioView({
     setCommandInput('');
   };
 
-  const handleJsonChange = (val: string) => {
-    setJsonDraft(val);
-    try {
-      const parsed = JSON.parse(val) as Partial<VideoProjectSpec>;
-      if (!parsed || typeof parsed !== 'object') {
-        setJsonError('Must be a valid JSON object.');
-        return;
-      }
-      const patch: Partial<VideoProjectSpec> = {};
-      if (typeof parsed.title === 'string') patch.title = parsed.title.slice(0, 80);
-      if (typeof parsed.subtitle === 'string') patch.subtitle = parsed.subtitle.slice(0, 140);
-      if (typeof parsed.badgeText === 'string') patch.badgeText = parsed.badgeText.slice(0, 32);
-      if (parsed.resolution && RESOLUTIONS.includes(parsed.resolution)) patch.resolution = parsed.resolution;
-      if (parsed.aspect && ASPECTS.includes(parsed.aspect)) patch.aspect = parsed.aspect;
-      if (parsed.theme && THEMES.includes(parsed.theme)) patch.theme = parsed.theme;
-      if (typeof parsed.durationSec === 'number' && Number.isFinite(parsed.durationSec)) {
-        patch.durationSec = Math.min(MAX_VIDEO_DURATION_SEC, Math.max(2, Math.round(parsed.durationSec)));
-      }
-      if (typeof parsed.speed === 'number' && Number.isFinite(parsed.speed)) {
-        patch.speed = Math.min(4, Math.max(0.25, parsed.speed));
-      }
-      if (typeof parsed.muteAudio === 'boolean') patch.muteAudio = parsed.muteAudio;
-      if (typeof parsed.trimStartSec === 'number' && Number.isFinite(parsed.trimStartSec)) {
-        patch.trimStartSec = Math.max(0, parsed.trimStartSec);
-      }
-      if (parsed.trimEndSec === null || (typeof parsed.trimEndSec === 'number' && Number.isFinite(parsed.trimEndSec))) {
-        patch.trimEndSec = parsed.trimEndSec;
-      }
-      if (Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
-        const sanitized = parsed.scenes
-          .filter((item): item is VideoScene => Boolean(item && typeof item === 'object'))
-          .map((item, idx) => ({
-            ...activeScenes.find(s=>s.id===item.id),
-            ...(typeof item.narration === "string" ? {narration:item.narration} : {}),
-            id: typeof item.id === 'string' && item.id.trim() ? item.id : `scene-${idx + 1}`,
-            label: typeof item.label === 'string' ? item.label.slice(0, 32) : `SCENE ${idx + 1}`,
-            headline: typeof item.headline === 'string' ? item.headline.slice(0, 120) : `Scene ${idx + 1}`,
-            body: typeof item.body === 'string' ? item.body.slice(0, 320) : '',
-            visualKind: VISUAL_KINDS.includes(item.visualKind) ? item.visualKind : 'hero',
-            ...(typeof item.caption === 'string' ? { caption: item.caption } : {}),
+  const handleJsonChange = (value: string) => {
+    jsonDirty.current = true;
+    setJsonDraft(value);
+    setJsonError(null);
+  };
 
-            ...(Array.isArray(item.bullets) ? { bullets: item.bullets.filter((b) => typeof b === 'string').slice(0, 5) } : {}),
-            ...(typeof item.accentMetric === 'string' ? { accentMetric: item.accentMetric } : {}),
-            ...(typeof item.accentLabel === 'string' ? { accentLabel: item.accentLabel } : {}),
-            ...(typeof item.durationInFrames === 'number' && item.durationInFrames > 0
-              ? { durationInFrames: Math.round(item.durationInFrames) }
-              : {}),
-          }));
-        if (sanitized.length > 0) patch.scenes = sanitized;
+  const applySceneJson = () => {
+    try {
+      const parsed = JSON.parse(jsonDraft);
+      const entries = Array.isArray(parsed) ? parsed : parsed?.scenes;
+      if (!Array.isArray(entries)) throw Error('Paste a scene array or an object with a scenes array.');
+      const usedIds = new Set<string>();
+      const scenes = entries.map((entry, index): VideoScene => {
+        if (!entry || Array.isArray(entry) || typeof entry !== 'object') throw Error(`Scene ${index + 1} must be an object.`);
+        const item = entry as Record<string, unknown>;
+        const string = (key: string) => typeof item[key] === 'string' ? item[key] as string : undefined;
+        const candidate = string('id')?.trim();
+        const id = candidate && !usedIds.has(candidate) ? candidate : crypto.randomUUID();
+        usedIds.add(id);
+        const prior = activeScenes.find(scene => scene.id === id);
+        const code = string('code');
+        const mode = string('mode');
+        if (mode && !Object.hasOwn(SCENE_MODES, mode)) throw Error(`Unknown mode in scene ${index + 1}.`);
+        const duration = item.durationSec ?? item.duration ?? (typeof item.durationInFrames === 'number'
+          ? item.durationInFrames / spec.fps : prior?.durationSec ?? 4);
+        if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0.5 || duration > MAX_SCENE_SECONDS) {
+          throw Error(`Enter a valid duration in seconds for scene ${index + 1}.`);
+        }
+        const transition = string('transition');
+        if (transition && !Object.hasOwn(SCENE_TRANSITIONS, transition)) throw Error(`Unknown transition in scene ${index + 1}.`);
+        const camera = string('camera');
+        if (camera && !Object.hasOwn(SCENE_CAMERAS, camera)) throw Error(`Unknown camera motion in scene ${index + 1}.`);
+        const style = string('visualStyle');
+        if (style && !['pixar-3d', 'realistic', 'motion-graphics'].includes(style)) throw Error(`Unknown style in scene ${index + 1}.`);
+        const visualKind = string('visualKind') as VideoSceneVisualKind;
+        const next: VideoScene = {
+          id, label: string('label') ?? `SCENE ${index + 1}`, headline: string('headline') ?? `Scene ${index + 1}`,
+          body: string('body') ?? '', visualKind: VISUAL_KINDS.includes(visualKind) ? visualKind : 'hero',
+          caption: string('caption'), narration: string('narration'), visualPrompt: string('visualPrompt') ?? string('prompt'),
+          mode: (mode as VideoScene['mode']) ?? (code ? 'code' : prior?.mode),
+          durationSec: duration, transition: (transition as VideoScene['transition']) ?? 'cut',
+          camera: (camera as VideoScene['camera']) ?? 'still', visualStyle: style as VideoScene['visualStyle'], code,
+          bullets: Array.isArray(item.bullets) ? item.bullets.filter((bullet): bullet is string => typeof bullet === 'string') : undefined,
+          accentMetric: string('accentMetric'), accentLabel: string('accentLabel'),
+        };
+        if (next.mode === 'code') transpileIsolatedVideoCode(code ?? '');
+        return prior ? updateAuthoredScene(prior, next) : next;
+      });
+      jsonDirty.current = false;
+      const project: Partial<VideoProjectSpec> = {};
+      if (!Array.isArray(parsed)) {
+        if (typeof parsed.title === 'string') project.title = parsed.title.slice(0, 80);
+        if (typeof parsed.subtitle === 'string') project.subtitle = parsed.subtitle.slice(0, 140);
+        if (typeof parsed.badgeText === 'string') project.badgeText = parsed.badgeText.slice(0, 32);
+        if (RESOLUTIONS.includes(parsed.resolution)) project.resolution = parsed.resolution;
+        if (ASPECTS.includes(parsed.aspect)) project.aspect = parsed.aspect;
+        if (THEMES.includes(parsed.theme)) project.theme = parsed.theme;
+        if (typeof parsed.muteAudio === 'boolean') project.muteAudio = parsed.muteAudio;
+        if (typeof parsed.speed === 'number') project.speed = clampNumber(parsed.speed, 0.25, 4, spec.speed);
+        if (typeof parsed.trimStartSec === 'number') project.trimStartSec = Math.max(0, parsed.trimStartSec);
+        if (parsed.trimEndSec === null || typeof parsed.trimEndSec === 'number') project.trimEndSec = parsed.trimEndSec;
       }
+      applySceneList(scenes, project);
       setJsonError(null);
-      onChangeSpec(patch);
-    } catch {
-      setJsonError('Waiting for valid JSON...');
+      return true;
+    } catch (error) {
+      jsonDirty.current = true;
+      setJsonError(String(error));
+      return false;
     }
   };
 
-  const durationInFrames = Math.max(60, Math.round(spec.durationSec * spec.fps));
+  const durationInFrames = isAuthored
+    ? Math.max(1, authoredCuts.reduce((sum, cut) => sum + cut.length, 0))
+    : Math.max(60, Math.round(spec.durationSec * spec.fps));
   const playerWrapperClass =
     spec.aspect === 'portrait'
       ? 'mx-auto w-full max-w-[290px]'
@@ -748,7 +1236,8 @@ export function VideoStudioView({
     (sum, s) => sum + (s.durationInFrames && s.durationInFrames > 0 ? s.durationInFrames : 0),
     0,
   );
-  const sceneDurationsSec = activeScenes.map((s) => {
+  const sceneDurationsSec = activeScenes.map((s, index) => {
+    if (isAuthored) return authoredCuts[index].length / spec.fps;
     if (s.durationInFrames && s.durationInFrames > 0 && totalEstimatedFrames > 0) {
       return Math.max(1, (s.durationInFrames / spec.fps));
     }
@@ -861,13 +1350,14 @@ export function VideoStudioView({
                 style={{ aspectRatio: `${dims.width} / ${dims.height}` }}
               >
                 <Player
-                  key={`${customTsxActive ? `custom-${customTsxVersion}` : 'default'}-${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}-${Boolean(spec.voiceoverUrl)}-${Boolean(spec.musicUrl)}`}
+                  ref={playerRef}
+                  key={`${isAuthored}-${spec.resolution}-${spec.aspect}-${spec.theme}-${durationInFrames}-${spec.title}-${spec.scenes?.length || 0}-${Boolean(spec.voiceoverUrl)}-${Boolean(spec.musicUrl)}`}
                   component={
-                    customTsxActive && compiledCustomComp
-                      ? compiledCustomComp
-                      : MikiVideoComposition
+                    isAuthored ? AuthoredStoryboard : MikiVideoComposition
                   }
                   inputProps={{
+                    spec,
+                    cuts: authoredCuts,
                     title: spec.title,
                     subtitle: spec.subtitle,
                     badgeText: spec.badgeText,
@@ -878,7 +1368,6 @@ export function VideoStudioView({
                     musicVolume: spec.musicVolume ?? DEFAULT_MUSIC_VOLUME,
                     enableCaptions: spec.enableCaptions === true,
                     muteAudio: spec.muteAudio,
-                    __mikiResetKey: customTsxVersion,
                   }}
                   durationInFrames={durationInFrames}
                   fps={spec.fps}
@@ -906,19 +1395,6 @@ export function VideoStudioView({
                 <span className="uppercase">{spec.outputFormat || 'mp4'}</span>
                 <span>·</span>
                 <span>{spec.motionMode==='dialogue'?'Lip Sync':'Cinematic story'}</span>
-                {customTsxActive ? (
-                  <>
-                    <span>·</span>
-                    <button
-                      type="button"
-                      onClick={() => setCustomTsxActive(false)}
-                      className="text-violet-300 hover:text-violet-200 underline underline-offset-2 cursor-pointer"
-                      title="Click to switch back to default storyboard composition"
-                    >
-                      Custom TSX ({customTsxExportName || 'Live'})
-                    </button>
-                  </>
-                ) : null}
               </div>
               <span className="truncate max-w-[260px] text-slate-500" title={safeExportName}>
                 {safeExportName}
@@ -964,12 +1440,18 @@ export function VideoStudioView({
               </button>
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => { onGenerate(commandInput.trim()); setCommandInput(''); }}
+                disabled={isBusy || (isAuthored && !activeScenes.length && !commandInput.trim())}
+                onClick={() => {
+                  const topic = commandInput.trim();
+                  if (isAuthored && !topic) { void runStoryboard(true); return; }
+                  if (isAuthored) onChangeSpec({ authoredStoryboard: false });
+                  onGenerate(topic);
+                  setCommandInput('');
+                }}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/20 px-4 py-2.5 text-xs font-semibold text-violet-100 hover:bg-violet-500/30 disabled:opacity-50 transition-colors shrink-0 cursor-pointer"
               >
                 <Sparkles className={`h-3.5 w-3.5 ${isBusy ? 'animate-pulse' : ''}`} />
-                {isBusy ? 'Generating...' : pcDestination?.enabled ? 'Send to PC' : 'Generate & Save'}
+                {isBusy ? 'Working…' : isAuthored && !commandInput.trim() ? 'Render Storyboard' : pcDestination?.enabled ? 'Send to PC' : 'Generate & Save'}
               </button>
             </form>
 
@@ -992,8 +1474,10 @@ export function VideoStudioView({
               </> : <span>{Capacitor.getPlatform()==='android'?'Android Downloads · MIKI':'Uses browser download settings'}</span>}
             </div>
             {genStatusText ? (
-              <div className="rounded-lg border border-violet-400/20 bg-violet-500/8 px-3 py-1.5 text-[11px] font-mono text-violet-200">
+              <div role="status" className="rounded-lg border border-violet-400/20 bg-violet-500/8 px-3 py-1.5 text-[11px] font-mono text-violet-200">
                 {genStatusText}
+                {storyboardBusy && <button type="button" className="ml-3 underline" onClick={cancelStoryboard}>Cancel</button>}
+                {storyboardOutput && <button type="button" className="ml-3 underline" onClick={() => onRevealOutput(storyboardOutput)}>Show in folder</button>}
               </div>
             ) : null}
 
@@ -1057,8 +1541,8 @@ export function VideoStudioView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => onStartRender('auto')}
+                disabled={isBusy || (isAuthored && !activeScenes.length)}
+                onClick={() => isAuthored ? void runStoryboard(true) : onStartRender('auto')}
                 className="flex-1 min-w-[200px] inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <Download className="h-4 w-4" />
@@ -1080,7 +1564,7 @@ export function VideoStudioView({
                 </button>
               ) : null}
 
-              {isElectron && remotionNativeReady ? (
+              {isElectron && remotionNativeReady && !isAuthored ? (
                 <button
                   type="button"
                   disabled={isBusy}
@@ -1376,7 +1860,9 @@ export function VideoStudioView({
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     Shot timing
                   </span>
-                  <p className="text-xs text-slate-400">Voiceover sets each shot’s length. Story shots dissolve into each other. Lip Sync keeps the spoken performance intact.</p>
+                  <p className="text-xs text-slate-400">{isAuthored
+                    ? 'Set each shot’s duration and transition in Scenes.'
+                    : 'Voiceover sets each shot’s length. Story shots dissolve into each other. Lip Sync keeps the spoken performance intact.'}</p>
                 </div>
 
                 <div className="space-y-2">
@@ -1391,6 +1877,7 @@ export function VideoStudioView({
                   <div className="flex items-center gap-2.5">
                     <input
                       type="range"
+                      disabled={isAuthored || isBusy}
                       min={4}
                       max={MAX_VIDEO_DURATION_SEC}
                       step={1}
@@ -1400,6 +1887,7 @@ export function VideoStudioView({
                     />
                     <input
                       type="number"
+                      disabled={isAuthored || isBusy}
                       min={4}
                       max={MAX_VIDEO_DURATION_SEC}
                       value={spec.durationSec}
@@ -1525,11 +2013,15 @@ export function VideoStudioView({
                   />
                 </div>
 
-                <div className="border-t border-slate-800/80" />
+                <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
+                  <button type="button" disabled={isBusy} className={SCENE_BUTTON} onClick={addScene}>Add scene</button>
+                  <button type="button" disabled={isBusy || !selectedScene} className={SCENE_BUTTON}
+                    onClick={() => void runStoryboard(false)}>Generate selected scene</button>
+                </div>
 
                 {/* Selected Scene Inspector */}
                 {selectedScene ? (
-                  <div className="space-y-2.5">
+                  <fieldset disabled={isBusy} className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
                         Scene {String(safeSceneIdx + 1).padStart(2, '0')} / {activeScenes.length}
@@ -1538,23 +2030,22 @@ export function VideoStudioView({
                         <button
                           type="button"
                           disabled={safeSceneIdx === 0}
-                          onClick={() => setSelectedSceneIdx((i) => Math.max(0, i - 1))}
+                          onClick={() => moveScene(-1)}
                           className="rounded-md border border-slate-700/70 bg-slate-900/70 p-1 text-slate-300 hover:text-white disabled:opacity-35 cursor-pointer"
-                          aria-label="Previous scene"
+                          aria-label="Move scene earlier"
                         >
                           <ChevronLeft className="h-3.5 w-3.5" />
                         </button>
                         <button
                           type="button"
                           disabled={safeSceneIdx >= activeScenes.length - 1}
-                          onClick={() =>
-                            setSelectedSceneIdx((i) => Math.min(activeScenes.length - 1, i + 1))
-                          }
+                          onClick={() => moveScene(1)}
                           className="rounded-md border border-slate-700/70 bg-slate-900/70 p-1 text-slate-300 hover:text-white disabled:opacity-35 cursor-pointer"
-                          aria-label="Next scene"
+                          aria-label="Move scene later"
                         >
                           <ChevronRight className="h-3.5 w-3.5" />
                         </button>
+                        <button type="button" onClick={removeScene} className={SCENE_BUTTON}>Delete</button>
                       </div>
                     </div>
 
@@ -1569,8 +2060,68 @@ export function VideoStudioView({
                     ) : null}
 
                     {selectedScene.videoUrl && <video controls playsInline src={selectedScene.videoUrl} className="w-full rounded-lg"/>}
-                    <p className="text-sm text-slate-200">{selectedScene.narration}</p>
-                    <p className="text-xs text-slate-400">{selectedScene.visualPrompt}</p>
+                    <label className={SCENE_LABEL}>Scene title
+                      <input className={SCENE_CONTROL} value={selectedScene.headline}
+                        onChange={e => updateSceneAt(safeSceneIdx, { headline: e.target.value })} />
+                    </label>
+                    <label className={SCENE_LABEL}>Visual prompt
+                      <textarea className={SCENE_CONTROL} rows={3} value={selectedScene.visualPrompt ?? ''}
+                        onChange={e => updateSceneAt(safeSceneIdx, { visualPrompt: e.target.value })} />
+                    </label>
+                    <label className={SCENE_LABEL}>Narration or dialogue
+                      <textarea className={SCENE_CONTROL} rows={3} value={selectedScene.narration ?? ''}
+                        onChange={e => updateSceneAt(safeSceneIdx, { narration: e.target.value })} />
+                    </label>
+                    <button type="button" className={SCENE_BUTTON} onClick={() => void draftSceneText()}>Draft scene text with AI</button>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className={SCENE_LABEL}>Scene mode
+                        <select className={SCENE_CONTROL} value={selectedScene.mode ?? (selectedScene.videoUrl
+                          ? (spec.motionMode === 'dialogue' ? 'lipSync' : 'wan') : 'photo')}
+                          onChange={e => updateSceneAt(safeSceneIdx, { mode: e.target.value as VideoScene['mode'] })}>
+                          {Object.entries(SCENE_MODES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                        </select>
+                      </label>
+                      <label className={SCENE_LABEL}>Duration (seconds)
+                        <input key={selectedScene.id + ':' + selectedScene.durationSec} className={SCENE_CONTROL}
+                          type="number" min={0.5} max={MAX_SCENE_SECONDS} step={0.1}
+                          defaultValue={Number(sceneDurationsSec[safeSceneIdx].toFixed(2))}
+                          onBlur={e => {
+                            const duration = e.target.valueAsNumber;
+                            if (Number.isFinite(duration)) updateSceneAt(safeSceneIdx,
+                              { durationSec: clampNumber(duration, 0.5, MAX_SCENE_SECONDS, 4) });
+                            else e.target.value = sceneDurationsSec[safeSceneIdx].toFixed(2);
+                          }}
+                          onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+                      </label>
+                      <label className={SCENE_LABEL}>Transition into scene
+                        <select className={SCENE_CONTROL} value={selectedScene.transition ?? 'cut'}
+                          onChange={e => updateSceneAt(safeSceneIdx, { transition: e.target.value as VideoScene['transition'] })}>
+                          {Object.entries(SCENE_TRANSITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                        </select>
+                      </label>
+                      <label className={SCENE_LABEL}>Camera motion
+                        <select className={SCENE_CONTROL} value={selectedScene.camera ?? 'still'}
+                          onChange={e => updateSceneAt(safeSceneIdx, { camera: e.target.value as VideoScene['camera'] })}>
+                          {Object.entries(SCENE_CAMERAS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                        </select>
+                      </label>
+                    </div>
+                    <label className={SCENE_LABEL}>Visual style
+                      <select className={SCENE_CONTROL} value={selectedScene.visualStyle ?? ''}
+                        onChange={e => updateSceneAt(safeSceneIdx, { visualStyle: (e.target.value || undefined) as VideoScene['visualStyle'] })}>
+                        <option value="">Project style</option>
+                        <option value="realistic">Realistic</option>
+                        <option value="pixar-3d">3D animation</option>
+                        <option value="motion-graphics">Motion graphics</option>
+                      </select>
+                    </label>
+                    {selectedScene.mode === 'code' && <button type="button" className={SCENE_BUTTON}
+                      onClick={() => {
+                        setCustomTsxDraft(selectedScene.code ?? '');
+                        setCustomTsxError(null);
+                        setCodeTab('custom');
+                        setInspectorTab('code');
+                      }}>Edit scene code</button>}
                     <label className="block space-y-1 text-[10.5px] font-mono text-slate-500">
                       <span>Caption</span>
                       <input
@@ -1581,7 +2132,7 @@ export function VideoStudioView({
                         className="w-full rounded-lg border border-slate-700/70 bg-[#040A16] px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-400/60 focus:outline-none"
                       />
                     </label>
-                  </div>
+                  </fieldset>
                 ) : null}
               </>
             ) : null}
@@ -1621,7 +2172,7 @@ export function VideoStudioView({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setCodeModalOpen(true)}
+                      onClick={() => { if (codeTab === 'tsx') setCodeTab('custom'); setCodeModalOpen(true); }}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-700/70 bg-slate-900/70 px-2 py-1 text-[10.5px] text-slate-300 hover:text-white cursor-pointer"
                     title="Open large code editor"
                   >
@@ -1642,7 +2193,7 @@ export function VideoStudioView({
                           type="button"
                           onClick={() => {
                             setCustomTsxDraft(tpl.code);
-                            handleRunCustomTsx(tpl.code);
+                            setCustomTsxError(null);
                           }}
                           className="rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1 text-[10px] font-mono text-slate-300 hover:border-violet-400/50 hover:text-violet-100 cursor-pointer"
                           title={tpl.description}
@@ -1663,34 +2214,24 @@ export function VideoStudioView({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={isBusy}
                         onClick={() => handleRunCustomTsx()}
                         className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 px-3 py-1.5 text-[11px] font-semibold cursor-pointer transition-colors"
                       >
                         <Play className="h-3 w-3" />
-                        Run Live
+                        Apply to {selectedScene ? `Scene ${safeSceneIdx + 1}` : 'New Scene'}
                       </button>
-                      {customTsxActive ? (
-                        <button
-                          type="button"
-                          onClick={() => setCustomTsxActive(false)}
-                          className="rounded-lg border border-slate-700/70 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-300 hover:text-white cursor-pointer"
-                        >
-                          Use Default
-                        </button>
-                      ) : null}
+                      <button type="button" disabled={isBusy || !isElectron} onClick={() => void draftSceneCode()}
+                        className={SCENE_BUTTON}>Draft TSX with AI</button>
                     </div>
 
                     {customTsxError ? (
                       <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[10.5px] font-mono text-rose-200 break-words">
                         {customTsxError}
                       </p>
-                    ) : customTsxActive ? (
-                      <p className="text-[10.5px] font-mono text-emerald-300/90">
-                        Running &lt;{customTsxExportName || 'CustomScene'} /&gt; in Live Preview. (MP4 CLI export uses default scenes JSON.)
-                      </p>
                     ) : (
                       <p className="text-[10.5px] font-mono text-slate-500">
-                        Safe sandbox: React + Remotion hooks ready. Click Run Live to preview.
+                        React and Remotion imports run in the isolated player. Desktop FFmpeg exports the scene visuals.
                       </p>
                     )}
                   </div>
@@ -1702,11 +2243,12 @@ export function VideoStudioView({
                       spellCheck={false}
                       className="min-h-[220px] max-h-[280px] w-full resize-none rounded-xl border border-slate-800 bg-[#02060F] p-3 font-mono text-[10.5px] leading-relaxed text-emerald-100 focus:border-sky-400/55 focus:outline-none"
                     />
+                    <button type="button" disabled={isBusy} className={SCENE_BUTTON} onClick={applySceneJson}>Apply scene JSON</button>
                     {jsonError ? (
                       <p className="text-[10.5px] font-mono text-amber-300">{jsonError}</p>
                     ) : (
                       <p className="text-[10.5px] font-mono text-emerald-300/80">
-                        Live synced — edits apply to preview, timeline &amp; MP4 export.
+                        Paste a scene array with prompt, narration, duration, mode, and optional code.
                       </p>
                     )}
                   </div>
@@ -1761,9 +2303,10 @@ export function VideoStudioView({
             </span>
           </div>
           <div className="flex items-center gap-3 text-[10.5px] font-mono text-slate-500">
-            <span className={spec.voiceoverUrl ? 'text-emerald-300/90' : ''}>
-              {spec.voiceoverUrl ? '● Voice Track' : '○ No Voice'}
+            <span className={spec.voiceoverUrl || activeScenes.some(scene => scene.audioUrl || scene.clipAudio) ? 'text-emerald-300/90' : ''}>
+              {spec.voiceoverUrl || activeScenes.some(scene => scene.audioUrl || scene.clipAudio) ? '● Voice Track' : '○ No Voice'}
             </span>
+            <button type="button" disabled={isBusy} onClick={addScene} className={SCENE_BUTTON}>Add scene</button>
             <span className={spec.musicUrl ? 'text-emerald-300/90' : ''}>
               {spec.musicUrl
                 ? `● Music ${Math.round((spec.musicVolume ?? DEFAULT_MUSIC_VOLUME) * 100)}%`
@@ -1784,6 +2327,7 @@ export function VideoStudioView({
                 onClick={() => {
                   setSelectedSceneIdx(idx);
                   setInspectorTab('scenes');
+                  if (isAuthored) playerRef.current?.seekTo(authoredCuts[idx].start);
                 }}
                 className={`group relative w-[198px] shrink-0 overflow-hidden rounded-xl border text-left transition-all cursor-pointer ${
                   active
@@ -1857,19 +2401,18 @@ export function VideoStudioView({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                {codeTab !== 'json' ? (
-                  <button
+                <button
                     type="button"
+                    disabled={isBusy}
                     onClick={() => {
-                      handleRunCustomTsx();
-                      setCodeModalOpen(false);
+                      const applied = codeTab === 'json' ? applySceneJson() : handleRunCustomTsx();
+                      if (applied) setCodeModalOpen(false);
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 px-3 py-1.5 text-xs font-semibold cursor-pointer"
                   >
                     <Play className="h-3.5 w-3.5" />
-                    Run &amp; Close
-                  </button>
-                ) : null}
+                    Apply &amp; Close
+                </button>
                 <button
                   type="button"
                   onClick={() => setCodeModalOpen(false)}

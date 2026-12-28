@@ -33,7 +33,7 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 2500) {
   if (url.startsWith(VOICE_URL + '/')) {
     options = { ...options, redirect: 'error', headers: { ...options.headers, 'X-Miki-Voice': voiceToken } };
   }
-  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+  return fetch(url, { ...options, redirect: 'error', signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 function resolveUnpackedScriptPath(name = 'miki_local_ai.py') {
@@ -78,12 +78,16 @@ function findPythonExecutable() {
 }
 
 function findComfyLauncher() {
-  const root = 'D:/Comfy/Comfy/ComfyUI';
-  const python = path.join(root,'.venv','Scripts','python.exe');
-  if (fs.existsSync(python) && fs.existsSync(path.join(root,'main.py'))) {
-    return {cmd:python,cwd:root,args:['main.py','--listen','127.0.0.1','--port','8188','--lowvram','--disable-auto-launch']};
-  }
   const home = os.homedir();
+  const sourceFolders = [process.env.MIKI_COMFYUI_HOME, 'D:/Comfy/Comfy/ComfyUI',
+    path.join(home, 'ComfyUI'), 'C:/ComfyUI', 'D:/ComfyUI'].filter(Boolean);
+  for (const root of sourceFolders) {
+    if (!path.isAbsolute(root) || !fs.existsSync(path.join(root, 'main.py'))) continue;
+    const python = ['.venv', 'venv'].map(folder => path.join(root, folder, 'Scripts', 'python.exe'))
+      .find(candidate => fs.existsSync(candidate));
+    if (python) return { cmd: python, cwd: root,
+      args: ['main.py', '--listen', '127.0.0.1', '--port', '8188', '--lowvram', '--disable-auto-launch'] };
+  }
   const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const desktopExe = path.join(localAppData, 'Programs', 'ComfyUI', 'ComfyUI.exe');
   if (fs.existsSync(desktopExe)) {
@@ -106,12 +110,9 @@ function findComfyLauncher() {
     }
   }
 
-  const pyCandidates = [
-    path.join(home, 'ComfyUI', 'main.py'),
-    'C:\\ComfyUI\\main.py',
-    'D:\\ComfyUI\\main.py',
-  ];
-  for (const mainPy of pyCandidates) {
+  for (const root of sourceFolders) {
+    if (!path.isAbsolute(root)) continue;
+    const mainPy = path.join(root, 'main.py');
     if (fs.existsSync(mainPy)) {
       const venvPy = path.join(path.dirname(mainPy), 'venv', 'Scripts', 'python.exe');
       const pythonBin = fs.existsSync(venvPy) ? venvPy : findPythonExecutable();
@@ -129,8 +130,11 @@ function findComfyLauncher() {
 }
 
 function buildImageWorkflow(checkpoint,prompt, width = 1024, height = 576, steps = 4) {
-  const safeW = Math.min(1536, Math.max(512, Math.round(width / 16) * 16));
-  const safeH = Math.min(1536, Math.max(512, Math.round(height / 16) * 16));
+  width = Number.isFinite(width) && width > 0 ? width : 1024;
+  height = Number.isFinite(height) && height > 0 ? height : 576;
+  const scale = Math.min(1, 1536 / Math.max(width, height));
+  const safeW = Math.max(512, Math.round(width * scale / 16) * 16);
+  const safeH = Math.max(512, Math.round(height * scale / 16) * 16);
   const seed = crypto.randomInt(1, 2147483640);
   return {
     '1': {
@@ -471,7 +475,7 @@ function createLocalEngineSupervisor() {
 
   async function localOllamaGenerate(payload) {
     try {
-      let model = String(payload?.model || 'qwen2.5:14b').trim();
+      let model = String(payload?.model || process.env.MIKI_OLLAMA_MODEL || 'qwen2.5:14b').trim();
       if (model === 'qwen2.5:14b') {
         const {models} = await probeOllama();
         if (!models.includes(model) && models.includes('qwen2.5-coder:14b')) model='qwen2.5-coder:14b';
@@ -521,9 +525,16 @@ function createLocalEngineSupervisor() {
   async function localComfyGenerateImage(payload) {
     try {
       const info = await fetchWithTimeout(COMFY_URL+'/object_info/CheckpointLoaderSimple',{},10000);
-      const choices = (await info.json()).CheckpointLoaderSimple.input.required.ckpt_name[0];
-      const checkpoint = choices.find(name=>/juggernaut.*xl/i.test(name)) || choices.find(name=>/flux1-schnell/i.test(name));
-      if (!checkpoint) throw Error('Install Juggernaut XL or Flux Schnell in ComfyUI.');
+      if (!info.ok) throw Error(`Cannot list ComfyUI checkpoints (HTTP ${info.status}).`);
+      const choices = (await info.json()).CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] ?? [];
+      const configured = process.env.MIKI_COMFYUI_CHECKPOINT;
+      const checkpoint = configured
+        ? choices.find(name => name === configured)
+        : choices.find(name => /juggernaut.*xl/i.test(name)) ||
+          choices.find(name => /flux[. _-]?1[. _-]?schnell/i.test(name)) ||
+          choices.find(name => /sdxl|stable.diffusion.xl/i.test(name));
+      if (!checkpoint) throw Error(configured ? 'The configured ComfyUI checkpoint is unavailable.'
+        : 'Install a compatible SDXL or Flux Schnell ComfyUI checkpoint.');
       const workflow = buildImageWorkflow(checkpoint,
         String(payload?.prompt || ''),
         Number(payload?.width || 1024),
