@@ -141,3 +141,11 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - [x] Confirmed generated output folders, media extensions, local MCP settings, and local environment files are ignored.
 - [x] npm run lint passed, npm test passed all 202 tests, and the production Vite build passed.
 - [x] The operator approved publishing the current desktop and cinema updates together with the cleanup.
+- [x] GitHub retention: added cleanup-old-releases to .github/workflows/release.yml. It waits for the manifest job, requires a successful Windows build, and prunes paginated releases and artifacts with scoped token permissions.
+- [x] GitHub retention: moved cleanup-old-releases to the final job position after build-manifest.
+
+## GitHub release and artifact retention
+- [x] Deleted eight older releases and their remote tags and 12 Actions artifacts from bijoymm/MikiAI. GitHub confirmed only v1.0.12 and v1.0.11 remain.
+- [x] The two most recent workflow runs (51810251833 and 51762904039) had no Actions artifacts. No workflow run records were deleted.
+- [x] The release workflow has a final cleanup job after manifest generation. Successful Windows builds retain the two newest non-draft releases and the four newest Actions artifacts across all pages.
+- [x] Validated the workflow YAML, job dependencies, token permissions, retention filters and Bash syntax.
