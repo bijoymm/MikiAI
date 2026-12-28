@@ -52,6 +52,7 @@ import {
   generateStoryboardHybrid,
   getDefaultAdapters,
   MAX_VIDEO_DURATION_SEC,
+  requestMedia,
   synthesizeVoiceoverHybrid,
   type VideoLanguageKey,
   type VisualStyleKey,
@@ -1071,6 +1072,13 @@ export function VideoStudioView({
       let text: string | undefined;
       try { text = (await desktop?.generateAgentText?.(prompt, { preferred: 'gemini' }))?.text; } catch { /* try the local coder */ }
       job.signal.throwIfAborted();
+      const adapters = getDefaultAdapters();
+      if (!text && adapters.workerBaseUrl && adapters.fetchImpl) {
+        try {
+          text = await requestMedia({ ...adapters, workerBaseUrl: adapters.workerBaseUrl, fetchImpl: adapters.fetchImpl,
+            signal: job.signal }, 'script', { prompt }, body => typeof body.text === 'string' ? body.text : undefined);
+        } catch { job.signal.throwIfAborted(); }
+      }
       if (!text) text = (await desktop?.engines?.localOllamaGenerate({ prompt }))?.text;
       job.signal.throwIfAborted();
       if (!text) throw Error('Gemini and local Ollama are unavailable.');

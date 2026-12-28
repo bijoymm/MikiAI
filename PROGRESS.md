@@ -166,3 +166,10 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - Authored shots reuse the cloud and local adapters for story text, stills, Gemini video, Wan action and lip sync, and speech. Desktop MP4 export uses FFmpeg to prepare still and video clips, burn captions, stitch cuts and crossfades, and mix the scene audio, narration, and selected background track. Custom code is rendered frame by frame before stitching.
 - ComfyUI can use an installed SDXL checkpoint or a configured checkpoint. Windows installations can set `MIKI_COMFYUI_HOME`, `MIKI_COMFYUI_CHECKPOINT`, and `MIKI_OLLAMA_MODEL` to match local installations without changing code.
 - Verification passed for TypeScript lint, all 202 tests, the production Vite build, and a Windows Electron smoke export with 60 frames at 1920×1080, a TSX scene, a photo-motion scene, a crossfade, captions, and independently measured narration and background audio. Local ComfyUI rendered a test image and stock offline TTS generated speech. Ollama reported the Qwen coder and ComfyUI reported both Wan models. A paid Gemini render and a full Wan generation were outside this smoke run.
+
+## Cloudflare worker sync
+
+- Updated the root `miki-cloud-fallback.js` entry. This checkout has no `cloudflare/` directory. Authenticated chat now supports Google Search grounding, a UTC clock reference, and opt-in stateless tool-call continuation. Tool execution remains with the client. Existing script, image, speech, and video routes retain their contracts.
+- The Studio TSX drafting action can call the authenticated worker script route when desktop text generation returns no draft.
+- TypeScript lint, worker syntax, and a Wrangler deployment dry run passed. Used the operator's reported result of 207 passing tests. No Electron launch or test-suite rerun was performed.
+- Production deployment is pending Cloudflare authentication and retrieval of the existing deployment bindings, including MIKI_KV. The Wrangler dry run had no bindings and did not change production.

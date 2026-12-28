@@ -391,7 +391,23 @@ export default {
 
     // 3) POST /script & POST / -> Script, Coding & Chat fallback
     const prompt = String(payload?.prompt || payload?.message || "").trim();
-    if (!prompt) return jsonResponse({ ok: false, error: "Missing prompt." }, 400);
+    const history = payload?.history;
+    const allowedSteps = ["user_input", "thought", "model_output", "function_call", "function_result",
+      "google_search_call", "google_search_result"];
+    if (history != null && (path !== "/" || !Array.isArray(history) || !history.length || history.length > 64 ||
+        JSON.stringify(history).length > 180000 || history.some(step => !allowedSteps.includes(step?.type)))) {
+      return jsonResponse({ ok: false, error: "Invalid tool continuation history." }, 400);
+    }
+    if ((!prompt && !history) || prompt.length > 180000) {
+      return jsonResponse({ ok: false, error: "Missing or oversized prompt." }, 400);
+    }
+    const functions = payload?.tools;
+    if (functions != null && (path !== "/" || !Array.isArray(functions) || functions.length > 24 ||
+        JSON.stringify(functions).length > 48000 || functions.some(tool => tool?.type !== "function" ||
+          typeof tool.name !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(tool.name)))) {
+      return jsonResponse({ ok: false, error: "Invalid client tool declarations." }, 400);
+    }
+    const useSearch = path === "/" && !payload?.json && payload?.grounding !== false;
 
     const preferred = typeof payload?.preferredModel === "string" && /^gemini-[a-z0-9.-]+$/.test(payload.preferredModel)
       ? payload.preferredModel : null;
@@ -400,11 +416,15 @@ export default {
     );
     const body = {
       model: requestedModel,
-      input: prompt,
+      input: history ? [...history, ...(prompt ? [{ type: "user_input", content: [{ type: "text", text: prompt }] }] : [])] : prompt,
     };
-    if (payload?.system) {
-      body.system_instruction = String(payload.system);
-    }
+    const tools = [...(useSearch ? [{ type: "google_search" }] : []), ...(functions || [])];
+    if (tools.length) body.tools = tools;
+    body.system_instruction = [
+      `Current UTC date and time: ${new Date().toISOString()}. Apply the user's timezone when explicitly provided.`,
+      useSearch ? "Use Google Search for changing facts and live information. Cite the sources returned by the search." : "",
+      String(payload?.system || "").slice(0, 24000),
+    ].filter(Boolean).join("\n");
     if (payload?.json) {
       body.response_format = { type: "text", mime_type: "application/json" };
     }
@@ -412,6 +432,11 @@ export default {
     const result = await callGeminiInteraction(apiKey, body);
     if (!result.ok) {
       return jsonResponse({ ok: false, error: result.error }, result.status);
+    }
+    const steps = Array.isArray(result.data?.steps) ? result.data.steps : [];
+    const toolCalls = steps.filter(step => step.type === "function_call");
+    if (toolCalls.length) {
+      return jsonResponse({ ok: true, status: "requires_action", toolCalls, steps, model: requestedModel });
     }
     const text = extractText(result.data);
     if (!text) return jsonResponse({ ok: false, error: 'Empty model response.' }, 502);
@@ -422,6 +447,7 @@ export default {
       output_text: text,
       providerUsed: requestedModel,
       model: requestedModel,
+      ...(useSearch || functions || history ? { steps } : {}),
     });
   },
 };
