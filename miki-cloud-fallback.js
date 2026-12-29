@@ -12,10 +12,11 @@
  *   POST /media      -> Image (gemini-3.1-flash-lite-image)
  *   GET  /pc-urls    -> registered PC bridge URLs
  *   POST /register-pc -> register PC bridge URL
- *   GET  /news       -> basic status
+ *   GET  /news       -> live Google News RSS search
  */
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const GEMMA_CHAT_MODEL = "gemma-4-26b-a4b-it";
 const ALLOWED_ORIGIN = "*";
 
 const CORS_HEADERS = {
@@ -23,6 +24,10 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
+
+const NEWS_PROVIDER = "Google News RSS";
+const NEWS_CATEGORIES = new Set(["politics", "economy", "entertainment", "sports", "tech", "cyber"]);
+const XML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -71,6 +76,81 @@ function extractBinaryOutput(interaction, targetType) {
     }
   }
   return null;
+}
+
+function currentDateInstruction() {
+  return `Current UTC date and time: ${new Date().toISOString()}. Apply the user's timezone when explicitly provided.`;
+}
+
+function decodeFeedText(text) {
+  return text.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, value) => {
+    if (value[0] !== "#") return XML_ENTITIES[value.toLowerCase()];
+    const codePoint = value[1].toLowerCase() === "x" ? parseInt(value.slice(2), 16) : Number(value.slice(1));
+    return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+  });
+}
+
+function newsField(item, tag) {
+  const value = item.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"))?.[1]?.trim() || "";
+  const cdata = value.match(/^<!\[CDATA\[([\s\S]*)\]\]>$/);
+  return cdata ? cdata[1] : decodeFeedText(value);
+}
+
+async function fetchNews(params) {
+  const category = params.get("category") || "all";
+  const query = params.get("q")?.trim().slice(0, 500);
+  const topic = query || `${NEWS_CATEGORIES.has(category) ? category : "top"} news when:1d`;
+  const language = /[\u0980-\u09ff]/.test(topic) ? "bn" : "en";
+  const country = language === "bn" ? "BD" : "US";
+  const endpoint = new URL("https://news.google.com/rss/search");
+  endpoint.search = new URLSearchParams({ q: topic, hl: `${language}-${country}`, gl: country, ceid: `${country}:${language}` });
+
+  try {
+    const response = await fetch(endpoint, {
+      headers: { Accept: "application/rss+xml, application/xml" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok || !response.body) throw new Error("News feed unavailable");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let feed = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 1_000_000) throw new Error("News feed too large");
+        feed += decoder.decode(value, { stream: true });
+      }
+      feed += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (!/<rss\b/i.test(feed)) throw new Error("Invalid news feed");
+
+    const items = [];
+    const seen = new Set();
+    for (const [, item] of feed.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
+      const title = newsField(item, "title").slice(0, 500);
+      const url = newsField(item, "link");
+      if (!title || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+      seen.add(url);
+      const date = Date.parse(newsField(item, "pubDate"));
+      const summary = decodeFeedText(newsField(item, "description").replace(/<[^>]*>/g, " "))
+        .replace(/\s+/g, " ").trim().slice(0, 450);
+      items.push({
+        id: url, url, title, summary, platform: "Google News", edition: country === "BD" ? "BD" : "International",
+        category: NEWS_CATEGORIES.has(category) ? category : "all",
+        ...(Number.isFinite(date) ? { publishedAt: new Date(date).toISOString() } : {}),
+      });
+      if (items.length === 10) break;
+    }
+    return jsonResponse({ ok: true, items, providerUsed: NEWS_PROVIDER });
+  } catch {
+    return jsonResponse({ ok: false, items: [], providerUsed: NEWS_PROVIDER, error: "Live news feed unavailable." }, 502);
+  }
 }
 
 async function isOperator(authorization, env) {
@@ -162,7 +242,7 @@ function openLiveSession(url, env) {
         model: "models/" + (env.GEMINI_LIVE_MODEL || "gemini-4-live"),
         generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } } },
         inputAudioTranscription: {}, outputAudioTranscription: {},
-        systemInstruction: { parts: [{ text: "You are MIKI. Respond in the user's language. Only call tools for explicit user requests. Never report a PC action as completed without a successful tool result. For topic videos use agent app, action create_video, prompt the exact user words including the topic. Send every subsequent answer, correction or cancellation to the same action. Ask the user the returned question exactly. Never invent missing format, length or style. Report started separately from saved." }] },
+        systemInstruction: { parts: [{ text: currentDateInstruction() + "\nYou are MIKI. Respond in the user's language. Only call tools for explicit user requests. Never report a PC action as completed without a successful tool result. For topic videos use agent app, action create_video, prompt the exact user words including the topic. Send every subsequent answer, correction or cancellation to the same action. Ask the user the returned question exactly. Never invent missing format, length or style. Report started separately from saved." }] },
         tools: [{ functionDeclarations: [{
           name: "run_agent", description: "Request an action from the MIKI dashboard.",
           parameters: { type: "OBJECT", required: ["agent", "action", "prompt"], properties: {
@@ -230,7 +310,7 @@ export default {
     }
 
     if (path === "/news" && request.method === "GET") {
-      return jsonResponse({ ok: true, items: [] });
+      return fetchNews(url.searchParams);
     }
     if (path === "/live") {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return jsonResponse({ error: "WebSocket required" }, 426);
@@ -390,10 +470,13 @@ export default {
     }
 
     // 3) POST /script & POST / -> Script, Coding & Chat fallback
+    if (payload?.preferredProvider && payload.preferredProvider !== "gemini") {
+      return jsonResponse({ ok: false, error: "This Worker serves Google models. Select a proxy for the requested provider." }, 400);
+    }
     const prompt = String(payload?.prompt || payload?.message || "").trim();
     const history = payload?.history;
     const allowedSteps = ["user_input", "thought", "model_output", "function_call", "function_result",
-      "google_search_call", "google_search_result"];
+      "google_search_call", "google_search_result", "url_context_call", "url_context_result"];
     if (history != null && (path !== "/" || !Array.isArray(history) || !history.length || history.length > 64 ||
         JSON.stringify(history).length > 180000 || history.some(step => !allowedSteps.includes(step?.type)))) {
       return jsonResponse({ ok: false, error: "Invalid tool continuation history." }, 400);
@@ -407,36 +490,49 @@ export default {
           typeof tool.name !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(tool.name)))) {
       return jsonResponse({ ok: false, error: "Invalid client tool declarations." }, 400);
     }
-    const useSearch = path === "/" && !payload?.json && payload?.grounding !== false;
+    const useSearch = path === "/" && !payload?.json && (payload?.useSearch ?? payload?.grounding) !== false;
+    const useUrlContext = path === "/" && !payload?.json && payload?.useUrlContext === true;
 
-    const preferred = typeof payload?.preferredModel === "string" && /^gemini-[a-z0-9.-]+$/.test(payload.preferredModel)
+    const preferred = typeof payload?.preferredModel === "string" &&
+        (/^gemini-[a-z0-9.-]+$/.test(payload.preferredModel) || ["gemma-4-26b", GEMMA_CHAT_MODEL].includes(payload.preferredModel))
       ? payload.preferredModel : null;
-    const requestedModel = String(
+    const model = String(
       payload?.model || preferred || (path === "/script" ? "gemini-3.5-flash-lite" : "gemini-helium")
     );
     const body = {
-      model: requestedModel,
+      model: model === "gemma-4-26b" ? GEMMA_CHAT_MODEL : model,
       input: history ? [...history, ...(prompt ? [{ type: "user_input", content: [{ type: "text", text: prompt }] }] : [])] : prompt,
     };
-    const tools = [...(useSearch ? [{ type: "google_search" }] : []), ...(functions || [])];
+    const tools = [
+      ...(useSearch ? [{ type: "google_search" }] : []),
+      ...(useUrlContext ? [{ type: "url_context" }] : []),
+      ...(functions || []),
+    ];
     if (tools.length) body.tools = tools;
     body.system_instruction = [
-      `Current UTC date and time: ${new Date().toISOString()}. Apply the user's timezone when explicitly provided.`,
+      currentDateInstruction(),
       useSearch ? "Use Google Search for changing facts and live information. Cite the sources returned by the search." : "",
+      useUrlContext ? "Use URL Context to read relevant public pages when URLs are available. Cite the pages used." : "",
       String(payload?.system || "").slice(0, 24000),
     ].filter(Boolean).join("\n");
     if (payload?.json) {
       body.response_format = { type: "text", mime_type: "application/json" };
     }
 
-    const result = await callGeminiInteraction(apiKey, body);
+    let result = await callGeminiInteraction(apiKey, body);
+    if (!result.ok && !history && body.model === GEMMA_CHAT_MODEL &&
+        ([404, 429].includes(result.status) || result.status >= 500)) {
+      body.model = "gemini-3.1-flash-lite";
+      result = await callGeminiInteraction(apiKey, body);
+    }
     if (!result.ok) {
       return jsonResponse({ ok: false, error: result.error }, result.status);
     }
     const steps = Array.isArray(result.data?.steps) ? result.data.steps : [];
+    const usedModel = result.data?.model || body.model;
     const toolCalls = steps.filter(step => step.type === "function_call");
     if (toolCalls.length) {
-      return jsonResponse({ ok: true, status: "requires_action", toolCalls, steps, model: requestedModel });
+      return jsonResponse({ ok: true, status: "requires_action", toolCalls, steps, model: usedModel });
     }
     const text = extractText(result.data);
     if (!text) return jsonResponse({ ok: false, error: 'Empty model response.' }, 502);
@@ -445,9 +541,9 @@ export default {
       text,
       reply: text,
       output_text: text,
-      providerUsed: requestedModel,
-      model: requestedModel,
-      ...(useSearch || functions || history ? { steps } : {}),
+      providerUsed: usedModel,
+      model: usedModel,
+      ...(useSearch || useUrlContext || functions || history ? { steps } : {}),
     });
   },
 };
