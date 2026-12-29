@@ -151,6 +151,9 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
 
   if (/\b(?:do not|don['’]t|never|no need to)\b|করো না|কোরো না/i.test(text)) return null;
 
+  const folderTarget = text.match(/^(?:open|launch)\s+(?:the\s+)?(?:folder\s+)?["']?([c-z]:(?:[\\/][^"']*)?|(?:desktop|downloads|documents|pictures|videos|music)(?:[\\/][^"']*)?)["']?(?:\s+folder)?$/i);
+  if (folderTarget) return { agent: 'system', action: 'open_folder', prompt: folderTarget[1] };
+
   // 1. Live webpage read
   const readVerb = /\b(read|summarize|fetch|open\s+and\s+read|poro|pore\s*dao)\b|পড়ো|পড়ে\s*দাও/i.test(text);
   const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
@@ -262,13 +265,18 @@ export function detectDirectDesktopPcCommand(rawText: string): AgentToolCallArgs
     return { agent: 'system', action: 'delete_item', prompt: `${targetFolder}|${deleteMatch[1].trim()}` };
   }
 
-  const renameMatch = text.match(/\brename\s+(?:file|folder)?\s*["']?([^"'<>|]+?)["']?\s+to\s+["']?([^"'<>|]+?)["']?(?:\s+in\s+(downloads?|documents?|desktop|pictures?|videos?|music))?$/i);
+  const renameMatch = text.match(/\brename\s+(?:(?:file|folder)\s+)?["']?([^"'<>|]+?)["']?\s+to\s+["']?([^"'<>|]+?)["']?(?:\s+in\s+["']?(downloads?|documents?|desktop|pictures?|videos?|music|[c-z]:)([\\/][^"'<>|]*)?["']?)?$/i);
   if (renameMatch && renameMatch[1]?.trim() && renameMatch[2]?.trim()) {
-    const targetFolder = pickFolder(renameMatch[3] || text);
+    const oldName = renameMatch[1].trim();
+    const folder = renameMatch[3];
+    const absoluteItem = oldName.match(/^([c-z]:[\\/].*[\\/]|[c-z]:[\\/])([^\\/]+)$/i);
+    const targetFolder = absoluteItem ? absoluteItem[1]
+      : folder && /^[c-z]:$/i.test(folder) ? folder + (renameMatch[4] || '\\')
+      : pickFolder(folder || text) + (renameMatch[4] || '');
     return {
       agent: 'system',
       action: 'rename_item',
-      prompt: `${targetFolder}|${renameMatch[1].trim()}|${renameMatch[2].trim()}`,
+      prompt: `${targetFolder}|${absoluteItem?.[2] || oldName}|${renameMatch[2].trim()}`,
     };
   }
 
@@ -351,6 +359,11 @@ export async function executeDesktopPcCommand(
   const action = String(args.action || '').toLowerCase().trim();
   const combined = `${action} ${prompt}`;
 
+  if (action === 'open_folder' && desktop.openFolder) {
+    const result = await desktop.openFolder(prompt);
+    return { id, ok: result.ok, agent: 'system', modelUsed: 'Windows File Manager', output: result.output };
+  }
+
   if (args.agent === 'coding') {
     const result = await desktop.engines?.localOllamaGenerate({ model: 'qwen2.5:14b', prompt });
     if (!result?.ok || !result.text) throw new Error('Local coding model unavailable.');
@@ -409,8 +422,11 @@ export async function executeDesktopPcCommand(
     const knownSite = KNOWN_WEBSITES.find((s) => s.match.test(combined));
     const targetUrl = explicitUrl || knownSite?.url;
 
-    if (targetUrl && typeof desktop.openExternal === 'function') {
-      const res = await desktop.openExternal(targetUrl);
+    const chromeControl = /\bedge\b/i.test(combined) ? undefined : desktop.browserControl;
+    if (targetUrl && (chromeControl || desktop.openExternal)) {
+      const res = chromeControl
+        ? await chromeControl({ action: 'open_url', url: targetUrl })
+        : await desktop.openExternal!(targetUrl);
       return {
         id,
         ok: res.ok,
@@ -543,7 +559,7 @@ export async function executeDesktopPcCommand(
   if (action === 'rename_item' && typeof desktop.renameItem === 'function') {
     const [folderRaw, oldName, newName] = prompt.split('|');
     const res = await desktop.renameItem(
-      pickFolder(folderRaw || 'downloads'),
+      folderRaw?.trim() || 'downloads',
       (oldName || '').trim(),
       (newName || '').trim()
     );

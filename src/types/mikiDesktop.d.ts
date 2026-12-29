@@ -77,6 +77,16 @@ export interface MikiDesktopBridge {
   platform: string;
   getTelemetry: () => Promise<DesktopTelemetrySnapshot>;
   openAllowedApp: (appKey: string) => Promise<DesktopActionResult>;
+  openFolder?: (folderPath: string) => Promise<DesktopActionResult>;
+  controlWindow?: (payload: {
+    titleQuery: string;
+    action: 'minimize' | 'maximize' | 'restore' | 'focus' | 'close';
+  }) => Promise<DesktopActionResult>;
+  browserControl?: (payload:
+    | { action: 'open_url'; url: string }
+    | { action: 'list_tabs' }
+    | { action: 'close_tab'; tabQuery: string }
+  ) => Promise<DesktopActionResult>;
   openExternal?: (url: string) => Promise<DesktopActionResult>;
   runAllowedCommand: (command: string) => Promise<DesktopActionResult>;
   captureScreenBase64: () => Promise<{ ok: boolean; mimeType?: string; base64?: string; error?: string }>;
@@ -131,7 +141,7 @@ export interface MikiDesktopBridge {
   readPdfFile?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', filename?: string) => Promise<DesktopActionResult>;
   createFolder?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', relativeName: string) => Promise<DesktopActionResult>;
   deleteItem?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', relativeName: string) => Promise<DesktopActionResult>;
-  renameItem?: (folder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music', oldName: string, newName: string) => Promise<DesktopActionResult>;
+  renameItem?: (folder: string, oldName: string, newName: string) => Promise<DesktopActionResult>;
   moveItem?: (
     srcFolder: 'downloads' | 'documents' | 'desktop' | 'pictures' | 'videos' | 'music',
     srcName: string,

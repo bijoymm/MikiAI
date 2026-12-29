@@ -25,6 +25,7 @@ const { createAgentSettings } = require('./agentSettings.cjs');
 const { createMcpManager } = require('./mcpManager.cjs');
 const { listWorkspace, readWorkspace, writeWorkspace, runWorkspaceCommand } = require('./workspaceTools.cjs');
 const { readPdfFile } = require('./pdfReader.cjs');
+const { createWindowsVisualControl } = require('./windowsVisualControl.cjs');
 
 const IS_DEV = !app.isPackaged;
 const DEV_URL = process.env.MIKI_DEV_URL || 'http://localhost:3000';
@@ -277,14 +278,58 @@ const ALLOWED_CMD_PATTERNS = [
   /^(node|python|python3|npm|npx)\s+(--version|-v)$/i,
 ];
 
+const profileFolders = ['Desktop', 'Downloads', 'Documents', 'Pictures', 'Videos', 'Music'];
+
 function getAllowedFolderRoot(folderKey) {
   const name = String(folderKey || '').toLowerCase();
-  if (!['downloads', 'desktop', 'documents', 'pictures', 'music', 'videos'].includes(name)) return null;
+  const folder = profileFolders.find((candidate) => candidate.toLowerCase() === name);
+  if (!folder) return null;
+  const local = path.join(os.homedir(), folder);
   try {
+    if (fs.statSync(local, { throwIfNoEntry: false })?.isDirectory()) return local;
     return app.getPath(name);
   } catch {
     return null;
   }
+}
+
+function isValidLocalName(part) {
+  return Boolean(part) && !/[<>:"|?*\x00-\x1f\\/]|[. ]$/.test(part) &&
+    !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/iu.test(part);
+}
+
+async function findLocalEntry(directory, name) {
+  const entries = await fs.promises.readdir(directory);
+  if (entries.includes(name)) return name;
+  const matches = entries.filter((entry) => entry.toLowerCase() === name.toLowerCase());
+  if (matches.length > 1) throw new Error('Several local entries match "' + name + '". Use the exact name.');
+  return matches[0];
+}
+
+async function resolveLocalDirectory(rawPath, relativeTo) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw new Error('Provide a local folder path.');
+  const [head, ...children] = rawPath.trim().replace(/[\\/]+$/, '').split(/[\\/]+/);
+  const drive = process.platform === 'win32' && /^[c-z]:$/i.test(head);
+  let directory = relativeTo || (drive ? head.toUpperCase() + '\\' : getAllowedFolderRoot(head));
+  if (!directory) throw new Error('Use a user folder name or a local drive path (C: through Z:).');
+  const components = relativeTo ? [head, ...children] : children;
+  const windowsPath = process.platform === 'win32' ? path.win32 : path;
+  for (const component of components) {
+    if (!isValidLocalName(component)) throw new Error('Invalid local folder name: ' + component);
+    // A direct lookup also works for ancestors that permit traversal but deny directory listing.
+    const direct = windowsPath.join(directory, component);
+    if (fs.existsSync(direct)) {
+      directory = direct;
+      continue;
+    }
+    const match = await findLocalEntry(directory, component);
+    if (!match) throw new Error('Folder not found: ' + direct);
+    directory = windowsPath.join(directory, match);
+  }
+  if (!(await fs.promises.stat(directory)).isDirectory()) {
+    throw new Error('Folder not found: ' + directory);
+  }
+  return windowsPath.normalize(directory);
 }
 
 function resolveConfinedPath(folderKey, filename) {
@@ -307,7 +352,7 @@ function resolveConfinedPath(folderKey, filename) {
   return target;
 }
 
-function execFilePromise(file, args, timeoutMs = 15000) {
+function execFilePromise(file, args, timeoutMs = 15000, outputLimit = 8000) {
   if (file === 'powershell.exe' && args.at(-2) === '-Command') {
     args = [...args.slice(0, -1), "$ErrorActionPreference = 'Stop'; " + args.at(-1)];
   }
@@ -317,7 +362,7 @@ function execFilePromise(file, args, timeoutMs = 15000) {
         resolve({ ok: false, output: (stderr || err.message || 'Command failed').trim().slice(0, 4000) });
         return;
       }
-      resolve({ ok: true, output: (stdout || stderr || 'Done.').trim().slice(0, 8000) });
+      resolve({ ok: true, output: (stdout || stderr || 'Done.').trim().slice(0, outputLimit) });
     });
   });
 }
@@ -436,16 +481,24 @@ async function collectHardwareTelemetry() {
 }
 
 function registerIpcHandlers() {
+  const windows = createWindowsVisualControl(execFilePromise);
   const approvalCategories = {
     read: ['list-files', 'read-file', 'read-pdf', 'find-duplicates', 'capture-screen', 'workspace-list', 'workspace-read'],
     edit: ['organize-folder', 'write-file', 'delete-item', 'move-item', 'copy-item', 'rename-item', 'create-folder', 'workspace-write'],
-    commands: ['run-allowed-command', 'gui-action', 'workspace-command'],
+    commands: ['run-allowed-command', 'gui-action', 'workspace-command', 'open-folder'],
     web: ['live-search', 'live-read'],
     mcp: ['mcp-call'],
   };
   const channelCategories = new Map(Object.entries(approvalCategories).flatMap(([category, channels]) =>
     channels.map((channel) => ['miki:' + channel, category])));
   let consentQueue = Promise.resolve();
+  let visualQueue = Promise.resolve();
+  let renameQueue = Promise.resolve();
+  function queueVisualAction(action) {
+    const task = visualQueue.then(action);
+    visualQueue = task.catch(() => {});
+    return task;
+  }
   function askConsent(event, message, detail) {
     const question = consentQueue.then(async () => {
       if (!isTrustedSender(event)) return false;
@@ -462,7 +515,9 @@ function registerIpcHandlers() {
   const guardedHandle = (channel, handler) => {
     ipcMain.handle(channel, async (event, ...args) => {
       if (!isTrustedSender(event)) return { ok: false, output: 'Blocked: untrusted IPC sender.' };
-      const category = channelCategories.get(channel);
+      const category = channel === 'miki:browser-control'
+        ? { open_url: 'web', list_tabs: 'read', close_tab: 'commands' }[args[0]?.action]
+        : channelCategories.get(channel);
       const settings = agentSettings.get();
       const powerAction = channel === 'miki:pc-control' &&
         ['shutdown', 'restart', 'sleep', 'lock_screen'].includes(String(args[0]).trim().toLowerCase());
@@ -491,6 +546,53 @@ function registerIpcHandlers() {
     });
   };
   guardedHandle('miki:get-telemetry', async () => collectHardwareTelemetry());
+
+  guardedHandle('miki:open-folder', async (_event, folderPath) => {
+    try {
+      const target = await resolveLocalDirectory(folderPath);
+      const error = await queueVisualAction(() => shell.openPath(target));
+      return error ? { ok: false, output: error } : { ok: true, output: 'Opened folder ' + target, data: { path: target } };
+    } catch (error) {
+      return { ok: false, output: error.message };
+    }
+  });
+
+  guardedHandle('miki:control-window', async (event, payload) => {
+    if (process.platform !== 'win32') return { ok: false, output: 'Window control requires Windows.' };
+    const titleQuery = typeof payload?.titleQuery === 'string' ? payload.titleQuery.trim() : '';
+    const action = payload?.action;
+    if (!titleQuery || titleQuery.length > 1024 || !['minimize', 'maximize', 'restore', 'focus', 'close'].includes(action)) {
+      return { ok: false, output: 'Provide a window title and a supported window action.' };
+    }
+    let current;
+    if (titleQuery.toLowerCase() === 'current') {
+      const foreground = await windows.foregroundWindow();
+      if (!foreground.ok) return foreground;
+      current = foreground.target;
+    }
+    if (agentSettings.get().autoApprove.commands !== true &&
+        !await askConsent(event, 'Allow window control once?', JSON.stringify({ titleQuery, action }))) {
+      return { ok: false, output: 'Desktop action cancelled.' };
+    }
+    return queueVisualAction(() => isTrustedSender(event)
+      ? windows.controlWindow(titleQuery, action, current)
+      : { ok: false, output: 'Blocked: untrusted IPC sender.' });
+  });
+
+  guardedHandle('miki:browser-control', async (_event, payload) => {
+    if (process.platform !== 'win32') return { ok: false, output: 'Chrome control requires Windows.' };
+    if (payload?.action === 'open_url') {
+      if (typeof payload.url !== 'string' || !isSafeExternalUrl(payload.url)) {
+        return { ok: false, output: 'Provide an HTTP or HTTPS URL.' };
+      }
+      return queueVisualAction(() => windows.openChrome(new URL(payload.url).href));
+    }
+    const tabQuery = typeof payload?.tabQuery === 'string' ? payload.tabQuery.trim() : '';
+    if (payload?.action === 'list_tabs' || (payload?.action === 'close_tab' && tabQuery && tabQuery.length <= 1024)) {
+      return queueVisualAction(() => windows.chromeTabs(payload.action, tabQuery));
+    }
+    return { ok: false, output: 'Provide a supported Chrome action and a tab title when closing a tab.' };
+  });
 
   guardedHandle('miki:open-app', async (_event, appKey) => {
     if (process.platform !== 'win32') {
@@ -621,7 +723,7 @@ function registerIpcHandlers() {
       return { ok: false, output: `Unsupported GUI action: ${action}` };
     }
 
-    return execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], 10000);
+    return queueVisualAction(() => execFilePromise('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], 10000));
   });
 
   guardedHandle('miki:pc-control', async (_event, controlAction) => {
@@ -976,21 +1078,43 @@ function registerIpcHandlers() {
     }
   });
 
-  guardedHandle('miki:rename-item', async (_event, folderKey, oldName, newName) => {
-    const src = resolveConfinedPath(folderKey, oldName);
-    const dest = resolveConfinedPath(folderKey, newName);
-    if (!src || !dest || !fs.existsSync(src)) {
-      return { ok: false, output: 'Source not found or invalid target name.' };
-    }
-    if (fs.existsSync(dest)) {
-      return { ok: false, output: `"${newName}" already exists in ${folderKey}.` };
-    }
-    try {
-      fs.renameSync(src, dest);
-      return { ok: true, output: `Renamed "${oldName}" → "${newName}" in ${folderKey}.` };
-    } catch (err) {
-      return { ok: false, output: err instanceof Error ? err.message : 'Rename failed.' };
-    }
+  guardedHandle('miki:rename-item', (event, folderKey, oldName, newName) => {
+    const task = renameQueue.then(async () => {
+      if (!isTrustedSender(event)) return { ok: false, output: 'Blocked: untrusted IPC sender.' };
+      try {
+        const folder = await resolveLocalDirectory(folderKey);
+        if (typeof oldName !== 'string' || typeof newName !== 'string') throw new Error('Provide both item names.');
+        const source = oldName.split(/[\\/]/);
+        const destination = newName.split(/[\\/]/);
+        const oldLeaf = source.pop();
+        const newLeaf = destination.pop();
+        if (![oldLeaf, newLeaf, ...source, ...destination].every(isValidLocalName)) {
+          throw new Error('Invalid source or destination name.');
+        }
+        const from = await fs.promises.realpath(source.length ? await resolveLocalDirectory(source.join(path.sep), folder) : folder);
+        const to = await fs.promises.realpath(destination.length ? await resolveLocalDirectory(destination.join(path.sep), folder) : folder);
+        const actualName = await findLocalEntry(from, oldLeaf);
+        if (!actualName) throw new Error('Item not found: ' + path.join(from, oldLeaf));
+        const existing = await findLocalEntry(to, newLeaf);
+        if (existing && (from !== to || existing !== actualName)) {
+          throw new Error('An item already exists at ' + path.join(to, existing));
+        }
+        const src = path.join(from, actualName);
+        const dest = path.join(to, newLeaf);
+        if (src !== dest) await fs.promises.rename(src, dest);
+        const output = src === dest ? 'Item already has that name: ' + dest : 'Renamed ' + src + ' to ' + dest;
+        try {
+          await queueVisualAction(() => shell.showItemInFolder(dest));
+          return { ok: true, output, data: { path: dest } };
+        } catch (error) {
+          return { ok: true, output: output + '. Could not highlight the item: ' + error.message, data: { path: dest } };
+        }
+      } catch (error) {
+        return { ok: false, output: error.message };
+      }
+    });
+    renameQueue = task.catch(() => {});
+    return task;
   });
 
   guardedHandle('miki:move-item', async (_event, srcFolder, srcName, destFolder, destName) => {

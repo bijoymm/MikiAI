@@ -173,3 +173,10 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - The Studio TSX drafting action can call the authenticated worker script route when desktop text generation returns no draft.
 - TypeScript lint, worker syntax, and a Wrangler deployment dry run passed. Used the operator's reported result of 207 passing tests. No Electron launch or test-suite rerun was performed.
 - Production deployment is pending Cloudflare authentication and retrieval of the existing deployment bindings, including MIKI_KV. The Wrangler dry run had no bindings and did not change production.
+
+## Windows desktop visual controls
+
+- Added local-first resolution for Desktop, Downloads, Documents, Pictures, Videos, and Music, with Electron's configured folders as fallbacks. File Explorer opens the validated directory directly. Approved renames use the native filesystem and highlight the resulting path in Explorer.
+- Added Win32 window control by title, app name, or foreground window, including minimize, maximize, restore, focus, and graceful close. Chrome opens HTTP(S) URLs directly and lists tabs through Windows UI Automation. Tab close requires one match and verifies the selected tab and foreground window before sending Ctrl+W.
+- Exposed the four actions through Electron preload, the configured Gemini and Ollama desktop agent, and Gemini Live's voice command dispatcher. File renames use Edit files approval. Window actions, folder opens, and tab closes use command approval. Tab listing uses read approval and opening a URL uses web approval.
+- TypeScript lint, Electron syntax checks, and all 203 tests passed. An interactive Windows smoke test verified window controls, opening a URL in Chrome, rejecting ambiguous and missing tab titles, closing the named tab while leaving the adjacent tab open, and requesting graceful closure of the test window. File Explorer IPC paths and approval were verified with the Electron test harness.

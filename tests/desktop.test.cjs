@@ -6,7 +6,7 @@ const { pathToFileURL } = require('node:url');
 const vm = require('node:vm');
 
 // Exercise real IPC handlers without launching apps, typing, or changing the host's power state.
-function harness(t) {
+function harness(t, platform = 'win32') {
   const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'miki-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const handlers = new Map();
@@ -14,7 +14,7 @@ function harness(t) {
   const mainFrame = { url: pathToFileURL(path.resolve('dist/index.html')).href };
   const sender = { mainFrame };
   const event = { sender, senderFrame: mainFrame };
-  const state = { root, calls, event, approve: false };
+  const state = { root, calls, event, approve: false, autoApprove: {}, opened: [], revealed: [] };
   const mock = {
     electron: {
       app: {
@@ -23,7 +23,12 @@ function harness(t) {
       },
       ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
       dialog: { showMessageBox: async () => ({ response: state.approve ? 1 : 0 }) },
+      shell: {
+        openPath: async (target) => { state.opened.push(target); return ''; },
+        showItemInFolder: (target) => state.revealed.push(target),
+      },
     },
+    'node:os': { ...require('node:os'), homedir: () => path.join(root, 'profile') },
     'node:child_process': {
       execFile(file, args, options, cb) {
         calls.push({file, args});
@@ -31,11 +36,12 @@ function harness(t) {
       },
     },
     './workspaceTools.cjs': require('../electron/workspaceTools.cjs'),
+    './windowsVisualControl.cjs': require('../electron/windowsVisualControl.cjs'),
   };
   const dir = path.resolve('electron');
   const source = fs.readFileSync(path.join(dir, 'main.cjs'), 'utf8');
-  vm.runInNewContext(source + '\nmainWindowRef = { webContents: sender }; agentSettings = { get: () => ({ workspace: "", autoApprove: {} }) }; registerIpcHandlers();', {
-    __dirname: dir, sender, process: { platform: 'win32', env: {} }, Buffer, URL,
+  vm.runInNewContext(source + '\nmainWindowRef = { webContents: sender }; agentSettings = { get: () => ({ workspace: "", autoApprove: state.autoApprove }) }; registerIpcHandlers();', {
+    __dirname: dir, sender, state, process: { platform, env: {} }, Buffer, URL,
     require: name => mock[name] || (name.startsWith('node:') ? require(name) : {}),
   });
   state.invoke = (channel, ...args) => handlers.get('miki:' + channel)(event, ...args);
@@ -84,6 +90,33 @@ test('redirected Windows folders work and overwrites require native consent', as
   assert.equal(fs.readFileSync(path.join(h.root, 'OneDrive/desktop/a.txt'), 'utf8'), 'second');
   assert.equal((await h.invoke('move-item', 'desktop', 'a.txt', 'documents')).ok, true);
   assert.equal((await h.invoke('read-file', 'documents', 'a.txt')).output, 'second');
+});
+
+test('folder opening prefers the local profile and a permitted rename reveals the item', async t => {
+  const h = harness(t, process.platform);
+  const local = path.join(h.root, 'profile', 'Desktop', 'Projects');
+  const redirected = path.join(h.root, 'OneDrive', 'desktop');
+  fs.mkdirSync(local, { recursive: true });
+  fs.mkdirSync(redirected, { recursive: true });
+  fs.writeFileSync(path.join(local, 'Draft.txt'), 'draft');
+  fs.writeFileSync(path.join(local, 'Existing.txt'), 'keep');
+  h.autoApprove.commands = true;
+  const open = await h.invoke('open-folder', 'dEsKtOp\\pRoJeCtS');
+  assert.equal(open.ok, true);
+  assert.equal(await fs.promises.realpath(h.opened[0]), await fs.promises.realpath(local));
+  if (process.platform === 'win32') {
+    assert.equal((await h.invoke('open-folder', local)).ok, true);
+  }
+  assert.equal((await h.invoke('open-folder', 'Desktop\\Missing')).ok, false);
+  assert.equal(h.opened.length, process.platform === 'win32' ? 2 : 1);
+  assert.equal((await h.invoke('rename-item', 'Desktop\\Projects', 'Draft.txt', 'draft.txt')).ok, false);
+  h.autoApprove.edit = true;
+  assert.equal((await h.invoke('rename-item', 'Desktop\\Projects', 'Draft.txt', 'existing.txt')).ok, false);
+  assert.equal((await h.invoke('rename-item', 'Desktop\\Projects', 'DRAFT.TXT', 'draft.txt')).ok, true);
+  assert.equal(path.basename(h.revealed[0]), 'draft.txt');
+  assert.equal(fs.readFileSync(h.revealed[0], 'utf8'), 'draft');
+  assert.equal(fs.readFileSync(path.join(local, 'Existing.txt'), 'utf8'), 'keep');
+  assert.deepEqual(fs.readdirSync(redirected), []);
 });
 
 test('sample storage and cloned narration require separate native approval', async t => {
