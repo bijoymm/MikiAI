@@ -164,15 +164,24 @@ async function getDesktopAgentTools(desktop: MikiDesktopBridge): Promise<Desktop
     name: 'terminal', description: 'Run a shell command using PowerShell on Windows or sh on other platforms.', input: { command: 'string', cwd: 'string, optional' },
     execute: (args) => runWorkspaceCommand(requiredText(args, 'command'), args.cwd === undefined ? undefined : requiredText(args, 'cwd')),
   });
-  const mcp = callMcp ? await desktop.listMcp?.({ refresh: true }).catch(() => undefined) : undefined;
+  const sanitizeSchema = (value: unknown, depth = 0): unknown => {
+    if (depth >= 10) return undefined;
+    if (Array.isArray(value)) return value.slice(0, 50).map((item) => sanitizeSchema(item, depth + 1));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).slice(0, 100)
+      .filter(([key]) => !['description', 'title', '$comment', 'examples', 'default'].includes(key))
+      .map(([key, item]) => [key, sanitizeSchema(item, depth + 1)]));
+  };
+  const mcp = callMcp ? await desktop.listMcp?.().catch(() => undefined) : undefined;
   if (callMcp) {
     for (const server of mcp?.servers ?? []) {
-      if (server.status !== 'connected') continue;
+      if (server.status !== 'connected' && !server.fallback) continue;
       for (const tool of server.tools) {
+        if (!/^[a-z0-9_.-]{1,128}$/i.test(tool.name)) continue;
         tools.push({
           name: 'mcp:' + server.id + ':' + tool.name,
-          description: (tool.description || tool.name).slice(0, 350),
-          input: tool.inputSchema,
+          description: 'Configured MCP tool. Risk: ' + (tool.risk ?? 'high') + '.',
+          input: sanitizeSchema(tool.inputSchema) as Record<string, unknown>,
           execute: (args) => callMcp(server.id, tool.name, args),
         });
       }

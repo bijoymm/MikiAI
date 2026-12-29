@@ -50,7 +50,11 @@ export interface DesktopAgentSettings {
   ollamaModel: string;
   workspace: string;
   autoApprove: Partial<Record<DesktopApprovalCategory, boolean>>;
+  mcpAutoApprove?: Partial<Record<'low' | 'medium', boolean>>;
 }
+
+export type McpTransport = 'stdio' | 'http' | 'sse' | 'webhook' | 'browserless' | 'crawl4ai';
+export type McpRisk = 'low' | 'medium' | 'high' | 'critical';
 
 export interface DesktopMcpConfig {
   id: string;
@@ -58,14 +62,36 @@ export interface DesktopMcpConfig {
   args: string[];
   enabled: boolean;
   env?: Record<string, string>;
+  transport?: McpTransport;
+  url?: string;
+  allowLocal?: boolean;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export interface DesktopMcpServer extends DesktopMcpConfig {
   envKeys?: string[];
+  headerKeys?: string[];
+  fallback?: 'Playwright';
   status: 'connected' | 'connecting' | 'disconnected' | 'disabled' | 'error';
   error?: string;
-  tools: { name: string; description?: string; inputSchema: Record<string, unknown> }[];
+  tools: { name: string; description?: string; risk?: McpRisk; inputSchema: Record<string, unknown> }[];
 }
+
+export interface McpExecution {
+  id: string;
+  serverId: string;
+  name: string;
+  risk: McpRisk;
+  attempt: number;
+  startedAt: number;
+  durationMs?: number;
+  approval: 'pending' | 'approved' | 'auto' | 'denied';
+  status: 'awaiting-approval' | 'running' | 'retrying' | 'succeeded' | 'failed' | 'cancelled' | 'denied';
+}
+
+export type AutomationEngine = 'n8n' | 'node-red';
+export type AutomationEngineStatus = 'connected' | 'starting' | 'standby';
 
 export interface DesktopMcpStatus<Server = DesktopMcpServer> {
   error?: string;
@@ -121,9 +147,20 @@ export interface MikiDesktopBridge {
   saveAgentSettings?: (settings: Partial<DesktopAgentSettings> & { geminiApiKey?: string }) => Promise<DesktopAgentSettings>;
   listMcp?: {
     (options: { includeConfig: true; refresh?: boolean }): Promise<DesktopMcpStatus>;
-    (options?: { refresh?: boolean }): Promise<DesktopMcpStatus<Pick<DesktopMcpServer, 'id' | 'enabled' | 'status' | 'error' | 'tools'>>>;
+    (options?: { refresh?: boolean }): Promise<DesktopMcpStatus<Pick<DesktopMcpServer, 'id' | 'enabled' | 'status' | 'error' | 'tools' | 'fallback'>>>;
   };
+  listMcpExecutions?: () => Promise<McpExecution[]>;
+  cancelMcpExecution?: (id: string) => Promise<void>;
+  reconnectMcp?: (id: string) => Promise<boolean>;
+  getAutomationEngines?: () => Promise<Record<AutomationEngine, AutomationEngineStatus>>;
+  startAutomationEngine?: (id: AutomationEngine) => Promise<DesktopActionResult>;
   saveMcpConfig?: (servers: DesktopMcpConfig[]) => Promise<DesktopMcpStatus>;
+  getRedisStatus?: () => Promise<'connected' | 'standby'>;
+  configureRedis?: (url: string) => Promise<void>;
+  listRedisJobs?: (userId: string) => Promise<Array<{ id: string; server_id: string; tool: string;
+    status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' }>>;
+  queueRedisJob?: (userId: string, serverId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
+  runRedisJob?: (userId: string, id: string) => Promise<'succeeded' | 'failed'>;
   callMcp?: (serverId: string, name: string, args: Record<string, unknown>) => Promise<DesktopActionResult>;
   selectWorkspace?: () => Promise<DesktopAgentSettings>;
   listWorkspace?: (path?: string) => Promise<DesktopActionResult>;

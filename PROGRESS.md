@@ -180,3 +180,134 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - Added Win32 window control by title, app name, or foreground window, including minimize, maximize, restore, focus, and graceful close. Chrome opens HTTP(S) URLs directly and lists tabs through Windows UI Automation. Tab close requires one match and verifies the selected tab and foreground window before sending Ctrl+W.
 - Exposed the four actions through Electron preload, the configured Gemini and Ollama desktop agent, and Gemini Live's voice command dispatcher. File renames use Edit files approval. Window actions, folder opens, and tab closes use command approval. Tab listing uses read approval and opening a URL uses web approval.
 - TypeScript lint, Electron syntax checks, and all 203 tests passed. An interactive Windows smoke test verified window controls, opening a URL in Chrome, rejecting ambiguous and missing tab titles, closing the named tab while leaving the adjacent tab open, and requesting graceful closure of the test window. File Explorer IPC paths and approval were verified with the Electron test harness.
+
+## Hybrid MCP automation
+
+- Step 0: Python 3.12 and Node 24 are installed. Crawl4AI is absent and pip found no distribution in the current environment, so setup did not run. Node-RED and n8n are absent from the global npm prefix. Both installs failed with EACCES reaching the npm registry. Continue with optional connectors in standby.
+- Phase 1: The desktop MCP manager already owns Windows executable resolution, system-encrypted STDIO environment variables, and trusted IPC. Extend it in place and read transport-less entries as STDIO. Keep folder, rename, window, Chrome, live search, and Video Studio paths on their current implementations.
+- Phase 1: The current MCP UI lives inside the desktop agent settings. Reuse the desktop approval gate and its native consent path. The checkout has deviceBridge.ts and mikiBridge.ts for bridge integration, with no pcBridge.ts. The existing Cloudflare worker returns model tool-call requests for client execution. Keep tool execution on the client.
+- Phase 1: Supabase currently has conversations and desktop bridge command tables. Add user-scoped MCP and thread tables through an additive migration and preserve existing conversation history during rollout. Existing local workflow and chat storage remain available during outages.
+- Phase 2: Added Electron connector URL/header validation and a DNS-pinned, same-origin HTTPS transport with explicit loopback opt-in.
+- Phases 2–3: Extended the MCP manager with HTTP/SSE profiles, encrypted headers, webhook invocation, reconnect backoff, risk classification, timeouts, cancellation and execution history. Legacy STDIO profiles still load.
+- Phase 2: Added managed launcher and loopback health checks for locally installed n8n and Node-RED. Missing executables produce standby status.
+- Phase 2: Reused the existing Windows command resolver for managed engine launch.
+- Phase 3: Wired desktop MCP lifecycle, monitoring and cancellation IPC. Calls now enforce risk-aware native approval at the execution boundary.
+
+- Phase 3: Preload now exposes local engine control and execution monitoring, and the manager validates profiles before the desktop confirmation prompt.
+
+- Phase 3: Added typed MCP transport, status, execution, risk and optional engine bridge contracts.
+
+- Phase 3: Desktop agent discovery now avoids blocking on unavailable connectors and excludes untrusted descriptions and schema annotations from model tool declarations.
+
+- Phase 2: Added a Capacitor/web HTTP and SSE client for CORS-enabled public HTTPS endpoints, with scoped headers, no redirects, timeouts and cancellation. Browser DNS is enforced by the underlying WebView rather than the Electron DNS pinning layer.
+
+- Phase 2: Added Browserless HTTP connector support and bounded desktop tool discovery. The existing Playwright STDIO preset remains available independently.
+
+- Phase 2: Added Browserless HTTP to the shared transport contract.
+
+- Phase 4: Added the authenticated owner-scoped registry, audit, encrypted job payload schema, atomic job claim, default chat-thread backfill and Realtime publication migration.
+
+- Phase 4: Implemented passphrase-based WebCrypto AES-GCM for registry credentials and queued arguments, Supabase job claiming and audit uploads with metadata-only summaries.
+
+- Phase 3: Implemented the five-tab Automation Center for desktop and mobile, including profile management, test runner, approval visibility, cancellation, audit filtering and queue controls.
+
+- Phase 3: Replaced the previous inline MCP manager with the new Automation Center while preserving desktop model, workspace and non-MCP permission settings.
+
+- Phase 2: Added a fixed-argument Python Crawl4AI bridge with package detection, bounded Markdown output and cancellation.
+
+- Phase 2: Factored public-address resolution for reuse by connector URL checks.
+
+- Phase 2: Connected the Crawl4AI bridge and enabled a URL-only, approval-gated Playwright fallback when Browserless is offline before dispatch.
+
+- Phase 2: Added the Crawl4AI transport and Playwright fallback status types.
+
+- Phase 3: Automation Center now displays the standby Browserless state with Playwright fallback when available.
+
+- Phase 2: Exposed available Playwright fallback tools to the desktop agent.
+
+- Phase 2: Retained fallback status in the agent-facing MCP discovery type.
+
+- Phase 4: Added user-scoped offline conversation storage and idempotent outbox replay. Chat reads the default thread with a legacy-schema fallback.
+
+- Phase 4: Connected app chat to per-account local history, stable message IDs, online outbox retries and default-thread Realtime updates.
+
+- Phase 4: Added the optional Redis queue adapter with REDIS_URL support, encrypted desktop settings and payloads, DNS/TLS address validation and atomic claim.
+
+- Phase 4: Wired Redis through guarded IPC with the same main-process risk approval used by direct MCP calls.
+
+- Phase 4: Exposed Redis configuration, status and job operations in the trusted preload API.
+
+- Phase 4: Added Redis queue contracts for the renderer.
+
+- Phase 4: Added Redis configuration, standby status and queue execution to the Automation Center. Unavailable persistent queues fall back to memory only before delivery is attempted.
+
+- Phase 4: Made Redis device namespaces durable for environment-configured queues and respected explicit disconnect preferences.
+
+- Phase 2: Added an operator-selected workflow engine in the existing Workflows view. The built-in engine remains the default.
+
+- Phase 2: Routed explicitly selected workflow connectors through MCP approval and used the existing runner when the selected connector is offline at preflight.
+
+- Phase 4: Installed and locked redis 6.4.0 using the repository release workflow's existing legacy peer resolution. No other dependency versions changed.
+
+- Phases 2?3: Added recurring health checks for HTTP connectors, bounded SSE handshakes, one-minute desktop approval expiry and persistent metadata-only execution history.
+
+- Phase 3: Native MCP confirmation dialogs now dismiss on timeout or cancellation.
+
+- Phase 2: Bounded connector DNS and response-header waits and closed HTTP responses when a stream is cancelled.
+
+- Phase 2: Prevented late local-engine launches after Electron starts shutting down.
+
+- Phase 3: Added individually configurable low and medium MCP approval preferences and retained legacy preference compatibility.
+
+- Phase 3: Required native consent to enable low or medium MCP auto-approval and applied those settings only at their matching risk level.
+
+- Phase 3: Classified known read-only Memory tools as low and Fetch as medium. Unrecognized tools remain high and command-class tools are critical.
+
+- Phase 3: Added typed per-risk preferences for MCP.
+
+- Phase 3: Moved MCP-specific approval preferences into the Approval Center and kept existing system categories in desktop settings.
+
+- Phase 3: Replaced the combined toggle with separate low-risk and medium-risk controls in Approval Center.
+
+- Phase 4: Encrypted full registered endpoint URLs alongside API headers to protect routes containing credential-like path segments.
+
+- Phase 4: Tightened SQL schema checks for encrypted profile and job envelopes and excluded plaintext endpoint fields from registration metadata.
+
+- Phase 4: Exposed the Automation Center from the AI Core views module for a session-lifetime background worker.
+
+- Phase 4: Kept the queue, running jobs and mobile connection state mounted across app navigation, scoped to the signed-in session.
+
+- Phase 4: Added an opt-in queue worker that processes available jobs while MIKI is open and still uses per-call operator approval.
+
+- Phase 2: Managed Node-RED stores flows under the app user-data directory and binds its editor to loopback.
+
+- Step 0 retry: Crawl4AI 0.9.7 installed and completed browser/database setup. Node-RED 5.0.12 and n8n 2.50.20 installed globally and their CLIs report the expected versions.
+- Phase 5: All 203 existing tests passed outside the restricted Windows sandbox. The sandbox run failed during tsx startup with uv_os_get_passwd ENOMEM.
+- Phase 5: Loopback integration smoke passed both MCP HTTP transports, webhooks, offline status, address rejection, high-risk approval, cancellation, private headers and persistent audit metadata.
+
+- Phase 4: Enabled encrypted STDIO registration sync and explicit cloud profile deletion. Imported profiles are always disabled.
+
+- Phases 2 and 4: Added mobile reconnect backoff and cloud import/export controls for supported desktop and mobile profiles.
+
+- Phase 2: Bounded mobile MCP handshakes even when a legacy SSE stream opens without advertising a message endpoint.
+
+- Phase 5: Decoupled MCP client loading from the initial AI Core module for a smaller app startup bundle.
+
+- Phase 5: Lazy-loaded the Automation Center on first AI Core visit and preserved the session worker after navigation.
+
+- Phase 4: Bound encrypted Redis job arguments to their account, job ID, connector and tool metadata.
+
+- Phase 4: Kept conversation writes nonblocking when browser storage and the fallback network write are both unavailable.
+
+- Phase 5: The PostgreSQL smoke detected a Windows UTF-8 BOM on the migration. Removed it so SQL clients can parse the file.
+
+- Phase 2: Pointed the n8n preset at its documented instance-level MCP route and added a separate editable legacy MCP Server Trigger preset.
+
+### Phase 5 verification and release status
+
+- Verified successful managed launches and loopback health on n8n :5678 and Node-RED :1880, plus a live Markdown response from the Crawl4AI bridge.
+- Applied migration 005 to local PostgreSQL and verified chat backfill and mirroring, account isolation, and single-claim queue behavior. Production Supabase migration and Realtime delivery still require deployment verification.
+- All 203 existing tests, TypeScript lint, Electron and worker syntax checks, Vite production bundling to a temporary directory, and git diff checks passed. The Automation Center loads as a separate renderer bundle.
+- Redis standby was verified with no Redis server configured. Live Redis, live Browserless, Android device networking and release artifacts remain to be verified. Android remote MCP uses public HTTPS and WebView CORS/network policy. Electron additionally pins validated DNS answers. Browserless was implemented through its HTTP API.
+- The optional worker processes jobs while signed-in MIKI is open. Desktop and mobile imports start disabled. Pending jobs with an uncertain outcome require operator review rather than automatic replay.
+- Origin advanced during implementation through the release workflow's v1.1.5 version commit. Integrate that release metadata before pushing the automation work.

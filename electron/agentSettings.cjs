@@ -11,6 +11,7 @@ const DEFAULTS = {
   ollamaModel: DEFAULT_OLLAMA_MODEL,
   workspace: '',
   autoApprove: {},
+  mcpAutoApprove: undefined,
 };
 
 function createAgentSettings(userData, safeStorage) {
@@ -68,6 +69,10 @@ function createAgentSettings(userData, safeStorage) {
       geminiModel,
       ollamaBaseUrl: url.origin,
       ollamaModel,
+      mcpAutoApprove: input.mcpAutoApprove ? {
+        low: input.mcpAutoApprove.low === true,
+        medium: input.mcpAutoApprove.medium === true,
+      } : current.mcpAutoApprove,
       autoApprove: Object.fromEntries(APPROVAL_CATEGORIES.map((category) => [
         category,
         (input.autoApprove ?? current.autoApprove)[category] === true,

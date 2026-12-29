@@ -1,5 +1,5 @@
 import { BookOpen, ChevronDown, ChevronUp, Clock, Download, FileUp, Mic, Play, Plus, RefreshCw, Smartphone, Terminal, Trash2, Wrench } from 'lucide-react';
-import { type ChangeEvent, type FormEvent, useRef, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react';
 import { DEV_TOOL_PRESETS, validateDevToolCommand } from '../../services/devToolsPolicy';
 import type { SyncState } from '../../services/supabaseStore';
 import type {
@@ -556,7 +556,7 @@ export function ToolsSkillsView({
 interface WorkflowsViewProps {
   workflows: WorkflowPipeline[];
   onToggleWorkflow: (id: string) => void;
-  onRunWorkflow: (wf: WorkflowPipeline) => void;
+  onRunWorkflow: (wf: WorkflowPipeline, connector?: { serverId: string; tool: string }) => void;
   workflowStepLogs?: Record<string, WorkflowStepResult[]>;
 }
 
@@ -566,6 +566,26 @@ export function WorkflowsView({
   onRunWorkflow,
   workflowStepLogs = {},
 }: WorkflowsViewProps) {
+  const [connectors, setConnectors] = useState<Array<{ serverId: string; tool: string }>>([]);
+  const [selection, setSelection] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let live = true;
+    const list = window.mikiDesktop?.listMcp;
+    if (!list) return;
+    const refresh = () => {
+      void list({ includeConfig: true }).then(({ servers }) => {
+        if (!live) return;
+        setConnectors(servers.filter((server) => server.enabled &&
+          (server.transport === 'webhook' || /^(n8n|node-red)([.-]|$)/.test(server.id)))
+          .flatMap((server) => server.transport === 'webhook' ?
+            [{ serverId: server.id, tool: 'trigger_workflow' }] :
+            server.tools.map((tool) => ({ serverId: server.id, tool: tool.name }))));
+      }).catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 3000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, []);
   return (
     <div className="space-y-5">
       <div>
@@ -597,6 +617,19 @@ export function WorkflowsView({
                 </span>
               </div>
 
+              {(connectors.length > 0 || selection[wf.id]) && <label className="mt-3 block text-xs text-slate-300">
+                Workflow engine
+                <select className="ml-2 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  value={selection[wf.id] ?? ''}
+                  onChange={(event) => setSelection((current) => ({ ...current, [wf.id]: event.target.value }))}>
+                  <option value="">Built-in</option>
+                  {connectors.map(({ serverId, tool }) => <option key={serverId + '/' + tool} value={serverId + '/' + tool}>
+                    {serverId} / {tool}
+                  </option>)}
+                  {selection[wf.id] && !connectors.some(({ serverId, tool }) => serverId + '/' + tool === selection[wf.id]) &&
+                    <option value={selection[wf.id]}>{selection[wf.id]} ? Standby</option>}
+                </select>
+              </label>}
               <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-sky-200">
                 {wf.steps.map((step, i) => (
                   <span key={step} className="inline-flex items-center gap-2">
@@ -655,7 +688,11 @@ export function WorkflowsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRunWorkflow(wf)}
+                  onClick={() => {
+                    const value = selection[wf.id];
+                    const [serverId, tool] = value?.split('/') ?? [];
+                    onRunWorkflow(wf, serverId && tool ? { serverId, tool } : undefined);
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-3 py-1.5 text-xs font-semibold text-[#060D1A] hover:bg-sky-300 transition-colors"
                 >
                   <Play className="h-3 w-3 fill-current" />

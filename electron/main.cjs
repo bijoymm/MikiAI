@@ -23,6 +23,8 @@ const { groundSearch, generateAgentText } = require('./agentModels.cjs');
 const { readInChromium } = require('./liveBrowser.cjs');
 const { createAgentSettings } = require('./agentSettings.cjs');
 const { createMcpManager } = require('./mcpManager.cjs');
+const { createRedisQueue } = require('./redisQueue.cjs');
+const { createAutomationEngines } = require('./automationEngines.cjs');
 const { listWorkspace, readWorkspace, writeWorkspace, runWorkspaceCommand } = require('./workspaceTools.cjs');
 const { readPdfFile } = require('./pdfReader.cjs');
 const { createWindowsVisualControl } = require('./windowsVisualControl.cjs');
@@ -36,6 +38,8 @@ let localEngineSupervisor = null;
 let agentSettings;
 let mcpManager;
 let mcpReady;
+let automationEngines;
+let redisQueue;
 let customSceneJob;
 let devVideoRuntime;
 
@@ -487,7 +491,6 @@ function registerIpcHandlers() {
     edit: ['organize-folder', 'write-file', 'delete-item', 'move-item', 'copy-item', 'rename-item', 'create-folder', 'workspace-write'],
     commands: ['run-allowed-command', 'gui-action', 'workspace-command', 'open-folder'],
     web: ['live-search', 'live-read'],
-    mcp: ['mcp-call'],
   };
   const channelCategories = new Map(Object.entries(approvalCategories).flatMap(([category, channels]) =>
     channels.map((channel) => ['miki:' + channel, category])));
@@ -499,14 +502,14 @@ function registerIpcHandlers() {
     visualQueue = task.catch(() => {});
     return task;
   }
-  function askConsent(event, message, detail) {
+  function askConsent(event, message, detail, signal) {
     const question = consentQueue.then(async () => {
-      if (!isTrustedSender(event)) return false;
+      if (signal?.aborted || !isTrustedSender(event)) return false;
       const { response } = await dialog.showMessageBox(mainWindowRef, {
-        type: 'warning', title: 'MIKI AI Assistant', message, detail,
+        type: 'warning', title: 'MIKI AI Assistant', message, detail, ...(signal ? { signal } : {}),
         buttons: ['Cancel', 'Allow'], defaultId: 0, cancelId: 0,
       });
-      return response === 1 && isTrustedSender(event);
+      return response === 1 && !signal?.aborted && isTrustedSender(event);
     });
     consentQueue = question.then(() => {}, () => {});
     return question;
@@ -905,6 +908,10 @@ function registerIpcHandlers() {
   guardedHandle('miki:agent-save-settings', async (event, input) => {
     const enabled = Object.keys(approvalCategories).filter((category) =>
       input?.autoApprove?.[category] === true && agentSettings.get().autoApprove[category] !== true);
+    const previousMcp = agentSettings.get().mcpAutoApprove;
+    for (const risk of ['low', 'medium']) {
+      if (input?.mcpAutoApprove?.[risk] === true && previousMcp?.[risk] !== true) enabled.push(risk + ' risk MCP');
+    }
     if (enabled.length && !await askConsent(event, 'Enable Auto-Approve?',
       'MIKI will run these actions without prompting:\n' + enabled.join(', '))) {
       throw new Error('Auto-Approve change cancelled.');
@@ -944,13 +951,15 @@ function registerIpcHandlers() {
     return mcpManager.list(options?.refresh === true, options?.includeConfig === true);
   });
   guardedHandle('miki:mcp-save-config', async (event, servers) => {
+    await mcpReady;
+    mcpManager.validate(servers);
     const enabled = Array.isArray(servers) ? servers.filter((server) => server?.enabled) : [];
     if (enabled.length) {
       const { response } = await dialog.showMessageBox(mainWindowRef, {
         type: 'warning',
         title: 'MCP Server Manager',
         message: 'Save this configuration and allow enabled MCP servers to start now and at app startup?',
-        detail: enabled.map((server) => [server.id, server.command, ...(Array.isArray(server.args) ? server.args : [])].join(' ')).join('\n').slice(0, 2500),
+        detail: enabled.map((server) => [server.id, server.url || server.command, ...(Array.isArray(server.args) ? server.args : [])].join(' ')).join('\n').slice(0, 2500),
         buttons: ['Cancel', 'Save and start'],
         defaultId: 0,
         cancelId: 0,
@@ -960,10 +969,30 @@ function registerIpcHandlers() {
     await mcpReady;
     return mcpManager.save(servers);
   });
-  guardedHandle('miki:mcp-call', async (_event, serverId, name, args) => {
+  guardedHandle('miki:mcp-executions', () => mcpManager.executions());
+  guardedHandle('miki:mcp-cancel', (_event, id) => mcpManager.cancel(id));
+  guardedHandle('miki:mcp-reconnect', async (_event, id) => {
+    await mcpReady;
+    return mcpManager.reconnect(id);
+  });
+  guardedHandle('miki:automation-engines', () => automationEngines.status());
+  guardedHandle('miki:automation-start', async (event, id) => {
+    if (!['n8n', 'node-red'].includes(id) || !await askConsent(event, 'Start ' + id + ' on this PC?', 'The service will listen on localhost.')) {
+      return { ok: false, output: 'Local engine launch cancelled.' };
+    }
+    return automationEngines.start(id);
+  });
+  async function executeMcp(event, serverId, name, args) {
     try {
       await mcpReady;
-      const result = await mcpManager.call(serverId, name, args);
+      const result = await mcpManager.call(serverId, name, args, async (risk, signal) => {
+        if (!isTrustedSender(event)) return false;
+        const settings = agentSettings.get();
+        if (['low', 'medium'].includes(risk) && (settings.mcpAutoApprove?.[risk] ?? settings.autoApprove.mcp) === true) return 'auto';
+        const detail = JSON.stringify({ server: serverId, tool: name, parameters: args }, (key, value) =>
+          /token|password|secret|key|credential|authorization/i.test(key) ? '[redacted]' : value).slice(0, 3200);
+        return await askConsent(event, 'Allow ' + risk.toUpperCase() + ' risk MCP tool once?', detail, signal) && 'approved';
+      });
       const output = result.content?.filter((part) => part.type === 'text').map((part) => part.text).join('\n') ?? '';
       return {
         ok: !result.isError,
@@ -972,7 +1001,14 @@ function registerIpcHandlers() {
     } catch (err) {
       return { ok: false, output: err instanceof Error ? err.message : 'MCP call failed.' };
     }
-  });
+  }
+  guardedHandle('miki:mcp-call', executeMcp);
+  guardedHandle('miki:redis-status', () => redisQueue.status());
+  guardedHandle('miki:redis-configure', (_event, url) => redisQueue.configure(url));
+  guardedHandle('miki:redis-jobs', (_event, userId) => redisQueue.jobs(userId));
+  guardedHandle('miki:redis-queue', (_event, userId, serverId, tool, args) => redisQueue.enqueue(userId, serverId, tool, args));
+  guardedHandle('miki:redis-run', (event, userId, id) => redisQueue.run(userId, id, async (serverId, name, args) =>
+    (await executeMcp(event, serverId, name, args)).ok));
 
   guardedHandle('miki:list-files', async (_event, folderKey, query) => {
     const root = getAllowedFolderRoot(folderKey);
@@ -1381,6 +1417,8 @@ app.whenReady().then(() => {
   localEngineSupervisor = createLocalEngineSupervisor();
   agentSettings = createAgentSettings(app.getPath('userData'), safeStorage);
   mcpManager = createMcpManager(app.getPath('userData'), safeStorage, () => agentSettings.get().workspace);
+  automationEngines = createAutomationEngines(mcpManager.resolveCommand, app.getPath('userData'));
+  redisQueue = createRedisQueue(app.getPath('userData'), safeStorage);
   mcpReady = mcpManager.start();
   registerIpcHandlers();
   createMainWindow();
@@ -1394,6 +1432,8 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   void mcpManager?.stop();
+  automationEngines?.stop();
+  redisQueue?.stop();
   if (localEngineSupervisor) {
     localEngineSupervisor.shutdownAll();
   }

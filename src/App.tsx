@@ -8,7 +8,7 @@ import { readVideoBrief, produceVideo, type VideoBrief } from './services/videoP
 import { CLOUD_FALLBACK_ENDPOINT as operatorWorker } from './services/workerClient';
 import type { Session } from '@supabase/supabase-js';
 import { Loader2 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AvatarStage, useAvatarStage } from './components/AiCoreVisualizer';
 import { AvatarContext } from './components/MikiAvatar';
 import {
@@ -172,6 +172,7 @@ import {
   insertTaskDb,
   loadAuditLogsDb,
   loadCalendarEventsDb,
+  loadCachedConversations,
   loadConversationsDb,
   loadLocalKnowledgeDocs,
   loadLocalOperatorProfile,
@@ -290,6 +291,8 @@ import {
   toggleMissionStatus,
 } from './utils/mikiLogic';
 
+const McpAutomationCenter = lazy(() => import('./components/views/McpAutomationCenter').then((module) => ({ default: module.McpAutomationCenter })));
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [operatorError, setOperatorError] = useState('');
@@ -297,6 +300,10 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured);
 
   const [activeSection, setActiveSection] = useState<NavSection>('command-center');
+  const [automationOpened, setAutomationOpened] = useState(false);
+  useEffect(() => {
+    if (activeSection === 'ai-core') setAutomationOpened(true);
+  }, [activeSection]);
   const [commandCenterLayout, setCommandCenterLayout] = useState<CommandCenterLayoutId>(() => {
     try {
       const saved = window.localStorage.getItem('miki.commandCenterLayout.v1');
@@ -701,12 +708,10 @@ export default function App() {
           setGeneratedFiles(res.generatedFiles);
         }
         void Promise.all([
-          loadConversationsDb(uid),
           loadCalendarEventsDb(uid),
           loadAuditLogsDb(uid),
-        ]).then(([convos, calEvents, dbAudits]) => {
+        ]).then(([calEvents, dbAudits]) => {
           if (cancelled) return;
-          if (convos && convos.length > 0) setMessages(convos);
           if (calEvents && calEvents.length > 0) setCalendarEvents(calEvents);
           if (dbAudits && dbAudits.length > 0) setAuditLogs(dbAudits);
         });
@@ -723,6 +728,34 @@ export default function App() {
       cancelled = true;
     };
   }, [session?.user?.id, pushLog]);
+
+  useEffect(() => {
+    const uid = session?.user.id;
+    setMessages(uid ? loadCachedConversations(uid) : INITIAL_CONVERSATIONS);
+    if (!uid) return;
+    let live = true;
+    let revision = 0;
+    const refreshChat = () => {
+      const request = ++revision;
+      void loadConversationsDb(uid).then((remote) => {
+        if (!live || request !== revision || !remote) return;
+        setMessages((current) => {
+          const known = new Set(remote.map((message) => message.id));
+          return [...remote, ...current.filter((message) => !known.has(message.id))].slice(-120);
+        });
+      }).catch(() => {});
+    };
+    const channel = supabase?.channel('chat-messages-' + uid).on('postgres_changes', {
+      event: 'INSERT', schema: 'public', table: 'chat_messages', filter: 'user_id=eq.' + uid,
+    }, refreshChat).subscribe();
+    refreshChat();
+    window.addEventListener('online', refreshChat);
+    return () => {
+      live = false;
+      window.removeEventListener('online', refreshChat);
+      if (channel) void supabase?.removeChannel(channel);
+    };
+  }, [session?.user.id]);
 
   useEffect(() => {
     saveLocalAuditLogs(auditLogs);
@@ -3608,12 +3641,13 @@ export default function App() {
 
   const handleSendMessageInternal = (text: string) => {
     const stamp = formatLogTime(new Date());
+    const messageId = crypto.randomUUID();
     const callStart = Date.now();
     setSessionTurns((n) => n + 1);
     setMessages((prev) => [
       ...prev,
       {
-        id: `msg-op-${Date.now()}`,
+        id: messageId,
         sender: 'operator',
         text,
         timestamp: stamp,
@@ -3622,12 +3656,8 @@ export default function App() {
     ]);
     pushLog('INFO', 'You', text.length > 140 ? `${text.slice(0, 140)}...` : text);
     const uid = userIdRef.current;
-    if (uid && syncStateRef.current === 'synced') {
-      void insertConversationMessageDb(uid, {
-        sender: 'operator',
-        text,
-        mode: 'text',
-      });
+    if (uid) {
+      void insertConversationMessageDb(uid, { sender: 'operator', text, mode: 'text' }, messageId);
     }
 
     const wantsFileSave = detectSaveFileIntent(text);
@@ -3920,10 +3950,12 @@ export default function App() {
           ...prev,
         ].slice(0, MAX_USAGE_ENTRIES)
       );
+      if (uid !== userIdRef.current) return;
+      const replyId = crypto.randomUUID();
       setMessages((prev) => [
         ...prev,
         {
-          id: `msg-miki-${Date.now() + 1}`,
+          id: replyId,
           sender: 'miki',
           text: routed.reply,
           timestamp: stamp,
@@ -3931,13 +3963,13 @@ export default function App() {
           modelUsed: routed.providerUsed,
         },
       ]);
-      if (uid && syncStateRef.current === 'synced') {
+      if (uid) {
         void insertConversationMessageDb(uid, {
           sender: 'miki',
           text: routed.reply,
           mode: 'text',
           modelUsed: routed.providerUsed,
-        });
+        }, replyId);
       }
       if (wantsFileSave && routed.completed !== false) {
         const fenced = routed.reply.match(/```(?:[a-z0-9_+-]*)\n([\s\S]*?)```/i);
@@ -4539,6 +4571,12 @@ export default function App() {
             />
           ) : null}
 
+          {automationOpened && <div hidden={activeSection !== 'ai-core'}>
+            <Suspense fallback={<p className="text-sm text-slate-400">Loading Automation Center?</p>}>
+              <McpAutomationCenter key={session?.user.id ?? 'offline'} visible={activeSection === 'ai-core'} />
+            </Suspense>
+          </div>}
+
           {activeSection === 'agents' ? (
             <AgentsView
               agents={agents}
@@ -4753,7 +4791,28 @@ export default function App() {
                   prev.map((w) => (w.id === id ? { ...w, active: !w.active } : w))
                 );
               }}
-              onRunWorkflow={(wf) => {
+              onRunWorkflow={async (wf, connector) => {
+                if (connector) {
+                  const desktop = window.mikiDesktop;
+                  const status = await desktop?.listMcp?.().catch(() => undefined);
+                  const available = status?.servers.some((server) => server.id === connector.serverId &&
+                    server.status === 'connected' && server.tools.some((tool) => tool.name === connector.tool));
+                  if (available && desktop?.callMcp) {
+                    const started = Date.now();
+                    const result = await desktop.callMcp(connector.serverId, connector.tool, {
+                      workflowId: wf.id, name: wf.name, steps: wf.steps,
+                    }).catch(() => ({ ok: false, output: 'Remote workflow execution failed.' }));
+                    setWorkflowStepLogs((current) => ({ ...current, [wf.id]: [{
+                      step: connector.serverId + ' / ' + connector.tool, status: result.ok ? 'done' : 'failed',
+                      output: result.output.slice(0, 2000), durationMs: Date.now() - started,
+                    }] }));
+                    if (result.ok) setWorkflows((current) => current.map((workflow) => workflow.id === wf.id
+                      ? { ...workflow, lastRun: 'Just now', runsToday: workflow.runsToday + 1 } : workflow));
+                    pushLog(result.ok ? 'OK' : 'WARN', 'Workflows', wf.name + (result.ok ? ' completed remotely.' : ' remote run failed.'));
+                    return;
+                  }
+                  pushLog('INFO', 'Workflows', connector.serverId + ' is on standby. Starting the built-in workflow.');
+                }
                 void runWorkflowPipeline(
                   wf,
                   {

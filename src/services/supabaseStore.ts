@@ -506,50 +506,119 @@ export async function deleteGeneratedFileDb(userId: string, fileId: string): Pro
   return !error;
 }
 
-export async function insertConversationMessageDb(
-  userId: string,
-  msg: Omit<ConversationMessage, 'id' | 'timestamp'>
-): Promise<ConversationMessage | null> {
-  if (!supabase || !userId) return null;
-  const { data, error } = await supabase
-    .from('conversations')
-    .insert({
-      user_id: userId,
-      sender: msg.sender,
-      text: msg.text.slice(0, 20_000),
-      mode: msg.mode,
-      model_used: msg.modelUsed ?? null,
-    })
-    .select('id, sender, text, mode, model_used, created_at')
-    .single();
-  if (error || !data) return null;
+interface ConversationRow {
+  id: string;
+  user_id: string;
+  sender: 'operator' | 'miki';
+  text: string;
+  mode: 'voice' | 'text';
+  model_used: string | null;
+  created_at: string;
+}
+
+interface ConversationCache {
+  messages: ConversationRow[];
+  pending: ConversationRow[];
+}
+
+function readConversationCache(userId: string): ConversationCache {
+  try {
+    const value = JSON.parse(window.localStorage.getItem('miki.chat.' + userId) ?? 'null');
+    if (value && Array.isArray(value.messages) && Array.isArray(value.pending)) return value;
+  } catch { /* Storage can be unavailable in the renderer. */ }
+  return { messages: [], pending: [] };
+}
+
+function writeConversationCache(userId: string, cache: ConversationCache) {
+  try {
+    window.localStorage.setItem('miki.chat.' + userId, JSON.stringify({
+      messages: cache.messages.slice(-120), pending: cache.pending,
+    }));
+  } catch { /* The active chat remains in memory. */ }
+}
+
+const conversationFields = 'id, user_id, sender, text, mode, model_used, created_at';
+const conversationSync = new Map<string, Promise<void>>();
+
+function toConversation(row: ConversationRow): ConversationMessage {
   return {
-    id: String(data.id),
-    sender: data.sender === 'operator' ? 'operator' : 'miki',
-    text: String(data.text),
-    mode: data.mode === 'voice' ? 'voice' : 'text',
-    modelUsed: (data.model_used as string | null) ?? undefined,
-    timestamp: formatDbTimestamp(data.created_at as string | undefined),
+    id: row.id, sender: row.sender, text: row.text, mode: row.mode,
+    modelUsed: row.model_used ?? undefined, timestamp: formatDbTimestamp(row.created_at),
   };
 }
 
+export function loadCachedConversations(userId: string): ConversationMessage[] {
+  const cache = readConversationCache(userId);
+  const byId = new Map([...cache.messages, ...cache.pending].map((row) => [row.id, row]));
+  return Array.from(byId.values()).sort((a, b) => a.created_at.localeCompare(b.created_at))
+    .slice(-120).map(toConversation);
+}
+
+function flushConversationOutbox(userId: string): Promise<void> {
+  const active = conversationSync.get(userId);
+  if (active) return active;
+  const client = supabase;
+  if (!client) return Promise.resolve();
+  const task = (async () => {
+    for (;;) {
+      const batch = readConversationCache(userId).pending.slice(0, 25);
+      if (!batch.length) break;
+      const { error } = await client.from('conversations')
+        .upsert(batch, { onConflict: 'id', ignoreDuplicates: true });
+      if (error) break;
+      const acknowledged = new Set(batch.map((row) => row.id));
+      const current = readConversationCache(userId);
+      const combined = new Map([...current.messages, ...batch].map((row) => [row.id, row]));
+      writeConversationCache(userId, {
+        messages: Array.from(combined.values()).sort((a, b) => a.created_at.localeCompare(b.created_at)),
+        pending: current.pending.filter((row) => !acknowledged.has(row.id)),
+      });
+      // If the browser disallows writes, leave the batch for the next sync attempt.
+      if (readConversationCache(userId).pending.some((row) => acknowledged.has(row.id))) break;
+    }
+  })().catch(() => {}).finally(() => conversationSync.delete(userId));
+  conversationSync.set(userId, task);
+  return task;
+}
+
+export async function insertConversationMessageDb(
+  userId: string,
+  msg: Omit<ConversationMessage, 'id' | 'timestamp'>,
+  id = crypto.randomUUID(),
+): Promise<ConversationMessage | null> {
+  if (!userId) return null;
+  const row: ConversationRow = {
+    id, user_id: userId, sender: msg.sender, text: msg.text.slice(0, 20_000),
+    mode: msg.mode, model_used: msg.modelUsed ?? null, created_at: new Date().toISOString(),
+  };
+  const cache = readConversationCache(userId);
+  writeConversationCache(userId, { ...cache, pending: [...cache.pending, row] });
+  if (readConversationCache(userId).pending.some((entry) => entry.id === id)) {
+    await flushConversationOutbox(userId);
+  } else {
+    // Private mode and full local storage can still use the live database.
+    try {
+      await supabase?.from('conversations').upsert(row, { onConflict: 'id', ignoreDuplicates: true });
+    } catch { /* The active chat remains available in memory. */ }
+  }
+  return toConversation(row);
+}
+
 export async function loadConversationsDb(userId: string): Promise<ConversationMessage[] | null> {
-  if (!supabase || !userId) return null;
-  const { data, error } = await supabase
-    .from('conversations')
-    .select('id, sender, text, mode, model_used, created_at')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: true })
-    .limit(120);
-  if (error || !data) return null;
-  return data.map((row) => ({
-    id: String(row.id),
-    sender: row.sender === 'operator' ? 'operator' : 'miki',
-    text: String(row.text),
-    mode: row.mode === 'voice' ? 'voice' : 'text',
-    modelUsed: (row.model_used as string | null) ?? undefined,
-    timestamp: formatDbTimestamp(row.created_at as string | undefined),
-  }));
+  if (!supabase || !userId) return userId ? loadCachedConversations(userId) : null;
+  await flushConversationOutbox(userId);
+  const client = supabase;
+  let query = await client.from('chat_messages').select(conversationFields).eq('user_id', userId)
+    .eq('thread_id', 'default').order('created_at', { ascending: false }).order('id', { ascending: false }).limit(120);
+  if (isMissingTableError(query.error)) {
+    query = await client.from('conversations').select(conversationFields).eq('user_id', userId)
+      .order('created_at', { ascending: false }).order('id', { ascending: false }).limit(120);
+  }
+  if (query.error || !query.data) return loadCachedConversations(userId);
+  const current = readConversationCache(userId);
+  writeConversationCache(userId, { ...current, messages: [...(query.data as ConversationRow[])].reverse() });
+  const rows = new Map([...(query.data as ConversationRow[]), ...current.pending].map((row) => [row.id, row]));
+  return Array.from(rows.values()).sort((a, b) => a.created_at.localeCompare(b.created_at)).slice(-120).map(toConversation);
 }
 
 export async function insertCalendarEventDb(
