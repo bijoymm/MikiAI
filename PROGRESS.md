@@ -311,3 +311,10 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - Redis standby was verified with no Redis server configured. Live Redis, live Browserless, Android device networking and release artifacts remain to be verified. Android remote MCP uses public HTTPS and WebView CORS/network policy. Electron additionally pins validated DNS answers. Browserless was implemented through its HTTP API.
 - The optional worker processes jobs while signed-in MIKI is open. Desktop and mobile imports start disabled. Pending jobs with an uncertain outcome require operator review rather than automatic replay.
 - Origin advanced during implementation through the release workflow's v1.1.5 version commit. Integrate that release metadata before pushing the automation work.
+
+### Release outcome
+
+- Pushed feature commit e4df37d to origin/main. GitHub Actions run 52458084576 reserved v1.1.6 at 4c8e8f1.
+- Windows build and publishing succeeded. GitHub Release v1.1.6 contains MIKI-AI-Setup-1.1.6.exe, its blockmap, checksums and update metadata.
+- Capacitor's web build and sync passed in CI. Signed Android APK assembly stopped at :app:validateSigningRelease because the release keystore file was missing. The workflow obtains it from ANDROID_KEYSTORE_BASE64.
+- Status: Windows release complete. The signed APK, production Supabase migration, and live remote Redis and Browserless verification remain pending.
