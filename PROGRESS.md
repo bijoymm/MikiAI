@@ -318,3 +318,10 @@ START NOW: Read or create `PROGRESS.md` first, then execute Task 1 immediately.
 - Windows build and publishing succeeded. GitHub Release v1.1.6 contains MIKI-AI-Setup-1.1.6.exe, its blockmap, checksums and update metadata.
 - Capacitor's web build and sync passed in CI. Signed Android APK assembly stopped at :app:validateSigningRelease because the release keystore file was missing. The workflow obtains it from ANDROID_KEYSTORE_BASE64.
 - Status: Windows release complete. The signed APK, production Supabase migration, and live remote Redis and Browserless verification remain pending.
+
+### Signed Android release automation
+
+- The v1.1.6 Android job reached `:app:validateSigningRelease` without a keystore. CI now decodes the configured keystore or generates a private PKCS12 signing key for the current runner. Configure the persistent `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS` secrets for in-place updates across releases. Supply `ANDROID_KEY_PASSWORD` when it differs from the store password.
+- Android CI passes the Supabase settings and the Cloudflare Worker URL into Vite before Capacitor sync. The requested `mrmunna.workers.dev` hostname is the default. CI uses the existing `mavxon.workers.dev` Worker if the default hostname cannot resolve. The existing Worker's `/health` endpoint returned `ok: true`.
+- CI verifies the APK with `apksigner`, stages `MIKI-AI-Android-v<version>.apk` with its checksum, and waits for both the Windows and Android jobs before publishing their assets and the update manifest to one GitHub Release.
+- TypeScript lint, all 203 existing tests, release YAML parsing and Bash syntax checks passed locally.

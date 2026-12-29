@@ -1,6 +1,19 @@
 import { supabase } from '../lib/supabaseClient';
 
-export const CLOUD_FALLBACK_ENDPOINT = 'https://miki-cloud-fallback.mavxon.workers.dev';
+const defaultWorkerEndpoint = 'https://miki-cloud-fallback.mavxon.workers.dev';
+
+function resolveWorkerEndpoint(value: string | undefined): string {
+  if (!value?.trim()) return defaultWorkerEndpoint;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol === 'https:' && url.href === `${url.origin}/`) return url.origin;
+  } catch {
+    // Keep the built-in endpoint when the build configuration contains an invalid URL.
+  }
+  return defaultWorkerEndpoint;
+}
+
+export const CLOUD_FALLBACK_ENDPOINT = resolveWorkerEndpoint(import.meta.env?.VITE_CLOUDFLARE_WORKER_URL);
 
 export async function getWorkerAccessToken(): Promise<string> {
   if (!supabase) return '';

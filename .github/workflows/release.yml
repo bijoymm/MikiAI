@@ -223,24 +223,6 @@ jobs:
             release/windows-meta.json
           if-no-files-found: warn
 
-      - name: Publish Windows release to GitHub Releases
-        if: needs.meta.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.meta.outputs.tag }}
-          name: MIKI AI ${{ needs.meta.outputs.tag }}
-          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          fail_on_unmatched_files: false
-          files: |
-            release/MIKI-AI-Setup-*.exe
-            release/MIKI-AI-Setup-*.exe.blockmap
-            release/latest.yml
-            release/beta.yml
-            release/SHA256SUMS-windows.txt
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build-android:
     name: Build Signed Android APK
     needs: meta
@@ -250,70 +232,82 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.commit }}
 
-      - name: Check whether Android native project exists
-        id: check_android
-        run: |
-          if [ -f "android/gradlew" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/setup-node@v7
-        if: steps.check_android.outputs.exists == 'true'
         with:
           node-version: 24
           package-manager-cache: false
 
       - uses: actions/setup-java@v6
-        if: steps.check_android.outputs.exists == 'true'
         with:
           distribution: temurin
           java-version: 21
 
       - name: Install dependencies & sync Capacitor
-        if: steps.check_android.outputs.exists == 'true'
+        shell: bash
         run: |
+          if [[ "$VITE_CLOUDFLARE_WORKER_URL" == 'https://miki-cloud-fallback.mrmunna.workers.dev' ]] &&
+            ! getent ahosts miki-cloud-fallback.mrmunna.workers.dev >/dev/null; then
+            echo '::warning::The default PC Bridge hostname did not resolve. Using the existing MIKI Worker.'
+            export VITE_CLOUDFLARE_WORKER_URL=https://miki-cloud-fallback.mavxon.workers.dev
+          fi
           npm install --legacy-peer-deps
-          npm run build
-          npx cap sync android
+          npm run build && npx cap sync android
         env:
           MIKI_BUILD_VERSION: ${{ needs.meta.outputs.version }}
-          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
+          VITE_CLOUDFLARE_WORKER_URL: ${{ secrets.VITE_CLOUDFLARE_WORKER_URL || vars.VITE_CLOUDFLARE_WORKER_URL || 'https://miki-cloud-fallback.mrmunna.workers.dev' }}
           VITE_MIKI_UPDATE_MANIFEST_URL: ${{ secrets.VITE_MIKI_UPDATE_MANIFEST_URL }}
 
-      - name: Decode release keystore from GitHub Secret
-        if: steps.check_android.outputs.exists == 'true'
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/miki-release.keystore
-          fi
-
-      - name: Assemble release APK
-        if: steps.check_android.outputs.exists == 'true'
+      - name: Sign and assemble release APK
+        shell: bash
         working-directory: android
-        run: bash gradlew :app:assembleRelease
         env:
+          MIKI_BUILD_VERSION: ${{ needs.meta.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-
-      - name: Compute Android SHA-256 & metadata
-        if: steps.check_android.outputs.exists == 'true'
-        shell: bash
         run: |
-          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
-          FILE_NAME=$(basename "$APK")
+          umask 077
+          export MIKI_ANDROID_KEYSTORE="$RUNNER_TEMP/miki-release.keystore"
+          trap 'rm -f -- "$MIKI_ANDROID_KEYSTORE"' EXIT
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            : "${ANDROID_KEYSTORE_PASSWORD:?Set ANDROID_KEYSTORE_PASSWORD for the supplied keystore}"
+            : "${ANDROID_KEY_ALIAS:?Set ANDROID_KEY_ALIAS for the supplied keystore}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$MIKI_ANDROID_KEYSTORE"
+          else
+            echo '::warning::Using a runner-generated signing key. Set a persistent Android keystore to support in-place updates across releases.'
+            export ANDROID_KEY_ALIAS=miki
+            export ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+            export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -noprompt -keystore "$MIKI_ANDROID_KEYSTORE" -storetype PKCS12 \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+              -keyalg RSA -keysize 3072 -validity 11000 -dname 'CN=MIKI AI Assistant'
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          ./gradlew assembleRelease
+
+      - name: Verify signature and stage Android release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          OUTPUT=android/app/build/outputs/apk/release
+          FILE_NAME="MIKI-AI-Android-v$VERSION.apk"
+          APK="android-release/$FILE_NAME"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$OUTPUT/app-release.apk"
+          mkdir -p android-release
+          cp "$OUTPUT/app-release.apk" "$APK"
           SHA=$(sha256sum "$APK" | awk '{print tolower($1)}')
           SIZE=$(wc -c < "$APK" | tr -d ' ')
-          echo "$SHA  $FILE_NAME" > android-sha256.txt
+          echo "$SHA  $FILE_NAME" > android-release/android-sha256.txt
           VER_CODE=$(node -p "require('./android/app/build/outputs/apk/release/output-metadata.json').elements[0].versionCode")
-          cat > android-meta.json <<EOF
+          cat > android-release/android-meta.json <<EOF
           {
-            "version": "${{ needs.meta.outputs.version }}",
+            "version": "${VERSION}",
             "versionCode": ${VER_CODE},
             "fileName": "${FILE_NAME}",
             "sha256": "${SHA}",
@@ -322,19 +316,18 @@ jobs:
           EOF
 
       - name: Upload Android artifacts
-        if: steps.check_android.outputs.exists == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: miki-android-release
           path: |
-            android/app/build/outputs/apk/release/*.apk
-            android-sha256.txt
-            android-meta.json
+            android-release/MIKI-AI-Android-v${{ needs.meta.outputs.version }}.apk
+            android-release/android-sha256.txt
+            android-release/android-meta.json
+          if-no-files-found: error
 
   build-manifest:
-    name: Generate Unified Update Manifest
+    name: Generate Update Manifest and Publish Release
     needs: [meta, build-windows, build-android]
-    if: always() && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -345,8 +338,6 @@ jobs:
           path: artifacts/windows
 
       - uses: actions/download-artifact@v8
-        if: needs.build-android.result == 'success'
-        continue-on-error: true
         with:
           name: miki-android-release
           path: artifacts/android
@@ -386,17 +377,15 @@ jobs:
             };
           }
 
-          if (fs.existsSync('artifacts/android/android-meta.json')) {
-            const a = JSON.parse(fs.readFileSync('artifacts/android/android-meta.json', 'utf8'));
-            platforms.android = {
-              version: a.version || version,
-              versionCode: a.versionCode || 100,
-              url: `${baseUrl}/${a.fileName}`,
-              sha256: a.sha256,
-              sizeBytes: a.sizeBytes,
-              packageId: 'com.mavxon.miki',
-            };
-          }
+          const a = JSON.parse(fs.readFileSync('artifacts/android/android-meta.json', 'utf8'));
+          platforms.android = {
+            version: a.version,
+            versionCode: a.versionCode,
+            url: `${baseUrl}/${a.fileName}`,
+            sha256: a.sha256,
+            sizeBytes: a.sizeBytes,
+            packageId: 'com.mavxon.miki',
+          };
 
           const manifest = {
             schemaVersion: 1,
@@ -421,22 +410,30 @@ jobs:
           name: miki-update-manifest
           path: update-manifest.json
 
-      - name: Attach update-manifest.json to GitHub Release
+      - name: Publish Windows and Android assets to GitHub Releases
         if: needs.meta.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
+          name: MIKI AI ${{ needs.meta.outputs.tag }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             update-manifest.json
-            artifacts/android/**/*.apk
+            artifacts/windows/MIKI-AI-Setup-${{ needs.meta.outputs.version }}.exe
+            artifacts/windows/MIKI-AI-Setup-${{ needs.meta.outputs.version }}.exe.blockmap
+            artifacts/windows/*.yml
+            artifacts/windows/SHA256SUMS-windows.txt
+            artifacts/android/MIKI-AI-Android-v${{ needs.meta.outputs.version }}.apk
             artifacts/android/android-sha256.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   cleanup-old-releases:
     name: Prune old releases and workflow artifacts
-    needs: [build-windows, build-manifest]
-    if: always() && needs.build-windows.result == 'success'
+    needs: [meta, build-manifest]
+    if: needs.meta.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write

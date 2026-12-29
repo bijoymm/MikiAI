@@ -6,9 +6,11 @@ if (providers.gradleProperty('mikiBuildDir').isPresent()) {
 }
 
 def pkg = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json'))
-def semver = pkg.version.tokenize('-')[0].tokenize('.').collect { it.toInteger() }
+def appVersion = System.getenv('MIKI_BUILD_VERSION') ?: pkg.version
+def semver = appVersion.tokenize('-')[0].tokenize('.').collect { it.toInteger() }
 def appBuildCode = semver[0] * 10000000 + semver[1] * 100000 + semver[2]
 def signingFile = file(System.getenv('MIKI_ANDROID_KEYSTORE') ?: 'miki-release.keystore')
+def signingStorePassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
 
 android {
     namespace = "com.mavxon.miki"
@@ -18,7 +20,7 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode appBuildCode
-        versionName pkg.version
+        versionName appVersion
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -29,9 +31,9 @@ android {
     signingConfigs {
         release {
             storeFile signingFile
-            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
-            keyAlias System.getenv("ANDROID_KEY_ALIAS")
-            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            storePassword signingStorePassword
+            keyAlias System.getenv('ANDROID_KEY_ALIAS')
+            keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: signingStorePassword
         }
     }
     buildTypes {
